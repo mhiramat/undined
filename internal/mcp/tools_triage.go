@@ -1,274 +1,228 @@
 package mcp
 
 import (
-	"crypto/sha256"
 	"encoding/base64"
-	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
-	"regexp"
 	"sort"
 	"strconv"
 	"strings"
 	"time"
 
+	"undined-go/internal/config"
+	"undined-go/internal/service"
 	"undined-go/internal/storage/database"
 	"undined-go/internal/storage/parser"
 )
 
-var (
-	trailerLineRe = regexp.MustCompile(`^([A-Za-z][A-Za-z0-9-]*):\s+(.+)$`)
-	diffstatRowRe = regexp.MustCompile(`^\s+\S.*\s\|\s+(?:\d+\s*[+-]*|Bin\s+.*)$`)
-	diffstatSumRe = regexp.MustCompile(`^\s*\d+\s+files?\s+changed\b`)
-)
-
-var canonicalTrailerKeys = map[string]string{
-	"fixes":           "Fixes",
-	"signed-off-by":   "Signed-off-by",
-	"reviewed-by":     "Reviewed-by",
-	"acked-by":        "Acked-by",
-	"tested-by":       "Tested-by",
-	"reported-by":     "Reported-by",
-	"suggested-by":    "Suggested-by",
-	"co-developed-by": "Co-developed-by",
-	"link":            "Link",
-	"closes":          "Closes",
-	"buglink":         "BugLink",
-	"resolves":        "Resolves",
-	"cc":              "Cc",
-	"base-commit":     "base-commit",
-	"change-id":       "Change-Id",
-}
-
-// ComputeThreadID computes a deterministic short thread identifier from a canonical root Message-ID.
-func ComputeThreadID(rootMsgID string) string {
-	clean := parser.CleanMsgID(rootMsgID)
-	if clean == "" {
-		clean = strings.TrimSpace(rootMsgID)
-	}
-	sum := sha256.Sum256([]byte(clean))
-	return "thr_" + hex.EncodeToString(sum[:])[:8]
-}
-
-func findDiffStartLine(lines []string) int {
-	for i, line := range lines {
-		if strings.HasPrefix(line, "diff --git ") {
-			return i
-		}
-		if strings.HasPrefix(line, "Index: ") && i+1 < len(lines) && strings.HasPrefix(lines[i+1], "====") {
-			return i
-		}
-		if (strings.HasPrefix(line, "--- a/") || strings.HasPrefix(line, "--- /dev/null")) &&
-			i+1 < len(lines) && (strings.HasPrefix(lines[i+1], "+++ b/") || strings.HasPrefix(lines[i+1], "+++ /dev/null")) {
-			return i
-		}
-	}
-	return -1
-}
-
-// StripUnifiedDiff removes unified diff hunks starting at the first unquoted diff header
-// while preserving commit message text, trailers, and diffstat intact.
-func StripUnifiedDiff(body string) string {
-	if body == "" {
-		return ""
-	}
-	normalized := strings.ReplaceAll(body, "\r\n", "\n")
-	lines := strings.Split(normalized, "\n")
-	diffIdx := findDiffStartLine(lines)
-	if diffIdx == -1 {
-		return body
-	}
-	kept := strings.TrimRight(strings.Join(lines[:diffIdx], "\n"), "\n")
-	if kept != "" {
-		return kept + "\n"
-	}
-	return ""
-}
-
-// ExtractEmailTrailers extracts recognized kernel commit/review trailers (Fixes, Reviewed-by,
-// Acked-by, Reported-by, Cc-stable, etc.) from non-quoted text preceding any unified diff.
-func ExtractEmailTrailers(body string) map[string][]string {
-	result := make(map[string][]string)
-	if body == "" {
-		return result
-	}
-	normalized := strings.ReplaceAll(body, "\r\n", "\n")
-	lines := strings.Split(normalized, "\n")
-	endIdx := len(lines)
-	if diffIdx := findDiffStartLine(lines); diffIdx != -1 {
-		endIdx = diffIdx
+func (s *Server) toolUpdateEmailTags(args map[string]interface{}) (interface{}, error) {
+	t0 := time.Now()
+	logReject := func(idCount int, addRaw, removeRaw []string, reason string) {
+		durMs := time.Since(t0).Seconds() * 1000.0
+		s.writeAccessLog("WARNING", fmt.Sprintf(
+			"MCP access: update_email_tags(ids=%d, add=%s, remove=%s) -> REJECTED (%s) (%.1fms)",
+			idCount, formatStringListForLog(addRaw), formatStringListForLog(removeRaw), reason, durMs,
+		))
 	}
 
-	seen := make(map[string]map[string]struct{})
-	addTrailer := func(key, val string) {
-		val = strings.TrimSpace(val)
-		if val == "" {
-			return
-		}
-		if seen[key] == nil {
-			seen[key] = make(map[string]struct{})
-		}
-		if _, dup := seen[key][val]; dup {
-			return
-		}
-		seen[key][val] = struct{}{}
-		result[key] = append(result[key], val)
-	}
-
-	for i := 0; i < endIdx; i++ {
-		trimmed := strings.TrimSpace(lines[i])
-		if trimmed == "---" || strings.HasPrefix(trimmed, ">") {
-			if trimmed == "---" {
-				break
-			}
-			continue
-		}
-		m := trailerLineRe.FindStringSubmatch(trimmed)
-		if len(m) != 3 {
-			continue
-		}
-		canonKey, ok := canonicalTrailerKeys[strings.ToLower(m[1])]
-		if !ok {
-			continue
-		}
-		val := strings.TrimSpace(m[2])
-		addTrailer(canonKey, val)
-		if canonKey == "Cc" {
-			lowerVal := strings.ToLower(val)
-			if strings.Contains(lowerVal, "stable@vger.kernel.org") || strings.Contains(lowerVal, "stable@kernel.org") {
-				addTrailer("Cc-stable", val)
-			}
-		}
-	}
-
-	return result
-}
-
-// ExtractDiffstat returns the file change statistics block located between the patch "---"
-// separator and the start of the unified diff.
-func ExtractDiffstat(body string) string {
-	if body == "" {
-		return ""
-	}
-	normalized := strings.ReplaceAll(body, "\r\n", "\n")
-	lines := strings.Split(normalized, "\n")
-	diffIdx := findDiffStartLine(lines)
-	if diffIdx == -1 {
-		diffIdx = len(lines)
-	}
-
-	sepIdx := -1
-	for i := 0; i < diffIdx; i++ {
-		if strings.TrimSpace(lines[i]) == "---" {
-			sepIdx = i
-			break
-		}
-	}
-	if sepIdx == -1 || sepIdx+1 >= diffIdx {
-		return ""
-	}
-
-	statLines := make([]string, 0)
-	for i := sepIdx + 1; i < diffIdx; i++ {
-		line := lines[i]
-		if diffstatRowRe.MatchString(line) || diffstatSumRe.MatchString(line) {
-			statLines = append(statLines, line)
-		}
-	}
-	return strings.Join(statLines, "\n")
-}
-
-// tryHydrateFromLocalDisk hydrates a message's plaintext body strictly from its local Maildir
-// file if present on disk, never performing any IMAP network request. It reports whether the
-// message body is locally hydrated.
-func (s *Server) tryHydrateFromLocalDisk(m *database.Message) bool {
-	if m == nil {
-		return false
-	}
-	if m.BodyPlain != "" {
-		return true
-	}
-	if m.FilePath == "" {
-		return false
-	}
-	data, err := os.ReadFile(m.FilePath)
+	rawMsgIDs, hasMsgIDs, err := parseStrictStringArray(args, "message_ids")
 	if err != nil {
-		return false
+		logReject(0, nil, nil, err.Error())
+		return nil, err
 	}
-	parsed, err := parser.ParseEmail(data)
+	if !hasMsgIDs {
+		rawMsgIDs = nil
+	}
+
+	addRaw, _, err := parseStrictStringArray(args, "add_tags")
 	if err != nil {
-		return false
+		logReject(len(rawMsgIDs), nil, nil, err.Error())
+		return nil, err
 	}
-	m.BodyPlain = parsed.BodyPlain
-	if m.BodyPlain != "" && s.DB != nil {
-		// Best-effort local cache write; returning hydrated body does not depend on persisting it.
-		_ = s.DB.UpdateMessageSubjectAndBody(m.ID, m.Subject, m.BodyPlain)
+	removeRaw, _, err := parseStrictStringArray(args, "remove_tags")
+	if err != nil {
+		logReject(len(rawMsgIDs), addRaw, nil, err.Error())
+		return nil, err
 	}
-	return true
+	replaceRaw, hasReplace, err := parseStrictStringArray(args, "replace_tags")
+	if err != nil {
+		logReject(len(rawMsgIDs), addRaw, removeRaw, err.Error())
+		return nil, err
+	}
+
+	scope := strings.TrimSpace(getString(args, "scope"))
+	folderPtr := getStringPtr(args, "folder")
+	dryRun := getBool(args, "dry_run", false)
+
+	res, err := s.messageService().BatchUpdateTags(service.BatchUpdateTagsRequest{
+		MessageIDs:     rawMsgIDs,
+		AddTags:        addRaw,
+		RemoveTags:     removeRaw,
+		ReplaceTags:    replaceRaw,
+		HasReplaceTags: hasReplace,
+		Scope:          scope,
+		Folder:         folderPtr,
+		DryRun:         dryRun,
+	})
+	if err != nil {
+		var inv *service.InvalidParamsError
+		if errors.As(err, &inv) {
+			logReject(len(rawMsgIDs), addRaw, removeRaw, err.Error())
+			return nil, inv
+		}
+		return nil, err
+	}
+
+	results := make([]map[string]interface{}, 0, len(res.Results))
+	for _, item := range res.Results {
+		results = append(results, map[string]interface{}{
+			"id":               item.ID,
+			"message_id":       item.MessageID,
+			"folder_name":      item.FolderName,
+			"before_tags":      item.BeforeTags,
+			"after_tags":       item.AfterTags,
+			"changed":          item.Changed,
+			"imap_sync_queued": item.IMAPSyncQueued,
+		})
+	}
+
+	folderLog := "None"
+	if res.FolderFilter != nil {
+		if sFilter, ok := res.FolderFilter.(string); ok && sFilter != "" {
+			folderLog = strconv.Quote(sFilter)
+		}
+	}
+
+	durMs := time.Since(t0).Seconds() * 1000.0
+	s.writeAccessLog("INFO", fmt.Sprintf(
+		"MCP access: update_email_tags(ids=%d, scope=%q, folder=%s, add=%s, remove=%s, dry_run=%v) -> SUCCESS (updated=%d, imap_sync_queued=%d) (%.1fms)",
+		len(rawMsgIDs), res.Scope, folderLog, formatStringListForLog(res.CanonicalAddTags), formatStringListForLog(res.CanonicalRemoveTags), res.DryRun, res.UpdatedCount, res.IMAPSyncQueuedCount, durMs,
+	))
+
+	return map[string]interface{}{
+		"success":                true,
+		"dry_run":                res.DryRun,
+		"scope":                  res.Scope,
+		"folder_filter":          res.FolderFilter,
+		"updated_count":          res.UpdatedCount,
+		"unchanged_count":        res.UnchangedCount,
+		"imap_sync_queued_count": res.IMAPSyncQueuedCount,
+		"results":                results,
+		"not_found":              res.NotFound,
+	}, nil
 }
 
-func (s *Server) selfAddressSet() map[string]struct{} {
-	set := make(map[string]struct{})
-	if s.Config == nil {
-		return set
+func (s *Server) toolListTags(args map[string]interface{}) (interface{}, error) {
+	t0 := time.Now()
+	folderPtr := getStringPtr(args, "folder")
+	folderName := ""
+	if folderPtr != nil {
+		folderName = strings.TrimSpace(*folderPtr)
 	}
-	id := s.Config.UserIdentity()
-	if p := strings.ToLower(strings.TrimSpace(id.PrimaryEmail)); p != "" {
-		set[p] = struct{}{}
+
+	tagCounts := make(map[string]int)
+	if s.DB != nil {
+		counts, err := s.DB.GetTagCounts(folderName)
+		if err != nil {
+			return nil, fmt.Errorf("failed to query tag counts: %w", err)
+		}
+		tagCounts = counts
 	}
-	for _, a := range id.Aliases {
-		if clean := strings.ToLower(strings.TrimSpace(a)); clean != "" {
-			set[clean] = struct{}{}
+
+	// Aggregate counts case-insensitively while preserving representative casing.
+	lowerCounts := make(map[string]int, len(tagCounts))
+	lowerCaseName := make(map[string]string, len(tagCounts))
+	for tag, cnt := range tagCounts {
+		lower := strings.ToLower(tag)
+		lowerCounts[lower] += cnt
+		if _, ok := lowerCaseName[lower]; !ok {
+			lowerCaseName[lower] = tag
 		}
 	}
-	return set
+
+	configuredTags := config.DefaultTags()
+	if s.Config != nil && len(s.Config.Tags) > 0 {
+		configuredTags = s.Config.Tags
+	}
+
+	configuredKeys := make([]string, 0, len(configuredTags))
+	configuredLower := make(map[string]struct{}, len(configuredTags))
+	for k := range configuredTags {
+		configuredKeys = append(configuredKeys, k)
+		configuredLower[strings.ToLower(k)] = struct{}{}
+	}
+	configuredKeys = sortTagList(configuredKeys)
+
+	colorLabels := make([]map[string]interface{}, 0, len(configuredKeys))
+	for _, key := range configuredKeys {
+		def := configuredTags[key]
+		colorLabels = append(colorLabels, map[string]interface{}{
+			"tag":          key,
+			"display_name": def.Tag,
+			"color":        def.Color,
+			"count":        lowerCounts[strings.ToLower(key)],
+		})
+	}
+
+	customKeys := make([]string, 0)
+	for lower, name := range lowerCaseName {
+		if _, isConfigured := configuredLower[lower]; !isConfigured {
+			customKeys = append(customKeys, name)
+		}
+	}
+	sort.Slice(customKeys, func(i, j int) bool {
+		return strings.ToLower(customKeys[i]) < strings.ToLower(customKeys[j])
+	})
+
+	customTags := make([]map[string]interface{}, 0, len(customKeys))
+	for _, tag := range customKeys {
+		customTags = append(customTags, map[string]interface{}{
+			"tag":   tag,
+			"count": lowerCounts[strings.ToLower(tag)],
+		})
+	}
+
+	folderDisp := "None"
+	if folderName != "" {
+		folderDisp = strconv.Quote(folderName)
+	}
+	durMs := time.Since(t0).Seconds() * 1000.0
+	s.writeAccessLog("INFO", fmt.Sprintf(
+		"MCP access: list_tags(folder=%s) -> %d color_labels, %d custom_tags (%.1fms)",
+		folderDisp, len(colorLabels), len(customTags), durMs,
+	))
+
+	return map[string]interface{}{
+		"color_labels": colorLabels,
+		"custom_tags":  customTags,
+	}, nil
 }
 
-func (s *Server) expandExcludeFrom(raw []string) []string {
-	if len(raw) == 0 {
-		return nil
+func (s *Server) toolGetUserIdentity(args map[string]interface{}) (interface{}, error) {
+	t0 := time.Now()
+	var identity config.UserIdentity
+	if s.Config != nil {
+		identity = s.Config.UserIdentity()
+	} else {
+		identity = config.NewDefaultConfig().UserIdentity()
 	}
-	seen := make(map[string]struct{}, len(raw))
-	out := make([]string, 0, len(raw))
-	add := func(addr string) {
-		lower := strings.ToLower(strings.TrimSpace(addr))
-		if lower == "" {
-			return
-		}
-		if _, dup := seen[lower]; dup {
-			return
-		}
-		seen[lower] = struct{}{}
-		out = append(out, lower)
+	if identity.Aliases == nil {
+		identity.Aliases = make([]string, 0)
 	}
-	for _, item := range raw {
-		trimmed := strings.TrimSpace(item)
-		if strings.EqualFold(trimmed, "self") {
-			for selfAddr := range s.selfAddressSet() {
-				add(selfAddr)
-			}
-			continue
-		}
-		add(trimmed)
-	}
-	return out
-}
 
-func resolveMessageRootID(m *database.Message) string {
-	if m == nil {
-		return ""
-	}
-	if refs := parser.ExtractMsgIDs(m.ReferencesHeader); len(refs) > 0 {
-		return refs[0]
-	}
-	if inReplies := parser.ExtractMsgIDs(m.InReplyTo); len(inReplies) > 0 {
-		return inReplies[0]
-	}
-	if clean := parser.CleanMsgID(m.MessageID); clean != "" {
-		return clean
-	}
-	return fmt.Sprintf("local-%d", m.ID)
+	durMs := time.Since(t0).Seconds() * 1000.0
+	s.writeAccessLog("INFO", fmt.Sprintf(
+		"MCP access: get_user_identity() -> primary=%q, aliases=%d (%.1fms)",
+		identity.PrimaryEmail, len(identity.Aliases), durMs,
+	))
+
+	return map[string]interface{}{
+		"display_name":  identity.DisplayName,
+		"primary_email": identity.PrimaryEmail,
+		"aliases":       identity.Aliases,
+	}, nil
 }
 
 type threadCursor struct {
@@ -723,20 +677,20 @@ func (s *Server) toolListThreads(args map[string]interface{}) (interface{}, erro
 	threadMaps := make([]map[string]interface{}, 0, len(page))
 	for _, ts := range page {
 		threadMaps = append(threadMaps, map[string]interface{}{
-			"thread_id":              ts.threadID,
-			"root_message_id":        ts.rootMsgID,
-			"subject":                ts.subject,
-			"author_name":            ts.authorName,
-			"author_addr":            ts.authorAddr,
-			"latest_date":            ts.latestDate,
-			"patch_count_in_folder":  ts.patchCountInFolder,
+			"thread_id":                ts.threadID,
+			"root_message_id":          ts.rootMsgID,
+			"subject":                  ts.subject,
+			"author_name":              ts.authorName,
+			"author_addr":              ts.authorAddr,
+			"latest_date":              ts.latestDate,
+			"patch_count_in_folder":    ts.patchCountInFolder,
 			"total_messages_in_thread": ts.totalMessages,
-			"reply_count":            ts.replyCount,
-			"folder_message_ids":     ts.folderMessageIDs,
-			"tags":                   ts.tags,
-			"tags_consistent":        ts.tagsConsistent,
-			"has_my_reply":           ts.hasMyReply,
-			"has_unhydrated_replies": ts.hasUnhydratedReplies,
+			"reply_count":              ts.replyCount,
+			"folder_message_ids":       ts.folderMessageIDs,
+			"tags":                     ts.tags,
+			"tags_consistent":          ts.tagsConsistent,
+			"has_my_reply":             ts.hasMyReply,
+			"has_unhydrated_replies":   ts.hasUnhydratedReplies,
 		})
 	}
 
@@ -756,15 +710,4 @@ func (s *Server) toolListThreads(args map[string]interface{}) (interface{}, erro
 		"next_cursor":   nextCursor,
 		"threads":       threadMaps,
 	}, nil
-}
-
-func getBoolPtr(args map[string]interface{}, key string) *bool {
-	val, ok := args[key]
-	if !ok || val == nil {
-		return nil
-	}
-	if b, ok := val.(bool); ok {
-		return &b
-	}
-	return nil
 }

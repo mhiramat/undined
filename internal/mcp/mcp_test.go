@@ -10,6 +10,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -1047,5 +1048,131 @@ func TestMCPWriteDraftWithAttachments(t *testing.T) {
 		if !ok || resMap["success"] != false {
 			t.Errorf("write_draft_message(%q) = %v, want success=false rejection", blockedPath, blockedRes)
 		}
+	}
+}
+
+func cloneTestConfig(t *testing.T, cfg *config.Config) *config.Config {
+	t.Helper()
+	raw, err := json.Marshal(cfg)
+	if err != nil {
+		t.Fatalf("json.Marshal(cfg) failed: %v", err)
+	}
+	var cloned config.Config
+	if err := json.Unmarshal(raw, &cloned); err != nil {
+		t.Fatalf("json.Unmarshal(cfg) failed: %v", err)
+	}
+	// Preserve json:"-" fields so reflect.DeepEqual detects mutations to them as well.
+	cloned.Patchwork.TodoStatesKebab = cfg.Patchwork.TodoStatesKebab
+	cloned.Patchwork.DelegateUsersKebab = cfg.Patchwork.DelegateUsersKebab
+	return &cloned
+}
+
+func TestServerToolsDoNotMutateConfig(t *testing.T) {
+	mockPW := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case strings.Contains(r.URL.Path, "/patches/") && r.Method == "PATCH":
+			_, _ = w.Write([]byte(`{"id": 123, "state": "under-review"}`))
+		case strings.Contains(r.URL.Path, "/patches/"):
+			_, _ = w.Write([]byte(`[{"id": 123, "state": "new", "msgid": "ftrace-patch-1@kernel.org"}]`))
+		case strings.Contains(r.URL.Path, "/users/"):
+			_, _ = w.Write([]byte(`[{"id": 99, "username": "dev"}]`))
+		default:
+			_, _ = w.Write([]byte(`[]`))
+		}
+	}))
+	defer mockPW.Close()
+
+	server, db, store, cfg, _, _ := setupTestMCPEnv(t)
+	t.Cleanup(func() { _ = db.Close() })
+
+	cfg.Patchwork.URL = mockPW.URL
+	cfg.Patchwork.APIVersion = "1.4"
+	cfg.Patchwork.Token = "mock-token"
+	server.Patchwork = patchwork.NewClient(cfg, db, store)
+
+	wantCfg := cloneTestConfig(t, cfg)
+
+	ctx := context.Background()
+	calls := []struct {
+		name string
+		args map[string]interface{}
+	}{
+		{name: "list_recent_emails", args: map[string]interface{}{"folder": constants.FolderB4Imports}},
+		{name: "search_emails", args: map[string]interface{}{"query": "kprobe"}},
+		{name: "get_email", args: map[string]interface{}{"message_id": "ftrace-patch-1@kernel.org"}},
+		{name: "get_thread_context", args: map[string]interface{}{"message_id": "ftrace-patch-1@kernel.org"}},
+		{name: "list_tags", args: map[string]interface{}{}},
+		{name: "get_user_identity", args: map[string]interface{}{}},
+		{name: "list_threads", args: map[string]interface{}{"folder": constants.FolderB4Imports}},
+		{name: "update_email_tags", args: map[string]interface{}{
+			"message_ids": []string{"ftrace-patch-1@kernel.org"},
+			"add_tags":    []string{"$cl_1"},
+		}},
+		{name: "post_review_comment", args: map[string]interface{}{
+			"message_id": "ftrace-patch-1@kernel.org",
+			"target":     "kernel/trace/ftrace.c:51",
+			"comment":    "Looks clean.",
+		}},
+		{name: "create_review_draft", args: map[string]interface{}{
+			"target_message_id": "ftrace-patch-1@kernel.org",
+			"general_feedback":  "Ack.",
+		}},
+		{name: "write_draft_message", args: map[string]interface{}{
+			"target_message_id": "ftrace-patch-1@kernel.org",
+			"body":              "Reviewed-by: Kernel Developer <dev@kernel.org>",
+		}},
+		{name: "create_mail_draft", args: map[string]interface{}{
+			"to":      []string{"linux-kernel@vger.kernel.org"},
+			"subject": "Test draft",
+			"body":    "Hello kernel maintainers.\n",
+		}},
+		{name: "stage_patch_series", args: map[string]interface{}{
+			"series_key": "test/readonly-cfg:v1",
+			"to":         []string{"linux-kernel@vger.kernel.org"},
+			"messages": []interface{}{
+				map[string]interface{}{
+					"index":   1,
+					"subject": "[PATCH] sample patch",
+					"body":    "Commit message\n---\n kernel/trace/ftrace.c | 1 +\n 1 file changed, 1 insertion(+)\n\ndiff --git a/kernel/trace/ftrace.c b/kernel/trace/ftrace.c\n--- a/kernel/trace/ftrace.c\n+++ b/kernel/trace/ftrace.c\n@@ -1 +1 @@\n-old\n+new\n",
+				},
+			},
+		}},
+		{name: "export_thread_mbox", args: map[string]interface{}{
+			"message_id": "ftrace-patch-1@kernel.org",
+		}},
+		{name: "get_patchwork_patch_info", args: map[string]interface{}{
+			"message_id": "ftrace-patch-1@kernel.org",
+		}},
+		{name: "list_my_delegated_patches", args: map[string]interface{}{
+			"limit": 10,
+		}},
+		{name: "update_patchwork_patch", args: map[string]interface{}{
+			"patch_id": 123,
+			"state":    "under-review",
+		}},
+		{name: "import_patch_series_b4", args: map[string]interface{}{
+			"message_id_or_url": "nonexistent-b4-url",
+		}},
+	}
+
+	for _, tc := range calls {
+		res, callErr := server.CallTool(ctx, tc.name, tc.args)
+		if callErr != nil {
+			t.Fatalf("CallTool(%q) returned error: %v", tc.name, callErr)
+		}
+		if m, ok := res.(map[string]interface{}); ok {
+			if p, hasPath := m["mbox_path"].(string); hasPath && p != "" {
+				mboxPath := p
+				t.Cleanup(func() {
+					// Best-effort cleanup of test-created temporary mbox file.
+					_ = os.Remove(mboxPath)
+				})
+			}
+		}
+	}
+
+	if !reflect.DeepEqual(cfg, wantCfg) {
+		t.Fatalf("MCP tool execution mutated Config:\ngot:  %+v\nwant: %+v", cfg, wantCfg)
 	}
 }
