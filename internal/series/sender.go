@@ -475,11 +475,7 @@ func (m *Manager) buildItemRawEmail(series *database.PatchSeriesDraft, item *dat
 		}
 	}
 
-	smtpClient := m.SMTP
-	if smtpClient == nil {
-		smtpClient = smtp.NewClient(m.Config, m.Maildir, m.DB)
-	}
-	raw, _ := smtpClient.BuildPlainTextMessage(smtp.PlainTextMessageOptions{
+	raw, _ := smtp.BuildPlainTextMessage(m.Config, smtp.PlainTextMessageOptions{
 		To:           strings.Join(effTo, ", "),
 		Cc:           strings.Join(effCc, ", "),
 		Subject:      item.Subject,

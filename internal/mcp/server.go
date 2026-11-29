@@ -1991,9 +1991,8 @@ func (s *Server) toolWriteDraftMessage(toolName string, args map[string]interfac
 		subject = "(no subject)"
 	}
 
-	// Construct RFC 822 / MIME email via SMTP Client's BuildMessageWithAttachments
-	smtpClient := smtp.NewClient(s.Config, s.Maildir, s.DB)
-	rawMsg := smtpClient.BuildMessageWithAttachments(toAddr, subject, bodyText, ccAddr, inReplyToHdr, references, customFrom, attachments)
+	// Construct RFC 822 / MIME email using the stateless MIME builder
+	rawMsg := smtp.BuildMessageWithAttachments(s.Config, toAddr, subject, bodyText, ccAddr, inReplyToHdr, references, customFrom, attachments)
 
 	_ = s.Maildir.EnsureFolder(constants.FolderDrafts)
 	draftFolder, err := s.DB.GetOrCreateFolder(constants.FolderDrafts, false)

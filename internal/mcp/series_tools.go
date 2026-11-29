@@ -247,8 +247,7 @@ func (s *Server) toolCreateMailDraft(args map[string]interface{}) (interface{}, 
 	referencesHdr := formatReferencesHeader(refs, inReplyTo)
 
 	// Strictly build RFC 5322 email in memory without ever invoking SMTP transport.
-	smtpClient := smtp.NewClient(s.Config, s.Maildir, s.DB)
-	rawMsg, msgID := smtpClient.BuildPlainTextMessage(smtp.PlainTextMessageOptions{
+	rawMsg, msgID := smtp.BuildPlainTextMessage(s.Config, smtp.PlainTextMessageOptions{
 		To:           strings.Join(toAddrs, ", "),
 		Cc:           strings.Join(ccAddrs, ", "),
 		Subject:      subject,
@@ -465,8 +464,6 @@ func (s *Server) toolStagePatchSeries(args map[string]interface{}) (interface{},
 	totalCount := len(parsedMsgs)
 	cleanedParent := parser.CleanMsgID(inReplyTo)
 
-	smtpClient := smtp.NewClient(s.Config, s.Maildir, s.DB)
-
 	type stagedFile struct {
 		dbID int64
 		path string
@@ -514,7 +511,7 @@ func (s *Server) toolStagePatchSeries(args map[string]interface{}) (interface{},
 			{Name: "X-Undine-Series-Total", Value: strconv.Itoa(totalCount)},
 		}
 
-		rawMsg, builtMsgID := smtpClient.BuildPlainTextMessage(smtp.PlainTextMessageOptions{
+		rawMsg, builtMsgID := smtp.BuildPlainTextMessage(s.Config, smtp.PlainTextMessageOptions{
 			To:           strings.Join(effTo, ", "),
 			Cc:           strings.Join(effCc, ", "),
 			Subject:      msgInput.Subject,

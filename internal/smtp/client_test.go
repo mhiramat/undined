@@ -664,3 +664,32 @@ func TestSendMessage_EnforcesSTARTTLSWhenConfigured(t *testing.T) {
 		t.Errorf("SendMessage error = %q, want message mentioning STARTTLS", err.Error())
 	}
 }
+
+func TestStatelessMIMEBuilders(t *testing.T) {
+	rawPlain, msgID := BuildPlainTextMessage(nil, PlainTextMessageOptions{
+		To:        "reviewer@kernel.org",
+		Subject:   "Stateless plain message",
+		Body:      "Body without trailing newline",
+		InReplyTo: "<parent@kernel.org>",
+	})
+	if msgID == "" {
+		t.Fatalf("BuildPlainTextMessage() msgID = \"\", want non-empty")
+	}
+	if want := "From: " + constants.DefaultFromEmail; !strings.Contains(rawPlain, want) {
+		t.Errorf("BuildPlainTextMessage() =\n%s\nwant substring %q", rawPlain, want)
+	}
+	if want := "In-Reply-To: <parent@kernel.org>"; !strings.Contains(rawPlain, want) {
+		t.Errorf("BuildPlainTextMessage() =\n%s\nwant substring %q", rawPlain, want)
+	}
+	if want := "Body without trailing newline\n"; !strings.HasSuffix(rawPlain, want) {
+		t.Errorf("BuildPlainTextMessage() = %q, want suffix %q", rawPlain, want)
+	}
+
+	rawSimple := BuildMessage(nil, "to@example.com", "Subject", "Hello", "cc@example.com", "", "", "")
+	if want := "@undined.local>"; !strings.Contains(rawSimple, want) {
+		t.Errorf("BuildMessage(nil, ...) =\n%s\nwant substring %q", rawSimple, want)
+	}
+	if want := "From: " + constants.DefaultFromEmail; !strings.Contains(rawSimple, want) {
+		t.Errorf("BuildMessage(nil, ...) =\n%s\nwant substring %q", rawSimple, want)
+	}
+}
