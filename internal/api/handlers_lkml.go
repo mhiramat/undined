@@ -29,6 +29,13 @@ func (s *Server) draftService() *service.DraftService {
 	)
 }
 
+func coalesceStr(primary, fallback string) string {
+	if primary != "" {
+		return primary
+	}
+	return fallback
+}
+
 func (s *Server) handleB4Import(w http.ResponseWriter, r *http.Request) {
 	var body struct {
 		MessageID string `json:"message_id"`
@@ -57,8 +64,7 @@ func (s *Server) handleB4Import(w http.ResponseWriter, r *http.Request) {
 		})
 	}
 
-	w.Header().Set("Content-Type", "application/json")
-	_ = json.NewEncoder(w).Encode(map[string]any{
+	writeJSON(w, http.StatusOK, map[string]any{
 		"success":        true,
 		"message_id":     body.MessageID,
 		"imported_count": len(res),
@@ -99,8 +105,7 @@ func (s *Server) handleB4Apply(w http.ResponseWriter, r *http.Request) {
 		})
 	}
 
-	w.Header().Set("Content-Type", "application/json")
-	_ = json.NewEncoder(w).Encode(res)
+	writeJSON(w, http.StatusOK, res)
 }
 
 func (s *Server) handleB4Abort(w http.ResponseWriter, r *http.Request) {
@@ -116,6 +121,7 @@ func (s *Server) handleB4Abort(w http.ResponseWriter, r *http.Request) {
 		OriginalBranch string `json:"original_branch"`
 		HeadBefore     string `json:"head_before"`
 	}
+	// Body is optional when aborting active apply state; ignore decode errors cleanly.
 	_ = json.NewDecoder(r.Body).Decode(&body)
 
 	res, err := s.B4.AbortApply(body.TargetGitRepo, body.BranchName, body.BaseCommit, body.OriginalBranch, body.HeadBefore)
@@ -135,8 +141,7 @@ func (s *Server) handleB4Abort(w http.ResponseWriter, r *http.Request) {
 		})
 	}
 
-	w.Header().Set("Content-Type", "application/json")
-	_ = json.NewEncoder(w).Encode(res)
+	writeJSON(w, http.StatusOK, res)
 }
 
 func (s *Server) handleReviewTrigger(w http.ResponseWriter, r *http.Request) {
@@ -156,14 +161,11 @@ func (s *Server) handleReviewTrigger(w http.ResponseWriter, r *http.Request) {
 
 	res, err := s.Review.TriggerReview(body.MessageID, body.CommitID)
 	if err != nil {
-		w.Header().Set("Content-Type", "application/json")
-		w.WriteHeader(http.StatusConflict)
-		_ = json.NewEncoder(w).Encode(map[string]any{"detail": err.Error()})
+		writeJSON(w, http.StatusConflict, map[string]any{"detail": err.Error()})
 		return
 	}
 
-	w.Header().Set("Content-Type", "application/json")
-	_ = json.NewEncoder(w).Encode(res)
+	writeJSON(w, http.StatusOK, res)
 }
 
 func (s *Server) handleReviewStatus(w http.ResponseWriter, r *http.Request) {
@@ -172,21 +174,17 @@ func (s *Server) handleReviewStatus(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	st := s.Review.GetStatus()
-	w.Header().Set("Content-Type", "application/json")
-	_ = json.NewEncoder(w).Encode(st)
+	writeJSON(w, http.StatusOK, s.Review.GetStatus())
 }
 
 func (s *Server) handleReviewCancel(w http.ResponseWriter, r *http.Request) {
 	var body struct {
 		MessageID string `json:"message_id"`
 	}
+	// Message ID may be passed via JSON body or URL query parameter.
 	_ = json.NewDecoder(r.Body).Decode(&body)
 
-	targetID := body.MessageID
-	if targetID == "" {
-		targetID = r.URL.Query().Get("message_id")
-	}
+	targetID := coalesceStr(body.MessageID, r.URL.Query().Get("message_id"))
 
 	if s.Review == nil {
 		http.Error(w, "review runner not configured", http.StatusInternalServerError)
@@ -194,8 +192,7 @@ func (s *Server) handleReviewCancel(w http.ResponseWriter, r *http.Request) {
 	}
 
 	cancelled := s.Review.CancelReview(targetID)
-	w.Header().Set("Content-Type", "application/json")
-	_ = json.NewEncoder(w).Encode(map[string]any{
+	writeJSON(w, http.StatusOK, map[string]any{
 		"success":    true,
 		"status":     "ok",
 		"cancelled":  cancelled,
@@ -228,8 +225,7 @@ func (s *Server) handlePreviewQuote(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	w.Header().Set("Content-Type", "application/json")
-	_ = json.NewEncoder(w).Encode(map[string]any{
+	writeJSON(w, http.StatusOK, map[string]any{
 		"quote_text": quoteText,
 		"body":       quoteText,
 		"quote":      quoteText,
@@ -254,17 +250,14 @@ func (s *Server) handleOpenEditor(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	w.Header().Set("Content-Type", "application/json")
-	_ = json.NewEncoder(w).Encode(res)
+	writeJSON(w, http.StatusOK, res)
 }
 
 // maxComposerRequestBodyBytes caps JSON composer payloads (~25 MiB attachments with base64 overhead + body).
 const maxComposerRequestBodyBytes = 40 << 20
 
 func writeComposerDetailError(w http.ResponseWriter, status int, detail string) {
-	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(status)
-	_ = json.NewEncoder(w).Encode(map[string]any{
+	writeJSON(w, status, map[string]any{
 		"success": false,
 		"detail":  detail,
 	})
@@ -291,24 +284,11 @@ func (s *Server) handleSaveDraft(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	toAddr := body.ToAddr
-	if toAddr == "" {
-		toAddr = body.To
-	}
-	bodyText := body.BodyText
-	if bodyText == "" {
-		bodyText = body.Body
-	}
-	ccAddr := body.CcAddr
-	if ccAddr == "" {
-		ccAddr = body.Cc
-	}
-
 	res, err := s.draftService().SaveDraft(service.SaveDraftRequest{
-		To:          toAddr,
+		To:          coalesceStr(body.ToAddr, body.To),
 		Subject:     body.Subject,
-		Body:        bodyText,
-		Cc:          ccAddr,
+		Body:        coalesceStr(body.BodyText, body.Body),
+		Cc:          coalesceStr(body.CcAddr, body.Cc),
 		InReplyTo:   body.InReplyTo,
 		References:  body.References,
 		CustomFrom:  body.CustomFrom,
@@ -329,8 +309,7 @@ func (s *Server) handleSaveDraft(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	w.Header().Set("Content-Type", "application/json")
-	_ = json.NewEncoder(w).Encode(map[string]any{
+	writeJSON(w, http.StatusOK, map[string]any{
 		"success":     true,
 		"status":      "ok",
 		"message_id":  res.MessageID,
@@ -361,19 +340,6 @@ func (s *Server) handleSMTPSend(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	toAddr := body.ToAddr
-	if toAddr == "" {
-		toAddr = body.To
-	}
-	bodyText := body.BodyText
-	if bodyText == "" {
-		bodyText = body.Body
-	}
-	ccAddr := body.CcAddr
-	if ccAddr == "" {
-		ccAddr = body.Cc
-	}
-
 	var origRefStr string
 	switch v := body.OrigMsgID.(type) {
 	case string:
@@ -385,10 +351,10 @@ func (s *Server) handleSMTPSend(w http.ResponseWriter, r *http.Request) {
 	}
 
 	res, err := s.draftService().SendMessage(service.SendMessageRequest{
-		To:          toAddr,
-		Cc:          ccAddr,
+		To:          coalesceStr(body.ToAddr, body.To),
+		Cc:          coalesceStr(body.CcAddr, body.Cc),
 		Subject:     body.Subject,
-		Body:        bodyText,
+		Body:        coalesceStr(body.BodyText, body.Body),
 		InReplyTo:   body.InReplyTo,
 		References:  body.References,
 		OrigMsgID:   origRefStr,
@@ -409,8 +375,7 @@ func (s *Server) handleSMTPSend(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	w.Header().Set("Content-Type", "application/json")
-	_ = json.NewEncoder(w).Encode(map[string]any{
+	writeJSON(w, http.StatusOK, map[string]any{
 		"success": res.Success,
 		"message": res.Message,
 	})

@@ -1,7 +1,6 @@
 package api
 
 import (
-	"encoding/json"
 	"net/http"
 	"strconv"
 
@@ -58,13 +57,11 @@ func (s *Server) handleGetConfig(w http.ResponseWriter, r *http.Request) {
 		},
 	}
 
-	w.Header().Set("Content-Type", "application/json")
-	_ = json.NewEncoder(w).Encode(res)
+	writeJSON(w, http.StatusOK, res)
 }
 
 func (s *Server) handleGetTags(w http.ResponseWriter, r *http.Request) {
-	w.Header().Set("Content-Type", "application/json")
-	_ = json.NewEncoder(w).Encode(s.Config.Tags)
+	writeJSON(w, http.StatusOK, s.Config.Tags)
 }
 
 func (s *Server) handleListFolders(w http.ResponseWriter, r *http.Request) {
@@ -74,8 +71,7 @@ func (s *Server) handleListFolders(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	w.Header().Set("Content-Type", "application/json")
-	_ = json.NewEncoder(w).Encode(folders)
+	writeJSON(w, http.StatusOK, folders)
 }
 
 func (s *Server) handleSyncFullFolder(w http.ResponseWriter, r *http.Request) {
@@ -114,8 +110,7 @@ func (s *Server) handleSyncFullFolder(w http.ResponseWriter, r *http.Request) {
 		statusStr = "completed"
 	}
 
-	w.Header().Set("Content-Type", "application/json")
-	_ = json.NewEncoder(w).Encode(map[string]any{
+	writeJSON(w, http.StatusOK, map[string]any{
 		"status":        statusStr,
 		"folder_id":     folderID,
 		"folder_name":   folder.Name,
@@ -144,8 +139,7 @@ func (s *Server) handleGetFolderSyncStatus(w http.ResponseWriter, r *http.Reques
 	}
 
 	st := s.IMAP.GetSyncStatus(folderID)
-	w.Header().Set("Content-Type", "application/json")
-	_ = json.NewEncoder(w).Encode(st)
+	writeJSON(w, http.StatusOK, st)
 }
 
 func (s *Server) handleCancelFolderSync(w http.ResponseWriter, r *http.Request) {
@@ -168,8 +162,7 @@ func (s *Server) handleCancelFolderSync(w http.ResponseWriter, r *http.Request) 
 	}
 
 	cancelled := s.IMAP.CancelFolderSync(folderID)
-	w.Header().Set("Content-Type", "application/json")
-	_ = json.NewEncoder(w).Encode(map[string]any{
+	writeJSON(w, http.StatusOK, map[string]any{
 		"status":    "ok",
 		"cancelled": cancelled,
 		"folder_id": folderID,

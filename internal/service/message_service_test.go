@@ -324,3 +324,138 @@ func TestMessageServiceHydrateAndValidationGuards(t *testing.T) {
 		t.Errorf("uninit Search err = %v, want ErrDatabaseNotInitialized", err)
 	}
 }
+
+func TestMessageServiceDetailAttachmentAndRawHeaders(t *testing.T) {
+	cfg, db, md, ms, _ := setupMessageServiceTestEnv(t)
+
+	folder, err := db.GetOrCreateFolder("INBOX", false)
+	if err != nil {
+		t.Fatalf("GetOrCreateFolder failed: %v", err)
+	}
+
+	rawMultipart := strings.Join([]string{
+		"From: Kernel Developer <dev@kernel.org>",
+		"To: linux-kernel@vger.kernel.org",
+		"Subject: [PATCH] ftrace: sample attachment test",
+		"Message-ID: <detail-svc-1@kernel.org>",
+		"MIME-Version: 1.0",
+		"Content-Type: multipart/mixed; boundary=\"bnd123\"",
+		"",
+		"--bnd123",
+		"Content-Type: text/plain; charset=utf-8",
+		"",
+		"Summary body",
+		"---",
+		" kernel/trace/ftrace.c | 2 +-",
+		" 1 file changed, 1 insertion(+), 1 deletion(-)",
+		"",
+		"diff --git a/kernel/trace/ftrace.c b/kernel/trace/ftrace.c",
+		"--- a/kernel/trace/ftrace.c",
+		"+++ b/kernel/trace/ftrace.c",
+		"@@ -1 +1 @@",
+		"-old",
+		"+new",
+		"",
+		"--bnd123",
+		"Content-Type: text/plain; name=\"trace.log\"",
+		"Content-Disposition: attachment; filename=\"trace.log\"",
+		"",
+		"sample log bytes",
+		"--bnd123--",
+		"",
+	}, "\r\n")
+
+	diskPath, err := md.AddMessage("INBOX", []byte(rawMultipart), "")
+	if err != nil {
+		t.Fatalf("AddMessage failed: %v", err)
+	}
+	msgID, err := ms.IndexEmailFile(folder.ID, diskPath)
+	if err != nil {
+		t.Fatalf("IndexEmailFile failed: %v", err)
+	}
+
+	svc := NewMessageService(cfg, db, md, nil, nil, nil)
+	cmtSvc := NewCommentService(db, nil)
+
+	if _, err := cmtSvc.SaveComment(&database.PatchComment{
+		MessageID: "detail-svc-1@kernel.org",
+		FilePath:  "kernel/trace/ftrace.c",
+		LineNo:    1,
+		Side:      "new",
+		Text:      "Looks clean",
+	}); err != nil {
+		t.Fatalf("SaveComment failed: %v", err)
+	}
+
+	gotID, ok := svc.LookupLocalMessageID("detail-svc-1@kernel.org")
+	if !ok || gotID != msgID {
+		t.Fatalf("LookupLocalMessageID = (%d, %v), want (%d, true)", gotID, ok, msgID)
+	}
+
+	detail, err := svc.GetMessageDetail(strconv.FormatInt(msgID, 10), cmtSvc, nil)
+	if err != nil {
+		t.Fatalf("GetMessageDetail failed: %v", err)
+	}
+	if detail.Message == nil || detail.Message.ID != msgID {
+		t.Fatalf("detail.Message = %+v, want ID %d", detail.Message, msgID)
+	}
+	if len(detail.Attachments) != 1 || detail.Attachments[0].FileName != "trace.log" {
+		t.Fatalf("detail.Attachments = %+v, want 1 attachment named trace.log", detail.Attachments)
+	}
+	if detail.Patch == nil || !detail.Patch.IsPatch {
+		t.Fatalf("detail.Patch = %+v, want parsed IsPatch=true", detail.Patch)
+	}
+	if len(detail.Comments) != 1 || detail.Comments[0].Text != "Looks clean" {
+		t.Fatalf("detail.Comments = %+v, want 1 comment", detail.Comments)
+	}
+	wantLoreURL := "https://lore.kernel.org/r/detail-svc-1@kernel.org"
+	if detail.LoreURL != wantLoreURL {
+		t.Errorf("detail.LoreURL = %q, want %q", detail.LoreURL, wantLoreURL)
+	}
+
+	att, err := svc.GetAttachment(strconv.FormatInt(msgID, 10), 0)
+	if err != nil {
+		t.Fatalf("GetAttachment(0) failed: %v", err)
+	}
+	if att.FileName != "trace.log" || string(att.Payload) != "sample log bytes" {
+		t.Errorf("GetAttachment(0) = (%q, %q), want (trace.log, sample log bytes)", att.FileName, string(att.Payload))
+	}
+	if _, err := svc.GetAttachment(strconv.FormatInt(msgID, 10), 99); !errors.Is(err, ErrAttachmentOutOfBounds) {
+		t.Errorf("GetAttachment(99) err = %v, want ErrAttachmentOutOfBounds", err)
+	}
+	if _, err := svc.GetAttachment(strconv.FormatInt(msgID, 10), -1); !errors.Is(err, ErrAttachmentOutOfBounds) {
+		t.Errorf("GetAttachment(-1) err = %v, want ErrAttachmentOutOfBounds", err)
+	}
+
+	hdrs, err := svc.GetRawHeaders("detail-svc-1@kernel.org")
+	if err != nil {
+		t.Fatalf("GetRawHeaders failed: %v", err)
+	}
+	if hdrs.MessageID != "<detail-svc-1@kernel.org>" || !strings.Contains(hdrs.RawHeaders, "MIME-Version: 1.0") {
+		t.Errorf("GetRawHeaders = %+v, want wrapped Message-ID and MIME-Version header", hdrs)
+	}
+
+	// Verify DB-only fallback (no FilePath on disk): synthesized headers & ErrMessageFileMissing.
+	noFileID, err := db.UpsertHeaderSummary(database.MessageRecord{
+		FolderID:  folder.ID,
+		MessageID: "no-file-hdr@kernel.org",
+		FromName:  "Kernel Developer",
+		FromAddr:  "dev@kernel.org",
+		ToAddr:    "linux-kernel@vger.kernel.org",
+		Subject:   "No backing file",
+		Date:      "Mon, 1 Jan 2026 00:00:00 +0000",
+	})
+	if err != nil {
+		t.Fatalf("UpsertHeaderSummary failed: %v", err)
+	}
+	if _, err := svc.GetAttachment(strconv.FormatInt(noFileID, 10), 0); !errors.Is(err, ErrMessageFileMissing) {
+		t.Errorf("GetAttachment(no file) err = %v, want ErrMessageFileMissing", err)
+	}
+	synthHdrs, err := svc.GetRawHeaders("no-file-hdr@kernel.org")
+	if err != nil {
+		t.Fatalf("GetRawHeaders(no file) failed: %v", err)
+	}
+	if !strings.Contains(synthHdrs.RawHeaders, "Subject: No backing file") {
+		t.Errorf("synthesized RawHeaders = %q, want Subject: No backing file", synthHdrs.RawHeaders)
+	}
+}

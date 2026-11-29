@@ -1,23 +1,17 @@
 package api
 
 import (
-	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
 	"net/url"
-	"os"
 	"strconv"
-	"strings"
 
 	"github.com/go-chi/chi/v5"
 
-	"undined-go/internal/constants"
-	"undined-go/internal/lkml/patch"
 	"undined-go/internal/service"
 	"undined-go/internal/storage/database"
-	"undined-go/internal/storage/parser"
 )
 
 func (s *Server) commentService() *service.CommentService {
@@ -46,17 +40,33 @@ func (s *Server) attachTagInfo(m *database.Message) {
 	s.messageService().AttachTagInfo(m)
 }
 
+func parseBoolField(r *http.Request, primary, fallback string, defVal bool) bool {
+	var raw map[string]any
+	if err := json.NewDecoder(r.Body).Decode(&raw); err != nil {
+		return defVal
+	}
+	for _, key := range []string{primary, fallback} {
+		if key == "" {
+			continue
+		}
+		if v, ok := raw[key]; ok {
+			if b, ok := v.(bool); ok {
+				return b
+			}
+		}
+	}
+	return defVal
+}
+
 func (s *Server) handleListMessages(w http.ResponseWriter, r *http.Request) {
 	if msgID := r.URL.Query().Get("msgid"); msgID != "" {
 		msg, err := s.resolveMessage(msgID)
 		if err != nil || msg == nil {
-			w.Header().Set("Content-Type", "application/json")
-			_ = json.NewEncoder(w).Encode([]*database.Message{})
+			writeJSON(w, http.StatusOK, []*database.Message{})
 			return
 		}
 		s.attachTagInfo(msg)
-		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode([]*database.Message{msg})
+		writeJSON(w, http.StatusOK, []*database.Message{msg})
 		return
 	}
 
@@ -102,167 +112,45 @@ func (s *Server) handleListMessages(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	w.Header().Set("Content-Type", "application/json")
-	_ = json.NewEncoder(w).Encode(msgs)
+	writeJSON(w, http.StatusOK, msgs)
+}
+
+func (s *Server) activeReviewRefs() []service.ActiveReviewRef {
+	if s.Review == nil {
+		return nil
+	}
+	st := s.Review.GetStatus()
+	refs := make([]service.ActiveReviewRef, 0, 1+len(st.Queue))
+	if st.ActiveMessageID != "" || st.ActiveCommitID != "" {
+		refs = append(refs, service.ActiveReviewRef{
+			MessageID:  st.ActiveMessageID,
+			CommitID:   st.ActiveCommitID,
+			ReviewDBID: st.ActiveReviewDBID,
+		})
+	}
+	for _, qj := range st.Queue {
+		refs = append(refs, service.ActiveReviewRef{
+			MessageID:  qj.MessageID,
+			CommitID:   qj.CommitID,
+			ReviewDBID: qj.ReviewDBID,
+		})
+	}
+	return refs
 }
 
 func (s *Server) handleGetMessageDetail(w http.ResponseWriter, r *http.Request) {
 	idParam := chi.URLParam(r, "id")
-	msg, err := s.resolveMessage(idParam)
-	if err != nil || msg == nil {
-		http.Error(w, "Message not found", http.StatusNotFound)
+	detail, err := s.messageService().GetMessageDetail(idParam, s.commentService(), s.activeReviewRefs())
+	if err != nil {
+		if errors.Is(err, service.ErrMessageNotFound) || errors.Is(err, service.ErrEmptyMessageID) {
+			http.Error(w, "Message not found", http.StatusNotFound)
+			return
+		}
+		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
 
-	// Auto-hydrate if file is missing but IMAP UID is known
-	msg = s.ensureMessageHydrated(msg)
-
-	s.attachTagInfo(msg)
-
-	isAIReview := msg.IsAIReview || msg.FolderName == constants.FolderAIReviews || msg.FromName == "AI review"
-	var reviewedMsg *database.ReviewedMessage
-
-	// Parse diff if message is a patch or contains inline diff and not an AI review
-	var parsedDiff *patch.ParsedEmailDiff
-	if !isAIReview && msg.BodyPlain != "" && (msg.IsPatch || strings.Contains(msg.BodyPlain, "diff --git") || strings.Contains(msg.BodyPlain, "--- a/")) {
-		parsedDiff = patch.Parse(msg.BodyPlain)
-		if parsedDiff != nil && !parsedDiff.IsPatch && msg.IsPatch {
-			msg.IsPatch = false
-			_ = s.DB.SetMessageIsPatch(msg.ID, false)
-		} else if parsedDiff != nil && parsedDiff.IsPatch && !msg.IsPatch {
-			msg.IsPatch = true
-			_ = s.DB.SetMessageIsPatch(msg.ID, true)
-		}
-	}
-
-	// Fetch inline comments; gracefully fall back to an empty slice on DB read error so message detail still renders.
-	var comments []*database.PatchComment
-	if !isAIReview && msg.MessageID != "" {
-		comments, _ = s.commentService().ListComments(msg.MessageID, "")
-	}
-	if comments == nil {
-		comments = make([]*database.PatchComment, 0)
-	}
-
-	// Fetch review commit ID
-	revCommit := msg.ReviewCommitID
-	if revCommit == "" && msg.MessageID != "" {
-		revCommit, _ = s.DB.GetReviewCommit(msg.MessageID)
-	}
-
-	// Fetch parent info
-	var missingParent bool
-	var primaryParentID string
-	var parentInfo *database.ParentInfo
-	var aiReviewMsg *database.ReviewedMessage
-	var baseCommit string
-	if parsedDiff != nil && parsedDiff.BaseCommit != "" {
-		baseCommit = parsedDiff.BaseCommit
-	} else if !isAIReview && msg.BodyPlain != "" {
-		baseCommit = patch.ExtractBaseCommit(msg.BodyPlain)
-	}
-	if !isAIReview {
-		missingParent, primaryParentID, parentInfo = s.DB.FindParentInfo(msg.InReplyTo, msg.ReferencesHeader, &msg.FolderID, msg.MessageID)
-		if baseCommit == "" && primaryParentID != "" {
-			if parentMsg, err := s.DB.GetMessageByMsgID(primaryParentID); err == nil && parentMsg != nil && parentMsg.BodyPlain != "" {
-				baseCommit = patch.ExtractBaseCommit(parentMsg.BodyPlain)
-			}
-		}
-		if parsedDiff != nil && parsedDiff.BaseCommit == "" && baseCommit != "" {
-			parsedDiff.BaseCommit = baseCommit
-		}
-		if aiRev, err := s.DB.FindAIReviewMessage(msg); err == nil && aiRev != nil {
-			aiReviewMsg = aiRev
-			msg.AIReviewMessage = aiRev
-			msg.HasAIReview = true
-		}
-		// If DB doesn't have it yet, check if review runner has active/queued job with ReviewDBID
-		if aiReviewMsg == nil && s.Review != nil {
-			st := s.Review.GetStatus()
-			cleanMid := parser.CleanMsgID(msg.MessageID)
-			matches := func(jMsgID, jCommitID string, revDBID *int64) *database.ReviewedMessage {
-				cMid := parser.CleanMsgID(jMsgID)
-				if (cleanMid != "" && cMid == cleanMid) || (revCommit != "" && jCommitID == revCommit) {
-					if revDBID != nil && *revDBID > 0 {
-						if revM, _ := s.DB.GetMessageByID(*revDBID); revM != nil {
-							return &database.ReviewedMessage{
-								ID:         revM.ID,
-								MessageID:  revM.MessageID,
-								FolderID:   revM.FolderID,
-								FolderName: constants.FolderAIReviews,
-								Subject:    revM.Subject,
-								CommitID:   jCommitID,
-							}
-						}
-					}
-				}
-				return nil
-			}
-			if st.ActiveMessageID != "" || st.ActiveCommitID != "" {
-				aiReviewMsg = matches(st.ActiveMessageID, st.ActiveCommitID, st.ActiveReviewDBID)
-			}
-			if aiReviewMsg == nil {
-				for _, qj := range st.Queue {
-					if m := matches(qj.MessageID, qj.CommitID, qj.ReviewDBID); m != nil {
-						aiReviewMsg = m
-						break
-					}
-				}
-			}
-			if aiReviewMsg != nil {
-				msg.AIReviewMessage = aiReviewMsg
-				msg.HasAIReview = true
-			}
-		}
-	} else {
-		msg.IsAIReview = true
-		msg.MessageID = ""
-		msg.IsPatch = false
-		if rev, err := s.DB.FindReviewedMessage(msg); err == nil && rev != nil {
-			reviewedMsg = rev
-			msg.ReviewedMessage = rev
-		}
-	}
-
-	loreURL := ""
-	if !isAIReview && msg.MessageID != "" {
-		cleaned := parser.CleanMsgID(msg.MessageID)
-		if cleaned != "" {
-			loreURL = fmt.Sprintf("https://lore.kernel.org/r/%s", cleaned)
-		}
-	}
-
-	// Extract attachments if message has a backing file
-	attachments := []*parser.Attachment{}
-	if msg.FilePath != "" {
-		if rawBytes, err := os.ReadFile(msg.FilePath); err == nil {
-			if atts, err := parser.ExtractAttachments(rawBytes); err == nil && len(atts) > 0 {
-				attachments = atts
-			}
-		}
-	}
-	msg.Attachments = attachments
-
-	res := map[string]any{
-		"message":           msg,
-		"attachments":       attachments,
-		"patch":             parsedDiff,
-		"parsed_diff":       parsedDiff,
-		"base_commit":       baseCommit,
-		"comments":          comments,
-		"review_commit_id":  revCommit,
-		"missing_parent":    missingParent,
-		"parent_msgid":      primaryParentID,
-		"parent_info":       parentInfo,
-		"primary_parent_id": primaryParentID,
-		"reviewed_message":  reviewedMsg,
-		"ai_review_message": aiReviewMsg,
-		"has_ai_review":     aiReviewMsg != nil,
-		"lore_url":          loreURL,
-	}
-
-	w.Header().Set("Content-Type", "application/json")
-	_ = json.NewEncoder(w).Encode(res)
+	writeJSON(w, http.StatusOK, detail)
 }
 
 func (s *Server) handleGetAttachment(w http.ResponseWriter, r *http.Request) {
@@ -275,106 +163,56 @@ func (s *Server) handleGetAttachment(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	msg, err := s.resolveMessage(idParam)
-	if err != nil || msg == nil {
-		http.Error(w, "Message not found", http.StatusNotFound)
-		return
-	}
-
-	// Auto-hydrate if file is missing but IMAP UID is known
-	msg = s.ensureMessageHydrated(msg)
-
-	if msg.FilePath == "" {
-		http.Error(w, "Message file not available on disk", http.StatusNotFound)
-		return
-	}
-
-	data, err := os.ReadFile(msg.FilePath)
+	att, err := s.messageService().GetAttachment(idParam, index)
 	if err != nil {
-		http.Error(w, "Failed to read message file from disk", http.StatusInternalServerError)
+		switch {
+		case errors.Is(err, service.ErrMessageNotFound) || errors.Is(err, service.ErrEmptyMessageID):
+			http.Error(w, "Message not found", http.StatusNotFound)
+		case errors.Is(err, service.ErrMessageFileMissing):
+			http.Error(w, "Message file not available on disk", http.StatusNotFound)
+		case errors.Is(err, service.ErrAttachmentOutOfBounds):
+			http.Error(w, "Attachment index out of bounds", http.StatusNotFound)
+		default:
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+		}
 		return
 	}
-
-	attachments, err := parser.ExtractAttachments(data)
-	if err != nil {
-		http.Error(w, "Failed to parse message MIME structure", http.StatusInternalServerError)
-		return
-	}
-
-	if index >= len(attachments) {
-		http.Error(w, "Attachment index out of bounds", http.StatusNotFound)
-		return
-	}
-
-	att := attachments[index]
 
 	// Format safe Content-Disposition with RFC 5987 / RFC 6266 filename*
-	filename := parser.SanitizeAttachmentFileName(att.FileName, att.Index, att.ContentType)
-	encodedFilename := url.PathEscape(filename)
-	disposition := fmt.Sprintf(`attachment; filename="%s"; filename*=UTF-8''%s`, filename, encodedFilename)
+	encodedFilename := url.PathEscape(att.FileName)
+	disposition := fmt.Sprintf(`attachment; filename="%s"; filename*=UTF-8''%s`, att.FileName, encodedFilename)
 
-	contentType := att.ContentType
-	if contentType == "" {
-		contentType = "application/octet-stream"
-	}
-
-	w.Header().Set("Content-Type", contentType)
+	w.Header().Set("Content-Type", att.ContentType)
 	w.Header().Set("Content-Disposition", disposition)
 	w.Header().Set("Content-Length", strconv.Itoa(len(att.Payload)))
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.Header().Set("Content-Security-Policy", "default-src 'none'")
 	w.WriteHeader(http.StatusOK)
+	// Best-effort attachment stream write after headers are committed.
 	_, _ = w.Write(att.Payload)
 }
 
 func (s *Server) handleGetMessageRawHeader(w http.ResponseWriter, r *http.Request) {
 	idParam := chi.URLParam(r, "id")
-	msg, err := s.resolveMessage(idParam)
-	if err != nil || msg == nil {
-		http.Error(w, "Message not found", http.StatusNotFound)
+	res, err := s.messageService().GetRawHeaders(idParam)
+	if err != nil {
+		if errors.Is(err, service.ErrMessageNotFound) || errors.Is(err, service.ErrEmptyMessageID) {
+			http.Error(w, "Message not found", http.StatusNotFound)
+			return
+		}
+		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
-	}
-
-	var rawHeaders string
-	if msg.FilePath != "" {
-		if content, err := os.ReadFile(msg.FilePath); err == nil {
-			if idx := bytes.Index(content, []byte("\r\n\r\n")); idx != -1 {
-				rawHeaders = string(content[:idx])
-			} else if idx := bytes.Index(content, []byte("\n\n")); idx != -1 {
-				rawHeaders = string(content[:idx])
-			} else {
-				rawHeaders = string(content)
-			}
-		}
-	}
-
-	if rawHeaders == "" {
-		// Fallback synthesized headers
-		msgID := msg.MessageID
-		if msgID != "" && !strings.HasPrefix(msgID, "<") && !strings.HasSuffix(msgID, ">") {
-			msgID = fmt.Sprintf("<%s>", msgID)
-		}
-		rawHeaders = fmt.Sprintf("From: %s <%s>\nTo: %s\nSubject: %s\nDate: %s\nMessage-ID: %s\n",
-			msg.FromName, msg.FromAddr, msg.ToAddr, msg.Subject, msg.Date, msgID)
 	}
 
 	// Client explicitly requested plain text
 	if r.Header.Get("Accept") == "text/plain" {
 		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
-		w.Write([]byte(rawHeaders))
+		// Best-effort plain-text header write.
+		_, _ = w.Write([]byte(res.RawHeaders))
 		return
 	}
 
-	msgID := msg.MessageID
-	if msgID != "" && !strings.HasPrefix(msgID, "<") && !strings.HasSuffix(msgID, ">") {
-		msgID = fmt.Sprintf("<%s>", msgID)
-	}
-
-	w.Header().Set("Content-Type", "application/json")
-	_ = json.NewEncoder(w).Encode(map[string]any{
-		"message_id":  msgID,
-		"raw_headers": rawHeaders,
-	})
+	writeJSON(w, http.StatusOK, res)
 }
 
 func (s *Server) handleGetMessageMboxPath(w http.ResponseWriter, r *http.Request) {
@@ -386,8 +224,7 @@ func (s *Server) handleGetMessageMboxPath(w http.ResponseWriter, r *http.Request
 	}
 	msg = s.ensureMessageHydrated(msg)
 
-	w.Header().Set("Content-Type", "application/json")
-	_ = json.NewEncoder(w).Encode(map[string]any{
+	writeJSON(w, http.StatusOK, map[string]any{
 		"mbox_path": msg.FilePath,
 		"file_path": msg.FilePath,
 	})
@@ -405,8 +242,7 @@ func (s *Server) handleDeleteMessage(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	w.Header().Set("Content-Type", "application/json")
-	_ = json.NewEncoder(w).Encode(map[string]any{
+	writeJSON(w, http.StatusOK, map[string]any{
 		"success":    true,
 		"status":     "ok",
 		"id":         msg.ID,
@@ -418,20 +254,7 @@ func (s *Server) handleDeleteMessage(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleSetMessageRead(w http.ResponseWriter, r *http.Request) {
 	idParam := chi.URLParam(r, "id")
-
-	var raw map[string]any
-	_ = json.NewDecoder(r.Body).Decode(&raw)
-
-	isRead := true
-	if v, ok := raw["is_read"]; ok {
-		if b, ok := v.(bool); ok {
-			isRead = b
-		}
-	} else if v, ok := raw["read"]; ok {
-		if b, ok := v.(bool); ok {
-			isRead = b
-		}
-	}
+	isRead := parseBoolField(r, "is_read", "read", true)
 
 	res, err := s.messageService().SetRead(idParam, isRead)
 	if err != nil {
@@ -443,8 +266,7 @@ func (s *Server) handleSetMessageRead(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	w.Header().Set("Content-Type", "application/json")
-	_ = json.NewEncoder(w).Encode(map[string]any{
+	writeJSON(w, http.StatusOK, map[string]any{
 		"success":       true,
 		"status":        "ok",
 		"message_db_id": res.MessageDBID,
@@ -453,26 +275,9 @@ func (s *Server) handleSetMessageRead(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-func (s *Server) markMessageAndCopiesReplied(target *database.Message, isReplied bool) string {
-	return s.messageService().MarkMessageAndCopiesReplied(target, isReplied)
-}
-
 func (s *Server) handleSetMessageReplied(w http.ResponseWriter, r *http.Request) {
 	idParam := chi.URLParam(r, "id")
-
-	var raw map[string]any
-	_ = json.NewDecoder(r.Body).Decode(&raw)
-
-	isReplied := true
-	if v, ok := raw["is_replied"]; ok {
-		if b, ok := v.(bool); ok {
-			isReplied = b
-		}
-	} else if v, ok := raw["replied"]; ok {
-		if b, ok := v.(bool); ok {
-			isReplied = b
-		}
-	}
+	isReplied := parseBoolField(r, "is_replied", "replied", true)
 
 	res, err := s.messageService().SetReplied(idParam, isReplied)
 	if err != nil {
@@ -484,8 +289,7 @@ func (s *Server) handleSetMessageReplied(w http.ResponseWriter, r *http.Request)
 		return
 	}
 
-	w.Header().Set("Content-Type", "application/json")
-	_ = json.NewEncoder(w).Encode(map[string]any{
+	writeJSON(w, http.StatusOK, map[string]any{
 		"success":       true,
 		"status":        "ok",
 		"message_db_id": res.MessageDBID,
@@ -501,6 +305,7 @@ func (s *Server) handleSetMessageTag(w http.ResponseWriter, r *http.Request) {
 		Tag    *string `json:"tag"`
 		Action string  `json:"action"` // optional legacy fallback
 	}
+	// Body is optional for legacy action/clear requests; ignore decode error and let SetTag validate.
 	_ = json.NewDecoder(r.Body).Decode(&body)
 
 	res, err := s.messageService().SetTag(idParam, body.Tag, body.Action)
@@ -524,8 +329,7 @@ func (s *Server) handleSetMessageTag(w http.ResponseWriter, r *http.Request) {
 		tagColor = *res.TagColor
 	}
 
-	w.Header().Set("Content-Type", "application/json")
-	_ = json.NewEncoder(w).Encode(map[string]any{
+	writeJSON(w, http.StatusOK, map[string]any{
 		"success":    true,
 		"status":     "ok",
 		"message_id": res.MessageDBID,
@@ -552,8 +356,7 @@ func (s *Server) handleGetComments(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	w.Header().Set("Content-Type", "application/json")
-	_ = json.NewEncoder(w).Encode(map[string]any{
+	writeJSON(w, http.StatusOK, map[string]any{
 		"message_id": msg.MessageID,
 		"comments":   comments,
 	})
@@ -589,10 +392,7 @@ func (s *Server) handleSaveComment(w http.ResponseWriter, r *http.Request) {
 		commentID = body.CommentID
 	}
 
-	filePath := body.FilePath
-	if filePath == "" && body.File != "" {
-		filePath = body.File
-	}
+	filePath := coalesceStr(body.FilePath, body.File)
 
 	lineNo := body.LineNo
 	if lineNo == 0 && body.LineNoAlt != nil {
@@ -616,8 +416,7 @@ func (s *Server) handleSaveComment(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	w.Header().Set("Content-Type", "application/json")
-	_ = json.NewEncoder(w).Encode(map[string]any{
+	writeJSON(w, http.StatusOK, map[string]any{
 		"success": true,
 		"comment": saved,
 	})
@@ -637,8 +436,7 @@ func (s *Server) handleDiscardComments(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	w.Header().Set("Content-Type", "application/json")
-	_ = json.NewEncoder(w).Encode(map[string]any{
+	writeJSON(w, http.StatusOK, map[string]any{
 		"success":         true,
 		"discarded_count": discarded,
 	})
@@ -657,8 +455,7 @@ func (s *Server) handleDeleteComment(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	w.Header().Set("Content-Type", "application/json")
-	_ = json.NewEncoder(w).Encode(map[string]any{"success": true})
+	writeJSON(w, http.StatusOK, map[string]any{"success": true})
 }
 
 func (s *Server) handleSearch(w http.ResponseWriter, r *http.Request) {
@@ -676,6 +473,5 @@ func (s *Server) handleSearch(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	w.Header().Set("Content-Type", "application/json")
-	_ = json.NewEncoder(w).Encode(results)
+	writeJSON(w, http.StatusOK, results)
 }

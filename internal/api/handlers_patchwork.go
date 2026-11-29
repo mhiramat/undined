@@ -10,6 +10,19 @@ import (
 	"github.com/go-chi/chi/v5"
 )
 
+func parseCommaList(raw string) []string {
+	if raw == "" {
+		return nil
+	}
+	var out []string
+	for _, item := range strings.Split(raw, ",") {
+		if clean := strings.TrimSpace(item); clean != "" {
+			out = append(out, clean)
+		}
+	}
+	return out
+}
+
 func (s *Server) handlePatchworkInfo(w http.ResponseWriter, r *http.Request) {
 	msgID := r.URL.Query().Get("msgid")
 	if msgID == "" {
@@ -20,9 +33,7 @@ func (s *Server) handlePatchworkInfo(w http.ResponseWriter, r *http.Request) {
 	refresh := r.URL.Query().Get("refresh") == "true"
 
 	if s.Patchwork == nil {
-		w.Header().Set("Content-Type", "application/json")
-		w.WriteHeader(http.StatusInternalServerError)
-		_ = json.NewEncoder(w).Encode(map[string]any{
+		writeJSON(w, http.StatusInternalServerError, map[string]any{
 			"enabled": false,
 			"found":   false,
 			"error":   "Patchwork client not configured",
@@ -37,9 +48,7 @@ func (s *Server) handlePatchworkInfo(w http.ResponseWriter, r *http.Request) {
 
 	info, err := s.Patchwork.GetPatchInfo(msgID, project)
 	if err != nil {
-		w.Header().Set("Content-Type", "application/json")
-		w.WriteHeader(http.StatusInternalServerError)
-		_ = json.NewEncoder(w).Encode(map[string]any{
+		writeJSON(w, http.StatusInternalServerError, map[string]any{
 			"enabled": true,
 			"found":   false,
 			"error":   err.Error(),
@@ -48,9 +57,8 @@ func (s *Server) handlePatchworkInfo(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	w.Header().Set("Content-Type", "application/json")
 	if info == nil {
-		_ = json.NewEncoder(w).Encode(map[string]any{
+		writeJSON(w, http.StatusOK, map[string]any{
 			"enabled": true,
 			"found":   false,
 			"msgid":   msgID,
@@ -68,19 +76,11 @@ func (s *Server) handlePatchworkInfo(w http.ResponseWriter, r *http.Request) {
 	info["is_delegated_to_me"] = s.Config.Patchwork.IsMe(info["delegate"], s.Config.SMTP.FromEmail)
 	info["delegate_users"] = s.Config.Patchwork.GetDelegateUsers()
 
-	_ = json.NewEncoder(w).Encode(info)
+	writeJSON(w, http.StatusOK, info)
 }
 
 func (s *Server) handlePatchworkMyPatches(w http.ResponseWriter, r *http.Request) {
-	stateStr := r.URL.Query().Get("state")
-	var states []string
-	if stateStr != "" {
-		for _, st := range strings.Split(stateStr, ",") {
-			if clean := strings.TrimSpace(st); clean != "" {
-				states = append(states, clean)
-			}
-		}
-	}
+	states := parseCommaList(r.URL.Query().Get("state"))
 	project := r.URL.Query().Get("project")
 	limit := 50
 	if lStr := r.URL.Query().Get("limit"); lStr != "" {
@@ -100,27 +100,20 @@ func (s *Server) handlePatchworkMyPatches(w http.ResponseWriter, r *http.Request
 		return
 	}
 
+	msgSvc := s.messageService()
 	for _, p := range patches {
 		if msgID, ok := p["msgid"].(string); ok && msgID != "" {
-			if localMsg, err := s.DB.GetMessageByMsgID(msgID); err == nil && localMsg != nil {
-				p["local_message_id"] = localMsg.ID
+			if localID, found := msgSvc.LookupLocalMessageID(msgID); found {
+				p["local_message_id"] = localID
 			}
 		}
 	}
 
-	w.Header().Set("Content-Type", "application/json")
-	_ = json.NewEncoder(w).Encode(patches)
+	writeJSON(w, http.StatusOK, patches)
 }
 
 func (s *Server) handlePatchworkSyncTodo(w http.ResponseWriter, r *http.Request) {
-	var states []string
-	if stateStr := r.URL.Query().Get("states"); stateStr != "" {
-		for _, st := range strings.Split(stateStr, ",") {
-			if clean := strings.TrimSpace(st); clean != "" {
-				states = append(states, clean)
-			}
-		}
-	}
+	states := parseCommaList(r.URL.Query().Get("states"))
 	if len(states) == 0 && r.Body != nil {
 		var reqBody struct {
 			States any `json:"states"`
@@ -130,11 +123,7 @@ func (s *Server) handlePatchworkSyncTodo(w http.ResponseWriter, r *http.Request)
 		if err := json.NewDecoder(r.Body).Decode(&reqBody); err == nil && reqBody.States != nil {
 			switch v := reqBody.States.(type) {
 			case string:
-				for _, st := range strings.Split(v, ",") {
-					if clean := strings.TrimSpace(st); clean != "" {
-						states = append(states, clean)
-					}
-				}
+				states = parseCommaList(v)
 			case []any:
 				for _, item := range v {
 					if str, ok := item.(string); ok {
@@ -154,23 +143,13 @@ func (s *Server) handlePatchworkSyncTodo(w http.ResponseWriter, r *http.Request)
 	}
 
 	if s.Patchwork == nil {
-		w.Header().Set("Content-Type", "application/json")
-		w.WriteHeader(http.StatusInternalServerError)
-		_ = json.NewEncoder(w).Encode(map[string]any{
-			"detail": "Patchwork client not configured",
-			"error":  "Patchwork client not configured",
-		})
+		writeJSONError(w, http.StatusInternalServerError, "Patchwork client not configured")
 		return
 	}
 
 	res, err := s.Patchwork.SyncTodoFromPatchwork(states)
 	if err != nil {
-		w.Header().Set("Content-Type", "application/json")
-		w.WriteHeader(http.StatusInternalServerError)
-		_ = json.NewEncoder(w).Encode(map[string]any{
-			"detail": err.Error(),
-			"error":  err.Error(),
-		})
+		writeJSONError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
 
@@ -182,8 +161,7 @@ func (s *Server) handlePatchworkSyncTodo(w http.ResponseWriter, r *http.Request)
 		})
 	}
 
-	w.Header().Set("Content-Type", "application/json")
-	_ = json.NewEncoder(w).Encode(res)
+	writeJSON(w, http.StatusOK, res)
 }
 
 func (s *Server) handlePatchworkGetPatch(w http.ResponseWriter, r *http.Request) {
@@ -205,8 +183,7 @@ func (s *Server) handlePatchworkGetPatch(w http.ResponseWriter, r *http.Request)
 		return
 	}
 
-	w.Header().Set("Content-Type", "application/json")
-	_ = json.NewEncoder(w).Encode(patch)
+	writeJSON(w, http.StatusOK, patch)
 }
 
 func (s *Server) handlePatchworkGetChecks(w http.ResponseWriter, r *http.Request) {
@@ -228,8 +205,7 @@ func (s *Server) handlePatchworkGetChecks(w http.ResponseWriter, r *http.Request
 		return
 	}
 
-	w.Header().Set("Content-Type", "application/json")
-	_ = json.NewEncoder(w).Encode(checks)
+	writeJSON(w, http.StatusOK, checks)
 }
 
 func (s *Server) handlePatchworkGetSeries(w http.ResponseWriter, r *http.Request) {
@@ -251,8 +227,7 @@ func (s *Server) handlePatchworkGetSeries(w http.ResponseWriter, r *http.Request
 		return
 	}
 
-	w.Header().Set("Content-Type", "application/json")
-	_ = json.NewEncoder(w).Encode(series)
+	writeJSON(w, http.StatusOK, series)
 }
 
 // handlePatchworkUpdatePatch handles partial updates to patches.
@@ -278,14 +253,11 @@ func (s *Server) handlePatchworkUpdatePatch(w http.ResponseWriter, r *http.Reque
 
 	updated, err := s.Patchwork.UpdatePatch(pID, updates)
 	if err != nil {
-		w.Header().Set("Content-Type", "application/json")
-		w.WriteHeader(http.StatusInternalServerError)
-		_ = json.NewEncoder(w).Encode(map[string]any{"detail": err.Error()})
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"detail": err.Error()})
 		return
 	}
 
-	w.Header().Set("Content-Type", "application/json")
-	_ = json.NewEncoder(w).Encode(updated)
+	writeJSON(w, http.StatusOK, updated)
 }
 
 func (s *Server) handlePatchworkDelegateToMe(w http.ResponseWriter, r *http.Request) {
@@ -303,15 +275,12 @@ func (s *Server) handlePatchworkDelegateToMe(w http.ResponseWriter, r *http.Requ
 
 	updated, err := s.Patchwork.DelegateToMe(pID, s.Config.SMTP.FromEmail)
 	if err != nil {
-		w.Header().Set("Content-Type", "application/json")
-		w.WriteHeader(http.StatusInternalServerError)
-		_ = json.NewEncoder(w).Encode(map[string]any{"detail": err.Error()})
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"detail": err.Error()})
 		return
 	}
 
 	myUser := s.Config.Patchwork.GetMyUsername(s.Config.SMTP.FromEmail)
-	w.Header().Set("Content-Type", "application/json")
-	_ = json.NewEncoder(w).Encode(map[string]any{
+	writeJSON(w, http.StatusOK, map[string]any{
 		"success": true,
 		"patch":   updated,
 		"message": fmt.Sprintf("Patch #%d delegated to %s", pID, myUser),
@@ -334,6 +303,5 @@ func (s *Server) handlePatchworkProjects(w http.ResponseWriter, r *http.Request)
 		}
 	}
 
-	w.Header().Set("Content-Type", "application/json")
-	_ = json.NewEncoder(w).Encode(res)
+	writeJSON(w, http.StatusOK, res)
 }

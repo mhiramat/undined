@@ -1,7 +1,6 @@
 package api
 
 import (
-	"encoding/json"
 	"net/http"
 	"strconv"
 )
@@ -16,10 +15,7 @@ func (s *Server) handleGetAddresses(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	query := r.URL.Query().Get("query")
-	if query == "" {
-		query = r.URL.Query().Get("q")
-	}
+	query := coalesceStr(r.URL.Query().Get("query"), r.URL.Query().Get("q"))
 
 	limit := 20
 	if limitStr := r.URL.Query().Get("limit"); limitStr != "" {
@@ -34,8 +30,7 @@ func (s *Server) handleGetAddresses(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	w.Header().Set("Content-Type", "application/json")
-	_ = json.NewEncoder(w).Encode(addresses)
+	writeJSON(w, http.StatusOK, addresses)
 }
 
 // handleCollectAddresses handles POST /api/addresses/collect.
@@ -52,10 +47,10 @@ func (s *Server) handleCollectAddresses(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 
+	// Best-effort count lookup; return 0 total if count query fails after successful re-index.
 	total, _ := s.DB.GetKnownAddressCount()
 
-	w.Header().Set("Content-Type", "application/json")
-	_ = json.NewEncoder(w).Encode(map[string]any{
+	writeJSON(w, http.StatusOK, map[string]any{
 		"success":   true,
 		"processed": count,
 		"total":     total,
