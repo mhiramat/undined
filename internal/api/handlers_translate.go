@@ -40,6 +40,17 @@ func (s *Server) writeTranslateError(w http.ResponseWriter, err error) {
 	})
 }
 
+func (s *Server) requireTranslateClient(w http.ResponseWriter) (*translate.Client, bool) {
+	if s.Translate == nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]any{
+			"error": "Translation client not configured",
+			"code":  "translate_not_configured",
+		})
+		return nil, false
+	}
+	return s.Translate, true
+}
+
 func (s *Server) handleTranslateMessage(w http.ResponseWriter, r *http.Request) {
 	if s.Config == nil || !s.Config.Translate.Enabled {
 		writeJSON(w, http.StatusForbidden, map[string]any{
@@ -65,9 +76,9 @@ func (s *Server) handleTranslateMessage(w http.ResponseWriter, r *http.Request) 
 		_ = json.NewDecoder(io.LimitReader(r.Body, 1024*1024)).Decode(&req)
 	}
 
-	client := s.Translate
-	if client == nil {
-		client = translate.NewClient(s.Config)
+	client, ok := s.requireTranslateClient(w)
+	if !ok {
+		return
 	}
 
 	opts := translate.Options{
@@ -122,9 +133,9 @@ func (s *Server) handleTranslateText(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	client := s.Translate
-	if client == nil {
-		client = translate.NewClient(s.Config)
+	client, ok := s.requireTranslateClient(w)
+	if !ok {
+		return
 	}
 
 	opts := translate.Options{

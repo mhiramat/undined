@@ -41,6 +41,7 @@ func TestSeriesRESTEndpoints(t *testing.T) {
 	}
 	smtpClient := smtp.NewClient(cfg, store, db)
 	srv := NewServer(cfg, db, store, sec, nil, smtpClient, nil, nil, nil, nil, "")
+	srv.Series = series.NewManager(cfg, db, store, smtpClient, srv.Events)
 	ts := httptest.NewServer(srv.Router())
 	defer ts.Close()
 

@@ -35,6 +35,27 @@ import (
 	"undined-go/internal/translate"
 )
 
+// Dependencies groups external and service dependencies injected into the HTTP API server.
+type Dependencies struct {
+	Config      *config.Config
+	DB          *database.Database
+	Maildir     *maildir.MaildirStore
+	Security    *security.SecurityManager
+	IMAP        *imap.Poller
+	SMTP        *smtp.Client
+	B4          *b4.B4Runner
+	Review      *review.Runner
+	Patchwork   *patchwork.Client
+	Translate   *translate.Client
+	Series      *series.Manager
+	Launcher    *bridge.Launcher
+	FrontendDir string
+	Events      *events.Hub
+	Comments    *service.CommentService
+	Messages    *service.MessageService
+	Drafts      *service.DraftService
+}
+
 // Server encapsulates the UndineD HTTP API and web interface.
 type Server struct {
 	Config      *config.Config
@@ -60,7 +81,46 @@ type Server struct {
 	logWriter io.Writer
 }
 
-// NewServer initializes the HTTP API Server.
+// NewServerWithDeps initializes the HTTP API Server using explicitly injected dependencies
+// without constructing transport/domain managers (such as translate.Client or series.Manager)
+// internally.
+func NewServerWithDeps(deps Dependencies) *Server {
+	s := &Server{
+		Config:      deps.Config,
+		DB:          deps.DB,
+		Maildir:     deps.Maildir,
+		Security:    deps.Security,
+		IMAP:        deps.IMAP,
+		SMTP:        deps.SMTP,
+		B4:          deps.B4,
+		Review:      deps.Review,
+		Patchwork:   deps.Patchwork,
+		Translate:   deps.Translate,
+		Series:      deps.Series,
+		Launcher:    deps.Launcher,
+		FrontendDir: deps.FrontendDir,
+		Events:      deps.Events,
+		Comments:    deps.Comments,
+		Messages:    deps.Messages,
+		Drafts:      deps.Drafts,
+	}
+	if s.Events != nil {
+		if s.IMAP != nil {
+			s.IMAP.SetEvents(s.Events)
+		}
+		if s.Review != nil {
+			s.Review.SetEvents(s.Events)
+		}
+		if s.Series != nil {
+			s.Series.SetEvents(s.Events)
+		}
+	}
+	s.setupRoutes()
+	return s
+}
+
+// NewServer initializes the HTTP API Server for tests and legacy callers.
+// Translate and Series must be supplied via NewServerWithDeps or fields if needed.
 func NewServer(
 	cfg *config.Config,
 	db *database.Database,
@@ -90,7 +150,7 @@ func NewServer(
 		ms = service.NewMailStore(db, store)
 	}
 
-	s := &Server{
+	return NewServerWithDeps(Dependencies{
 		Config:      cfg,
 		DB:          db,
 		Maildir:     store,
@@ -100,23 +160,13 @@ func NewServer(
 		B4:          b4Runner,
 		Review:      reviewRunner,
 		Patchwork:   pwClient,
-		Translate:   translate.NewClient(cfg),
-		Series:      series.NewManager(cfg, db, store, smtpClient, hub),
 		Launcher:    launcher,
 		FrontendDir: frontendDir,
 		Events:      hub,
 		Comments:    cmtSvc,
 		Messages:    msgSvc,
 		Drafts:      service.NewDraftService(cfg, db, store, ms, smtpClient, msgSvc, cmtSvc, pub),
-	}
-	if s.IMAP != nil {
-		s.IMAP.SetEvents(hub)
-	}
-	if s.Review != nil {
-		s.Review.SetEvents(hub)
-	}
-	s.setupRoutes()
-	return s
+	})
 }
 
 // SetEventHub overrides or sets the Event Hub instance.

@@ -7,7 +7,6 @@ import (
 	"context"
 	"fmt"
 	"io"
-	"log"
 	"sync"
 
 	"undined-go/internal/config"
@@ -19,6 +18,20 @@ import (
 	"undined-go/internal/storage/database"
 	"undined-go/internal/storage/maildir"
 )
+
+// Dependencies groups pre-initialized components injected into the MCP server.
+type Dependencies struct {
+	Config    *config.Config
+	Maildir   *maildir.MaildirStore
+	DB        *database.Database
+	B4        *b4.B4Runner
+	Patchwork *patchwork.Client
+	Events    *events.Hub
+	Comments  *service.CommentService
+	Messages  *service.MessageService
+	Drafts    *service.DraftService
+	Series    *series.Manager
+}
 
 // Server implements the MCP server for UndineD.
 type Server struct {
@@ -37,7 +50,24 @@ type Server struct {
 	logWriter io.Writer
 }
 
-// NewServer creates a new MCP Server instance with provided or defaulted components.
+// NewServerWithDeps creates a new MCP Server with explicitly injected dependencies.
+func NewServerWithDeps(deps Dependencies) *Server {
+	return &Server{
+		Config:    deps.Config,
+		Maildir:   deps.Maildir,
+		DB:        deps.DB,
+		B4:        deps.B4,
+		Patchwork: deps.Patchwork,
+		Events:    deps.Events,
+		Comments:  deps.Comments,
+		Messages:  deps.Messages,
+		Drafts:    deps.Drafts,
+		Series:    deps.Series,
+	}
+}
+
+// NewServer creates a new MCP Server from pre-constructed core dependencies for tests and
+// convenience callers, without performing implicit config loading or storage opening.
 func NewServer(
 	cfg *config.Config,
 	store *maildir.MaildirStore,
@@ -45,30 +75,6 @@ func NewServer(
 	b4Runner *b4.B4Runner,
 	pwClient *patchwork.Client,
 ) *Server {
-	if cfg == nil {
-		var err error
-		cfg, err = config.Load()
-		if err != nil {
-			cfg = config.NewDefaultConfig()
-		}
-	}
-	if store == nil && cfg.General.MaildirPath != "" {
-		store = maildir.NewMaildirStore(cfg.General.MaildirPath)
-	}
-	if db == nil && cfg.General.DBPath != "" {
-		var err error
-		db, err = database.NewDatabase(cfg.General.DBPath)
-		if err != nil {
-			log.Printf("Warning: failed to initialize database: %v", err)
-		}
-	}
-	if b4Runner == nil && store != nil && db != nil {
-		b4Runner = b4.NewB4Runner(cfg, store, db)
-	}
-	if pwClient == nil {
-		pwClient = patchwork.NewClient(cfg, db, store)
-	}
-
 	msgSvc := service.NewMessageService(cfg, db, store, nil, service.NewQueuedIMAPSyncer(db), nil)
 	cmtSvc := service.NewCommentService(db, nil)
 	var ms *service.MailStore
@@ -76,7 +82,7 @@ func NewServer(
 		ms = service.NewMailStore(db, store)
 	}
 
-	return &Server{
+	return NewServerWithDeps(Dependencies{
 		Config:    cfg,
 		Maildir:   store,
 		DB:        db,
@@ -86,7 +92,7 @@ func NewServer(
 		Messages:  msgSvc,
 		Drafts:    service.NewDraftService(cfg, db, store, ms, nil, msgSvc, cmtSvc, nil),
 		Series:    series.NewManager(cfg, db, store, nil, nil),
-	}
+	})
 }
 
 // SetEventHub attaches an optional SSE Event Hub so MCP draft staging can broadcast live updates.

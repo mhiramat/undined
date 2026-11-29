@@ -14,14 +14,18 @@ import (
 	"undined-go/internal/api"
 	"undined-go/internal/bridge"
 	"undined-go/internal/config"
+	"undined-go/internal/events"
 	"undined-go/internal/imap"
 	"undined-go/internal/lkml/b4"
 	"undined-go/internal/lkml/review"
 	"undined-go/internal/patchwork"
 	"undined-go/internal/security"
+	"undined-go/internal/series"
+	"undined-go/internal/service"
 	"undined-go/internal/smtp"
 	"undined-go/internal/storage/database"
 	"undined-go/internal/storage/maildir"
+	"undined-go/internal/translate"
 	"undined-go/test/e2e/mocks"
 )
 
@@ -217,8 +221,36 @@ func setupE2EEnv(t *testing.T) *E2EEnv {
 	reviewRunner := review.NewRunner(cfg, store, db)
 	launcher := bridge.NewLauncher(cfg, db)
 
-	// 7. Initialize and start HTTP API server
-	apiServer := api.NewServer(cfg, db, store, sec, poller, smtpClient, b4Client, reviewRunner, pwClient, launcher, "")
+	// 7. Initialize and start HTTP API server with explicitly injected dependencies
+	hub := events.NewHub()
+	pub := service.NewEventPublisher(hub)
+	poller.SetEvents(hub)
+	reviewRunner.SetEvents(hub)
+	ms := service.NewMailStore(db, store)
+	cmtSvc := service.NewCommentService(db, pub)
+	msgSvc := service.NewMessageService(cfg, db, store, poller, service.NewLiveIMAPSyncer(poller), pub)
+	draftSvc := service.NewDraftService(cfg, db, store, ms, smtpClient, msgSvc, cmtSvc, pub)
+	seriesMgr := series.NewManager(cfg, db, store, smtpClient, hub)
+	translateClient := translate.NewClient(cfg)
+
+	apiServer := api.NewServerWithDeps(api.Dependencies{
+		Config:    cfg,
+		DB:        db,
+		Maildir:   store,
+		Security:  sec,
+		IMAP:      poller,
+		SMTP:      smtpClient,
+		B4:        b4Client,
+		Review:    reviewRunner,
+		Patchwork: pwClient,
+		Translate: translateClient,
+		Series:    seriesMgr,
+		Launcher:  launcher,
+		Events:    hub,
+		Comments:  cmtSvc,
+		Messages:  msgSvc,
+		Drafts:    draftSvc,
+	})
 	ts := httptest.NewServer(apiServer.Router())
 
 	// Register test server origin for CSRF validation

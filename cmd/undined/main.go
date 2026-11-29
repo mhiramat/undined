@@ -17,20 +17,9 @@ import (
 	"syscall"
 	"time"
 
-	"undined-go/internal/api"
-	"undined-go/internal/bridge"
 	"undined-go/internal/config"
-	"undined-go/internal/imap"
-	"undined-go/internal/lkml/b4"
-	"undined-go/internal/lkml/review"
-	"undined-go/internal/mcp"
-	"undined-go/internal/patchwork"
 	"undined-go/internal/process"
 	"undined-go/internal/security"
-	"undined-go/internal/smtp"
-	"undined-go/internal/storage/database"
-	"undined-go/internal/storage/maildir"
-	"undined-go/internal/storage/mailstore"
 )
 
 const version = "UndineD 0.1.0"
@@ -407,11 +396,10 @@ func main() {
 		}
 	}
 
-	// 3. Initialize common storage and components
-	store := maildir.NewMaildirStore(cfg.General.MaildirPath)
-	db, err := database.NewDatabase(cfg.General.DBPath)
+	// 3. Initialize common storage and LKML subsystems
+	base, err := InitBaseRuntime(cfg, !mcpStdio && !noServer)
 	if err != nil {
-		errMsg := fmt.Sprintf("Failed to initialize database at %s: %v", cfg.General.DBPath, err)
+		errMsg := err.Error()
 		if isDaemonChild {
 			sendDaemonMsg(readyPipe, daemonReadyMsg{
 				Status: "error",
@@ -421,23 +409,18 @@ func main() {
 		}
 		log.Fatalf("%s", errMsg)
 	}
-	defer db.Close()
-
-	b4Runner := b4.NewB4Runner(cfg, store, db)
-	pwClient := patchwork.NewClient(cfg, db, store)
-
-	if !mcpStdio && !noServer {
-		if err := mailstore.New(db, store).ReconcileOnStartup(); err != nil {
-			log.Printf("Warning: startup mailstore reconciliation completed with warnings: %v", err)
+	defer func() {
+		if closeErr := base.Close(); closeErr != nil {
+			log.Printf("Warning: database close error: %v", closeErr)
 		}
-	}
+	}()
 
 	// Mode A: MCP STDIO Server Mode
 	if mcpStdio {
 		// In STDIO mode, stdout is strictly reserved for JSON-RPC messages.
 		ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 		defer cancel()
-		mcpServer := mcp.NewServer(cfg, store, db, b4Runner, pwClient)
+		mcpServer := BuildMCPServer(base)
 		if err := mcpServer.HandleSTDIO(ctx, os.Stdin, os.Stdout); err != nil && err != io.EOF && err != context.Canceled {
 			fmt.Fprintf(os.Stderr, "MCP STDIO error: %v\n", err)
 			os.Exit(1)
@@ -486,17 +469,10 @@ func main() {
 		return
 	}
 
-	reviewRunner := review.NewRunner(cfg, store, db)
-	smtpClient := smtp.NewClient(cfg, store, db)
-	launcher := bridge.NewLauncher(cfg, db)
-
-	var poller *imap.Poller
-	if cfg.IMAP.Username != "" {
-		poller = imap.NewPoller(cfg, store, db)
-	}
-
 	frontendDir := findFrontendDir()
-	apiServer := api.NewServer(cfg, db, store, sec, poller, smtpClient, b4Runner, reviewRunner, pwClient, launcher, frontendDir)
+	daemonRuntime := BuildDaemonRuntime(base, sec, frontendDir)
+	apiServer := daemonRuntime.APIServer
+	poller := daemonRuntime.Poller
 
 	serverAddr := fmt.Sprintf("%s:%d", cfg.General.Host, cfg.General.Port)
 	ln, err := net.Listen("tcp", serverAddr)

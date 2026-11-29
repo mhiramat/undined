@@ -26,6 +26,7 @@ import (
 	"undined-go/internal/storage/database"
 	"undined-go/internal/storage/maildir"
 	"undined-go/internal/storage/mailstore"
+	"undined-go/internal/translate"
 )
 
 func setupTestAPIServer(t *testing.T) (*Server, *database.Database, string, string) {
@@ -2100,6 +2101,7 @@ func TestTranslateMessageAPI_SuccessAndServerOffline(t *testing.T) {
 	enabledCfg := *cfg
 	enabledCfg.Translate.Enabled = true
 	enabledServer := NewServer(&enabledCfg, db, store, sec, nil, nil, nil, nil, nil, nil, "")
+	enabledServer.Translate = translate.NewClient(&enabledCfg)
 	enabledTS := httptest.NewServer(enabledServer.Router())
 	defer enabledTS.Close()
 
@@ -2155,6 +2157,33 @@ func TestTranslateMessageAPI_SuccessAndServerOffline(t *testing.T) {
 	errMsg, _ := errRes["error"].(string)
 	if !strings.Contains(errMsg, "Local translation server is not running") {
 		t.Errorf("errRes[error] = %q, want substring %q", errMsg, "Local translation server is not running")
+	}
+
+	// 3. Verify explicit Translate client omission returns 500 translate_not_configured
+	enabledServer.Translate = nil
+	req3, err := http.NewRequest("POST", fmt.Sprintf("%s/api/translate", enabledTS.URL), strings.NewReader(`{"text":"hello"}`))
+	if err != nil {
+		t.Fatalf("http.NewRequest failed: %v", err)
+	}
+	req3.Header.Set("Authorization", "Bearer "+sec.Token)
+	req3.Header.Set("Content-Type", "application/json")
+	resp3, err := client.Do(req3)
+	if err != nil {
+		t.Fatalf("POST /api/translate (nil client) failed: %v", err)
+	}
+	defer func() {
+		// Best-effort close of test HTTP response body.
+		_ = resp3.Body.Close()
+	}()
+	if resp3.StatusCode != http.StatusInternalServerError {
+		t.Fatalf("resp3.StatusCode = %d, want %d", resp3.StatusCode, http.StatusInternalServerError)
+	}
+	var notCfgRes map[string]any
+	if err := json.NewDecoder(resp3.Body).Decode(&notCfgRes); err != nil {
+		t.Fatalf("Decode not-configured response failed: %v", err)
+	}
+	if notCfgRes["code"] != "translate_not_configured" {
+		t.Errorf("notCfgRes[code] = %v, want translate_not_configured", notCfgRes["code"])
 	}
 }
 
