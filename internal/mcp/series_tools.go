@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"crypto/rand"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -16,6 +17,7 @@ import (
 	"undined-go/internal/config"
 	"undined-go/internal/constants"
 	"undined-go/internal/lkml/patch"
+	"undined-go/internal/service"
 	"undined-go/internal/smtp"
 	"undined-go/internal/storage/database"
 	"undined-go/internal/storage/mailstore"
@@ -132,26 +134,58 @@ func parseAllowlistedExtraHeaders(args map[string]interface{}) ([]smtp.HeaderFie
 	return headers, nil
 }
 
-func formatReferencesHeader(refs []string, fallbackInReplyTo string) string {
-	seen := make(map[string]struct{})
-	formatted := make([]string, 0, len(refs)+1)
-	for _, r := range refs {
-		for _, id := range parser.ExtractMsgIDs(r) {
-			if _, exists := seen[id]; !exists {
-				seen[id] = struct{}{}
-				formatted = append(formatted, "<"+id+">")
-			}
-		}
+func (s *Server) toolCreateMailDraft(args map[string]interface{}) (interface{}, error) {
+	t0 := time.Now()
+	if s.DB == nil || s.Maildir == nil {
+		durMs := time.Since(t0).Seconds() * 1000.0
+		s.writeAccessLog("WARNING", fmt.Sprintf("MCP access: create_mail_draft() -> REJECTED (Storage not initialized) (%.1fms)", durMs))
+		return nil, fmt.Errorf("storage not initialized")
 	}
-	if fallbackInReplyTo != "" {
-		if cleaned := parser.CleanMsgID(fallbackInReplyTo); cleaned != "" {
-			if _, exists := seen[cleaned]; !exists {
-				seen[cleaned] = struct{}{}
-				formatted = append(formatted, "<"+cleaned+">")
-			}
-		}
+
+	toAddrs := getStringSlice(args, "to")
+	ccAddrs := getStringSlice(args, "cc")
+	subject := strings.TrimSpace(getString(args, "subject"))
+	body := getString(args, "body")
+	inReplyTo := strings.TrimSpace(getString(args, "in_reply_to"))
+	refs := getStringSlice(args, "references")
+	tags := getStringSlice(args, "tags")
+
+	extraHeaders, err := parseAllowlistedExtraHeaders(args)
+	if err != nil {
+		durMs := time.Since(t0).Seconds() * 1000.0
+		s.writeAccessLog("WARNING", fmt.Sprintf("MCP access: create_mail_draft() -> REJECTED (%v) (%.1fms)", err, durMs))
+		return nil, err
 	}
-	return strings.Join(formatted, " ")
+
+	res, err := s.draftService().CreateMailDraft(service.CreateMailDraftRequest{
+		To:           toAddrs,
+		Cc:           ccAddrs,
+		Subject:      subject,
+		Body:         body,
+		InReplyTo:    inReplyTo,
+		References:   refs,
+		Tags:         tags,
+		ExtraHeaders: extraHeaders,
+	})
+	if err != nil {
+		var badReq *service.ComposerBadRequestError
+		if errors.As(err, &badReq) {
+			return nil, errors.New(badReq.Message)
+		}
+		return nil, err
+	}
+
+	draftID := strconv.FormatInt(res.DraftID, 10)
+	durMs := time.Since(t0).Seconds() * 1000.0
+	s.writeAccessLog("INFO", fmt.Sprintf("MCP access: create_mail_draft(subject=%q, to=%d, cc=%d, tags=%d) -> SUCCESS (draft_id=%s, message_id=%q) (%.1fms)",
+		subject, len(toAddrs), len(ccAddrs), len(tags), draftID, res.MessageID, durMs))
+
+	return map[string]interface{}{
+		"draft_id":     draftID,
+		"message_id":   res.MessageID,
+		"maildir_path": res.MaildirPath,
+		"web_url":      s.buildWebURL("/#drafts/" + draftID),
+	}, nil
 }
 
 func mergeAddresses(base, extra []string) []string {
@@ -171,145 +205,6 @@ func mergeAddresses(base, extra []string) []string {
 		}
 	}
 	return merged
-}
-
-func (s *Server) resolveTagFlags(tags []string) []string {
-	if len(tags) == 0 {
-		return nil
-	}
-	tokens := make([]string, 0, len(tags))
-	seen := make(map[string]struct{}, len(tags))
-	for _, raw := range tags {
-		trimmed := strings.TrimSpace(raw)
-		if trimmed == "" {
-			continue
-		}
-		resolved := trimmed
-		if s.Config != nil && len(s.Config.Tags) > 0 {
-			for key, def := range s.Config.Tags {
-				if strings.EqualFold(key, trimmed) || strings.EqualFold(def.Tag, trimmed) {
-					resolved = key
-					break
-				}
-			}
-		}
-		// Ensure flag tokens contain no whitespace or control characters.
-		resolved = strings.Map(func(r rune) rune {
-			if r <= 0x20 || r == 0x7f {
-				return -1
-			}
-			return r
-		}, resolved)
-		if resolved == "" {
-			continue
-		}
-		lower := strings.ToLower(resolved)
-		if _, ok := seen[lower]; !ok {
-			seen[lower] = struct{}{}
-			tokens = append(tokens, resolved)
-		}
-	}
-	return tokens
-}
-
-func (s *Server) toolCreateMailDraft(args map[string]interface{}) (interface{}, error) {
-	t0 := time.Now()
-	if s.DB == nil || s.Maildir == nil {
-		durMs := time.Since(t0).Seconds() * 1000.0
-		s.writeAccessLog("WARNING", fmt.Sprintf("MCP access: create_mail_draft() -> REJECTED (Storage not initialized) (%.1fms)", durMs))
-		return nil, fmt.Errorf("storage not initialized")
-	}
-
-	toAddrs := getStringSlice(args, "to")
-	ccAddrs := getStringSlice(args, "cc")
-	subject := strings.TrimSpace(getString(args, "subject"))
-	body := getString(args, "body")
-	inReplyTo := strings.TrimSpace(getString(args, "in_reply_to"))
-	refs := getStringSlice(args, "references")
-	tags := getStringSlice(args, "tags")
-
-	if len(toAddrs) == 0 {
-		return nil, fmt.Errorf("to is required and must contain at least one recipient")
-	}
-	if subject == "" {
-		return nil, fmt.Errorf("subject is required")
-	}
-	if strings.TrimSpace(body) == "" {
-		return nil, fmt.Errorf("body is required")
-	}
-
-	extraHeaders, err := parseAllowlistedExtraHeaders(args)
-	if err != nil {
-		durMs := time.Since(t0).Seconds() * 1000.0
-		s.writeAccessLog("WARNING", fmt.Sprintf("MCP access: create_mail_draft() -> REJECTED (%v) (%.1fms)", err, durMs))
-		return nil, err
-	}
-
-	referencesHdr := formatReferencesHeader(refs, inReplyTo)
-
-	// Strictly build RFC 5322 email in memory without ever invoking SMTP transport.
-	rawMsg, msgID := smtp.BuildPlainTextMessage(s.Config, smtp.PlainTextMessageOptions{
-		To:           strings.Join(toAddrs, ", "),
-		Cc:           strings.Join(ccAddrs, ", "),
-		Subject:      subject,
-		Body:         body,
-		InReplyTo:    inReplyTo,
-		References:   referencesHdr,
-		ExtraHeaders: extraHeaders,
-	})
-
-	if err := s.Maildir.EnsureFolder(constants.FolderDrafts); err != nil {
-		return nil, fmt.Errorf("ensure Drafts folder: %w", err)
-	}
-	draftFolder, err := s.DB.GetOrCreateFolder(constants.FolderDrafts, false)
-	if err != nil {
-		return nil, fmt.Errorf("get Drafts folder: %w", err)
-	}
-
-	savedPath, err := s.Maildir.AddMessage(constants.FolderDrafts, []byte(rawMsg), constants.FlagDraft)
-	if err != nil {
-		return nil, fmt.Errorf("write draft to Maildir: %w", err)
-	}
-
-	dbID, err := mailstore.New(s.DB, s.Maildir).IndexEmailFile(draftFolder.ID, savedPath)
-	if err != nil {
-		// Best-effort cleanup of Maildir file when DB indexing fails.
-		_ = os.Remove(savedPath)
-		return nil, fmt.Errorf("index draft in database: %w", err)
-	}
-
-	if tagTokens := s.resolveTagFlags(tags); len(tagTokens) > 0 {
-		existingFlags := ""
-		if msg, getErr := s.DB.GetMessageByID(dbID); getErr == nil && msg != nil {
-			existingFlags = msg.Flags
-		}
-		allTokens := strings.Fields(existingFlags)
-		seen := make(map[string]struct{}, len(allTokens))
-		for _, tok := range allTokens {
-			seen[strings.ToLower(tok)] = struct{}{}
-		}
-		for _, tok := range tagTokens {
-			if _, ok := seen[strings.ToLower(tok)]; !ok {
-				seen[strings.ToLower(tok)] = struct{}{}
-				allTokens = append(allTokens, tok)
-			}
-		}
-		if err := s.DB.SetMessageFlags(dbID, strings.Join(allTokens, " ")); err != nil {
-			return nil, fmt.Errorf("apply draft tags: %w", err)
-		}
-	}
-
-	draftID := strconv.FormatInt(dbID, 10)
-	durMs := time.Since(t0).Seconds() * 1000.0
-	s.writeAccessLog("INFO", fmt.Sprintf("MCP access: create_mail_draft(subject=%q, to=%d, cc=%d, tags=%d) -> SUCCESS (draft_id=%s, message_id=%q) (%.1fms)",
-		subject, len(toAddrs), len(ccAddrs), len(tags), draftID, msgID, durMs))
-
-	return map[string]interface{}{
-		"draft_id":     draftID,
-		"message_id":   msgID,
-		"maildir_path": savedPath,
-		"web_url":      s.buildWebURL("/#drafts/" + draftID),
-	}, nil
 }
 
 type seriesMessageInput struct {

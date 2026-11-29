@@ -24,14 +24,12 @@ import (
 	"undined-go/internal/constants"
 	"undined-go/internal/events"
 	"undined-go/internal/lkml/b4"
-	"undined-go/internal/lkml/patch"
 	"undined-go/internal/lkml/quote"
 	"undined-go/internal/patchwork"
 	"undined-go/internal/service"
 	"undined-go/internal/smtp"
 	"undined-go/internal/storage/database"
 	"undined-go/internal/storage/maildir"
-	"undined-go/internal/storage/mailstore"
 	"undined-go/internal/storage/parser"
 )
 
@@ -45,6 +43,7 @@ type Server struct {
 	Events    *events.Hub
 	Comments  *service.CommentService
 	Messages  *service.MessageService
+	Drafts    *service.DraftService
 
 	logMu     sync.Mutex
 	logWriter io.Writer
@@ -82,14 +81,22 @@ func NewServer(
 		pwClient = patchwork.NewClient(cfg, db, store)
 	}
 
+	msgSvc := service.NewMessageService(cfg, db, store, nil, service.NewQueuedIMAPSyncer(db), nil)
+	cmtSvc := service.NewCommentService(db, nil)
+	var ms *service.MailStore
+	if db != nil && store != nil {
+		ms = service.NewMailStore(db, store)
+	}
+
 	return &Server{
 		Config:    cfg,
 		Maildir:   store,
 		DB:        db,
 		B4:        b4Runner,
 		Patchwork: pwClient,
-		Comments:  service.NewCommentService(db, nil),
-		Messages:  service.NewMessageService(cfg, db, store, nil, service.NewQueuedIMAPSyncer(db), nil),
+		Comments:  cmtSvc,
+		Messages:  msgSvc,
+		Drafts:    service.NewDraftService(cfg, db, store, ms, nil, msgSvc, cmtSvc, nil),
 	}
 }
 
@@ -110,6 +117,9 @@ func (s *Server) SetEventHub(hub *events.Hub) {
 	if s.Messages != nil {
 		s.Messages.SetEvents(pub)
 	}
+	if s.Drafts != nil {
+		s.Drafts.SetEvents(pub)
+	}
 }
 
 func (s *Server) messageService() *service.MessageService {
@@ -117,6 +127,13 @@ func (s *Server) messageService() *service.MessageService {
 		return s.Messages
 	}
 	return service.NewMessageService(s.Config, s.DB, s.Maildir, nil, service.NewQueuedIMAPSyncer(s.DB), service.NewEventPublisher(s.Events))
+}
+
+func (s *Server) draftService() *service.DraftService {
+	if s.Drafts != nil {
+		return s.Drafts
+	}
+	return service.NewDraftService(s.Config, s.DB, s.Maildir, nil, nil, s.messageService(), s.Comments, service.NewEventPublisher(s.Events))
 }
 
 func (s *Server) writeAccessLog(level, message string) {
@@ -1851,108 +1868,6 @@ func (s *Server) toolWriteDraftMessage(toolName string, args map[string]interfac
 		return map[string]interface{}{"success": false, "error": "Storage not initialized"}, nil
 	}
 
-	var orig *database.Message
-	if targetMsgID != "" {
-		orig, _ = s.resolveMessage(targetMsgID)
-	}
-
-	if targetMsgID != "" && orig == nil && (toAddr == "" || subject == "") {
-		durMs := time.Since(t0).Seconds() * 1000.0
-		s.writeAccessLog("WARNING", fmt.Sprintf("MCP access: %s(target_message_id=%q) -> REJECTED (Message not found) (%.1fms)", toolName, targetMsgID, durMs))
-		return map[string]interface{}{"success": false, "error": fmt.Sprintf("Message not found: %s", targetMsgID)}, nil
-	}
-
-	fromEmail := "dev@example.com"
-	if s.Config != nil && s.Config.SMTP.FromEmail != "" {
-		fromEmail = s.Config.SMTP.FromEmail
-	}
-
-	inReplyToHdr := ""
-	if orig != nil {
-		if toAddr == "" {
-			autoTo, autoCc := parser.BuildReplyRecipients(orig.FromAddr, orig.ToAddr, orig.CcAddr, fromEmail)
-			toAddr = autoTo
-			if ccAddr == "" {
-				ccAddr = autoCc
-			}
-		}
-		if subject == "" {
-			cleanSubj := strings.TrimSpace(orig.Subject)
-			if !strings.HasPrefix(strings.ToLower(cleanSubj), "re:") {
-				subject = "Re: " + cleanSubj
-			} else {
-				subject = cleanSubj
-			}
-		}
-		parentID := parser.CleanMsgID(orig.MessageID)
-		if parentID != "" {
-			inReplyToHdr = fmt.Sprintf("<%s>", parentID)
-		}
-		if references == "" {
-			parentRefs := strings.TrimSpace(orig.ReferencesHeader)
-			if parentRefs != "" {
-				if parentID != "" && !strings.Contains(parentRefs, parentID) {
-					references = fmt.Sprintf("%s <%s>", parentRefs, parentID)
-				} else {
-					references = parentRefs
-				}
-			} else if parentID != "" {
-				references = fmt.Sprintf("<%s>", parentID)
-			}
-		}
-	} else if targetMsgID != "" {
-		cleaned := parser.CleanMsgID(targetMsgID)
-		if cleaned != "" {
-			inReplyToHdr = fmt.Sprintf("<%s>", cleaned)
-			if references == "" {
-				references = fmt.Sprintf("<%s>", cleaned)
-			}
-		}
-	}
-
-	// Merge structured inline notes if provided and original message exists
-	if len(rawNotes) > 0 && orig != nil {
-		var notes []quote.InlineNote
-		for _, n := range rawNotes {
-			if m, ok := n.(map[string]interface{}); ok {
-				file := getString(m, "file", "path")
-				if strings.EqualFold(file, "DESCRIPTION") {
-					file = "DESCRIPTION"
-				}
-				lineNo := getInt(m, "line_no", 0)
-				if lineNo == 0 {
-					lineNo = getInt(m, "lineNo", 0)
-				}
-				side := getString(m, "side")
-				text := getString(m, "comment", "text")
-				notes = append(notes, quote.InlineNote{
-					File:   file,
-					LineNo: lineNo,
-					Side:   side,
-					Text:   text,
-				})
-			}
-		}
-		if len(notes) > 0 {
-			parsed := patch.Parse(orig.BodyPlain)
-			sig := ""
-			if s.Config != nil {
-				sig = s.Config.SMTP.GetSignature()
-			}
-			bodyText = quote.MergePatchReviewQuote(
-				orig.Date, orig.FromName, orig.FromAddr, orig.BodyPlain,
-				parsed, notes, bodyText, sig,
-			)
-		}
-	}
-
-	if appendSig && s.Config != nil {
-		sig := s.Config.SMTP.GetSignature()
-		if sig != "" && !strings.Contains(bodyText, strings.TrimSpace(sig)) {
-			bodyText = strings.TrimRight(bodyText, "\n") + "\n\n" + sig + "\n"
-		}
-	}
-
 	attachments, err := parseMCPAttachments(rawAttachments, s.Config)
 	if err != nil {
 		durMs := time.Since(t0).Seconds() * 1000.0
@@ -1960,64 +1875,66 @@ func (s *Server) toolWriteDraftMessage(toolName string, args map[string]interfac
 		return map[string]interface{}{"success": false, "error": err.Error()}, nil
 	}
 
-	if strings.TrimSpace(bodyText) == "" && len(attachments) == 0 {
-		durMs := time.Since(t0).Seconds() * 1000.0
-		s.writeAccessLog("WARNING", fmt.Sprintf("MCP access: %s() -> REJECTED (Empty body) (%.1fms)", toolName, durMs))
-		return map[string]interface{}{"success": false, "error": "Draft body text is required"}, nil
+	var notes []quote.InlineNote
+	for _, n := range rawNotes {
+		if m, ok := n.(map[string]interface{}); ok {
+			file := getString(m, "file", "path")
+			if strings.EqualFold(file, "DESCRIPTION") {
+				file = "DESCRIPTION"
+			}
+			lineNo := getInt(m, "line_no", 0)
+			if lineNo == 0 {
+				lineNo = getInt(m, "lineNo", 0)
+			}
+			notes = append(notes, quote.InlineNote{
+				File:   file,
+				LineNo: lineNo,
+				Side:   getString(m, "side"),
+				Text:   getString(m, "comment", "text"),
+			})
+		}
 	}
 
-	if strings.TrimSpace(subject) == "" {
-		subject = "(no subject)"
-	}
-
-	// Construct RFC 822 / MIME email using the stateless MIME builder
-	rawMsg := smtp.BuildMessageWithAttachments(s.Config, toAddr, subject, bodyText, ccAddr, inReplyToHdr, references, customFrom, attachments)
-
-	_ = s.Maildir.EnsureFolder(constants.FolderDrafts)
-	draftFolder, err := s.DB.GetOrCreateFolder(constants.FolderDrafts, false)
+	res, err := s.draftService().WriteReplyDraft(service.WriteReplyDraftRequest{
+		TargetMessageID: targetMsgID,
+		Body:            bodyText,
+		To:              toAddr,
+		Cc:              ccAddr,
+		Subject:         subject,
+		References:      references,
+		CustomFrom:      customFrom,
+		InlineNotes:     notes,
+		Attachments:     attachments,
+		AppendSignature: appendSig,
+	})
 	if err != nil {
+		var badReq *service.ComposerBadRequestError
+		if errors.As(err, &badReq) {
+			durMs := time.Since(t0).Seconds() * 1000.0
+			if badReq.Reason == "Message not found" {
+				s.writeAccessLog("WARNING", fmt.Sprintf("MCP access: %s(target_message_id=%q) -> REJECTED (Message not found) (%.1fms)", toolName, targetMsgID, durMs))
+			} else {
+				s.writeAccessLog("WARNING", fmt.Sprintf("MCP access: %s() -> REJECTED (%s) (%.1fms)", toolName, badReq.Reason, durMs))
+			}
+			return map[string]interface{}{"success": false, "error": badReq.Message}, nil
+		}
 		return map[string]interface{}{"success": false, "error": err.Error()}, nil
-	}
-
-	savedPath, err := s.Maildir.AddMessage(constants.FolderDrafts, []byte(rawMsg), constants.FlagDraft)
-	if err != nil {
-		return map[string]interface{}{"success": false, "error": err.Error()}, nil
-	}
-
-	dbID, err := mailstore.New(s.DB, s.Maildir).IndexEmailFile(draftFolder.ID, savedPath)
-	if err != nil {
-		return map[string]interface{}{"success": false, "error": err.Error()}, nil
-	}
-
-	msgID := ""
-	if savedMsg, _ := s.DB.GetMessageByID(dbID); savedMsg != nil {
-		msgID = savedMsg.MessageID
-	}
-
-	attMeta := make([]*parser.Attachment, 0, len(attachments))
-	for i, att := range attachments {
-		attMeta = append(attMeta, &parser.Attachment{
-			Index:       i,
-			FileName:    att.FileName,
-			ContentType: att.ContentType,
-			Size:        int64(len(att.Data)),
-		})
 	}
 
 	durMs := time.Since(t0).Seconds() * 1000.0
 	s.writeAccessLog("INFO", fmt.Sprintf("MCP access: %s(subject=%q, to=%q, attachments=%d) -> SUCCESS (draft_id=%d, msg_id=%q) (%.1fms)",
-		toolName, subject, toAddr, len(attachments), dbID, msgID, durMs))
+		toolName, res.Subject, res.To, len(attachments), res.DraftID, res.MessageID, durMs))
 
 	return map[string]interface{}{
 		"success":          true,
-		"draft_id":         dbID,
-		"message_id":       msgID,
-		"subject":          subject,
-		"to":               toAddr,
-		"cc":               ccAddr,
-		"file_path":        savedPath,
-		"attachment_count": len(attMeta),
-		"attachments":      attMeta,
+		"draft_id":         res.DraftID,
+		"message_id":       res.MessageID,
+		"subject":          res.Subject,
+		"to":               res.To,
+		"cc":               res.Cc,
+		"file_path":        res.FilePath,
+		"attachment_count": len(res.Attachments),
+		"attachments":      res.Attachments,
 	}, nil
 }
 

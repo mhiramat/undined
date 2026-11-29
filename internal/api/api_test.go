@@ -68,7 +68,7 @@ func TestSecurityMiddlewareAndAuth(t *testing.T) {
 	defer os.RemoveAll(tmpDir)
 	defer db.Close()
 
-	server.SMTP = smtp.NewClient(server.Config, server.Maildir, db)
+	server.SetSMTP(smtp.NewClient(server.Config, server.Maildir, db))
 
 	ts := httptest.NewServer(server.Router())
 	defer ts.Close()
@@ -200,7 +200,7 @@ func TestIndexAndLoginFlow(t *testing.T) {
 	defer os.RemoveAll(tmpDir)
 	defer db.Close()
 
-	server.SMTP = smtp.NewClient(server.Config, server.Maildir, db)
+	server.SetSMTP(smtp.NewClient(server.Config, server.Maildir, db))
 
 	ts := httptest.NewServer(server.Router())
 	defer ts.Close()
@@ -389,7 +389,7 @@ func TestFolderAndMessageEndpoints(t *testing.T) {
 	defer os.RemoveAll(tmpDir)
 	defer db.Close()
 
-	server.SMTP = smtp.NewClient(server.Config, server.Maildir, db)
+	server.SetSMTP(smtp.NewClient(server.Config, server.Maildir, db))
 
 	ts := httptest.NewServer(server.Router())
 	defer ts.Close()
@@ -557,7 +557,7 @@ func TestFolderSyncAndThreadedMessagesEndpoints(t *testing.T) {
 	defer os.RemoveAll(tmpDir)
 	defer db.Close()
 
-	server.SMTP = smtp.NewClient(server.Config, server.Maildir, db)
+	server.SetSMTP(smtp.NewClient(server.Config, server.Maildir, db))
 
 	ts := httptest.NewServer(server.Router())
 	defer ts.Close()
@@ -794,7 +794,7 @@ func TestAIReviewMessageDetailAndLinks(t *testing.T) {
 	defer os.RemoveAll(tmpDir)
 	defer db.Close()
 
-	server.SMTP = smtp.NewClient(server.Config, server.Maildir, db)
+	server.SetSMTP(smtp.NewClient(server.Config, server.Maildir, db))
 
 	ts := httptest.NewServer(server.Router())
 	defer ts.Close()
@@ -1211,7 +1211,7 @@ func TestKnownAddressesAPI(t *testing.T) {
 	defer os.RemoveAll(tmpDir)
 	defer db.Close()
 
-	server.SMTP = smtp.NewClient(server.Config, server.Maildir, db)
+	server.SetSMTP(smtp.NewClient(server.Config, server.Maildir, db))
 
 	ts := httptest.NewServer(server.Router())
 	defer ts.Close()
@@ -1500,7 +1500,7 @@ func TestAttachmentsEndpoint(t *testing.T) {
 	defer os.RemoveAll(tmpDir)
 	defer db.Close()
 
-	server.SMTP = smtp.NewClient(server.Config, server.Maildir, db)
+	server.SetSMTP(smtp.NewClient(server.Config, server.Maildir, db))
 
 	ts := httptest.NewServer(server.Router())
 	defer ts.Close()
@@ -1721,7 +1721,7 @@ func TestComposerDraftSaveAndCommentDeleteErrorPropagation(t *testing.T) {
 	server.Config.SMTP.Port = smtpPort
 	server.Config.SMTP.UseSTARTTLS = false
 	server.Config.SMTP.UseSSL = false
-	server.SMTP = smtp.NewClient(server.Config, server.Maildir, db)
+	server.SetSMTP(smtp.NewClient(server.Config, server.Maildir, db))
 
 	ts := httptest.NewServer(server.Router())
 	defer ts.Close()
@@ -2170,7 +2170,7 @@ func TestSMTPSendMarksAllFolderCopiesReplied(t *testing.T) {
 	server.Config.SMTP.Port = smtpPort
 	server.Config.SMTP.UseSTARTTLS = false
 	server.Config.SMTP.UseSSL = false
-	server.SMTP = smtp.NewClient(server.Config, server.Maildir, db)
+	server.SetSMTP(smtp.NewClient(server.Config, server.Maildir, db))
 
 	ts := httptest.NewServer(server.Router())
 	defer ts.Close()
@@ -2430,7 +2430,7 @@ func TestSaveDraftWithAttachmentsAndPreserveOnResave(t *testing.T) {
 	srv, db, token, tmpDir := setupTestAPIServer(t)
 	defer os.RemoveAll(tmpDir)
 	defer db.Close()
-	srv.SMTP = smtp.NewClient(srv.Config, srv.Maildir, db)
+	srv.SetSMTP(smtp.NewClient(srv.Config, srv.Maildir, db))
 
 	ts := httptest.NewServer(srv.Router())
 	defer ts.Close()

@@ -53,6 +53,7 @@ type Server struct {
 	Events      *events.Hub
 	Comments    *service.CommentService
 	Messages    *service.MessageService
+	Drafts      *service.DraftService
 	router      *chi.Mux
 
 	logMu     sync.Mutex
@@ -81,6 +82,14 @@ func NewServer(
 		hub = events.NewHub()
 	}
 
+	pub := service.NewEventPublisher(hub)
+	msgSvc := service.NewMessageService(cfg, db, store, imapPoller, service.NewLiveIMAPSyncer(imapPoller), pub)
+	cmtSvc := service.NewCommentService(db, pub)
+	var ms *service.MailStore
+	if db != nil && store != nil {
+		ms = service.NewMailStore(db, store)
+	}
+
 	s := &Server{
 		Config:      cfg,
 		DB:          db,
@@ -96,8 +105,9 @@ func NewServer(
 		Launcher:    launcher,
 		FrontendDir: frontendDir,
 		Events:      hub,
-		Comments:    service.NewCommentService(db, service.NewEventPublisher(hub)),
-		Messages:    service.NewMessageService(cfg, db, store, imapPoller, service.NewLiveIMAPSyncer(imapPoller), service.NewEventPublisher(hub)),
+		Comments:    cmtSvc,
+		Messages:    msgSvc,
+		Drafts:      service.NewDraftService(cfg, db, store, ms, smtpClient, msgSvc, cmtSvc, pub),
 	}
 	if s.IMAP != nil {
 		s.IMAP.SetEvents(hub)
@@ -112,11 +122,15 @@ func NewServer(
 // SetEventHub overrides or sets the Event Hub instance.
 func (s *Server) SetEventHub(hub *events.Hub) {
 	s.Events = hub
+	pub := service.NewEventPublisher(hub)
 	if s.Comments != nil {
-		s.Comments.SetEvents(service.NewEventPublisher(hub))
+		s.Comments.SetEvents(pub)
 	}
 	if s.Messages != nil {
-		s.Messages.SetEvents(service.NewEventPublisher(hub))
+		s.Messages.SetEvents(pub)
+	}
+	if s.Drafts != nil {
+		s.Drafts.SetEvents(pub)
 	}
 	if s.IMAP != nil {
 		s.IMAP.SetEvents(hub)
@@ -137,6 +151,17 @@ func (s *Server) SetIMAP(poller *imap.Poller) {
 	}
 	if s.Messages != nil {
 		s.Messages.SetIMAP(poller, service.NewLiveIMAPSyncer(poller))
+	}
+}
+
+// SetSMTP overrides or sets the SMTP client and updates dependent services.
+func (s *Server) SetSMTP(client *smtp.Client) {
+	s.SMTP = client
+	if s.Drafts != nil {
+		s.Drafts.SetSMTP(client)
+	}
+	if s.Series != nil {
+		s.Series.SMTP = client
 	}
 }
 
