@@ -131,6 +131,19 @@ Always verify changes using one of the following methods, in order of priority:
 - **Token File Atomicity, `?token=` Scope & CLI Secret Redaction**: `SecurityManager.initToken` and `RenewToken` must reject symlinks/non-regular files via `os.Lstat`, atomically write tokens via a `0600` temp file + `Sync` + `os.Rename`, and rotate pre-existing token files whose group/world permission bits are set. `ExtractToken` must only accept `Authorization: Bearer` and the session cookie (never `?token=` on `/api/*`, keeping `?token=` strictly for `/` login bootstrap). `FormatActiveConfig` (`undined config show`) must redact non-empty `imap.password`, `smtp.password`, and `patchwork.token` values as `"[REDACTED]"`.
 - **Transport, MCP Attachment & Temp-File Safety**: `patchwork.Client.HTTPClient` must enforce a same-origin, no-scheme-downgrade `CheckRedirect` policy and bound error/mbox reads via `io.LimitReader`. `smtp.Client` must abort with an explicit error when `use_starttls = true` and the server does not advertise `STARTTLS`. `parseMCPAttachments` (`isBlockedMCPAttachmentPath`) must canonicalize symlinks and reject sensitive UndineD (`auth_token`, active `config.toml`, `DataDir`) and user/system credential paths (`~/.ssh`, `~/.gnupg`, `~/.aws`, `~/.kube`, `~/.netrc`, `~/.git-credentials`, `/proc/self/environ`). External editor draft files (`internal/bridge/editor.go`) must be created atomically with `os.CreateTemp` (`0600`) and cleaned up on launch failure.
 
+## 19. Go Backend Layered Architecture & Wiring Invariants
+- **Strict Dependency Layering & Pure Storage**:
+  - `internal/mailid` contains stdlib-only Message-ID/header/attachment-filename primitives (`CleanMsgID`, `ExtractMsgIDs`, `SplitAddressList`, `SanitizeAttachmentFileName`).
+  - `internal/storage/database` is pure SQLite persistence/FTS5 indexing and must never import `maildir`, `parser`, or `lkml/patch`. Composite Maildir + SQLite operations (message indexing, `ReconcileOnStartup`) live in `internal/storage/mailstore`.
+- **Shared Application Services (`internal/service`) & `series.Manager`**:
+  - Core workflows (`CommentService`, `MessageService` including `GetMessageDetail`/`GetAttachment`/`GetRawHeaders`, `DraftService`, and `series.Manager.StageSeries`/`StartSend`) are shared between REST API and MCP transports rather than duplicated per adapter.
+  - **Daemon vs `--mcp-stdio` Process Boundary**: Daemon mode (`BuildDaemonRuntime`) wires live `events.Hub` (`NewEventPublisher`) and `LiveIMAPSyncer`; `--mcp-stdio` (`BuildMCPServer`) wires `NoOpEventPublisher` and `QueuedIMAPSyncer` (`imap_sync_queue`).
+- **Thin HTTP & MCP Transports + Read-Only Config Rule**:
+  - `internal/api/handlers_*.go` are thin HTTP adapters (request decode -> `service`/`series`/client call -> status/JSON encode) without direct Maildir file reads (`os.ReadFile`), `lkml/patch`, or `parser` parsing, and without constructing `translate.Client` or `series.Manager` internally (`api.Dependencies` / `api.NewServerWithDeps`).
+  - `internal/mcp` is split by responsibility (`server.go`, `transport.go`, `schemas.go`, `helpers.go`, `tools_mail.go`, `tools_triage.go`, `tools_draft.go`, `tools_series.go`, `tools_lkml.go`), performs no hidden `config.Load()` or DB/Maildir nil-fallback construction (`mcp.Dependencies` / `mcp.NewServerWithDeps`), and must treat injected `*config.Config` as strictly read-only (`TestServerToolsDoNotMutateConfig`).
+- **Centralized Composition Root (`cmd/undined/wire.go`)**:
+  - All storage, runner, service, API, and MCP wiring for both Daemon and `--mcp-stdio` modes lives in `cmd/undined/wire.go` (`InitBaseRuntime`, `BuildMCPServer`, `BuildDaemonRuntime`). `cmd/undined/main.go` only handles flags, daemonization/PID lifecycle, and invoking those builders.
+
 
 
 
