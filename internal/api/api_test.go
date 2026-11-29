@@ -1142,7 +1142,7 @@ func TestAPIIMAPFlagAndTagSync(t *testing.T) {
 	server.Config.IMAP.UseSSL = false
 	server.Config.IMAP.Username = "dev@example.com"
 	server.Config.IMAP.Password = "secret"
-	server.IMAP = imap.NewPoller(server.Config, server.Maildir, db)
+	server.SetIMAP(imap.NewPoller(server.Config, server.Maildir, db))
 
 	ts := httptest.NewServer(server.Router())
 	defer ts.Close()

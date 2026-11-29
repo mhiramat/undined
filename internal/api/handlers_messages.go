@@ -3,8 +3,8 @@ package api
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
-	"log"
 	"net/http"
 	"net/url"
 	"os"
@@ -13,7 +13,6 @@ import (
 
 	"github.com/go-chi/chi/v5"
 
-	"undined-go/internal/config"
 	"undined-go/internal/constants"
 	"undined-go/internal/lkml/patch"
 	"undined-go/internal/service"
@@ -28,83 +27,23 @@ func (s *Server) commentService() *service.CommentService {
 	return service.NewCommentService(s.DB, service.NewEventPublisher(s.Events))
 }
 
+func (s *Server) messageService() *service.MessageService {
+	if s.Messages != nil {
+		return s.Messages
+	}
+	return service.NewMessageService(s.Config, s.DB, s.Maildir, s.IMAP, service.NewLiveIMAPSyncer(s.IMAP), service.NewEventPublisher(s.Events))
+}
+
 func (s *Server) resolveMessage(idOrMsgID string) (*database.Message, error) {
-	if unescaped, err := url.PathUnescape(idOrMsgID); err == nil && unescaped != "" {
-		idOrMsgID = unescaped
-	}
-	cleanID := parser.CleanMsgID(idOrMsgID)
-	if cleanID == "" {
-		cleanID = idOrMsgID
-	}
-
-	if num, err := strconv.ParseInt(idOrMsgID, 10, 64); err == nil {
-		msg, err := s.DB.GetMessageByID(num)
-		if err == nil && msg != nil {
-			return msg, nil
-		}
-	}
-
-	msg, err := s.DB.GetMessageByMsgID(cleanID)
-	if err == nil && msg != nil {
-		return msg, nil
-	}
-
-	if cleanID != idOrMsgID {
-		return s.DB.GetMessageByMsgID(idOrMsgID)
-	}
-	return nil, fmt.Errorf("message not found")
+	return s.messageService().ResolveMessageURLOrID(idOrMsgID)
 }
 
 func (s *Server) ensureMessageHydrated(msg *database.Message) *database.Message {
-	if msg == nil {
-		return nil
-	}
-	needHydrate := msg.FilePath == ""
-	if !needHydrate && msg.IMAPUID != nil {
-		if _, err := os.Stat(msg.FilePath); os.IsNotExist(err) {
-			needHydrate = true
-		}
-	}
-	if needHydrate && msg.IMAPUID != nil && s.IMAP != nil {
-		folder, fErr := s.DB.GetFolderByID(msg.FolderID)
-		if fErr == nil && folder != nil {
-			hydrated, hErr := s.IMAP.FetchAndHydrateMessage(folder.Name, msg.FolderID, *msg.IMAPUID, msg.ID)
-			if hErr == nil && hydrated != nil {
-				return hydrated
-			}
-		}
-	}
-	return msg
+	return s.messageService().EnsureHydrated(msg)
 }
 
 func (s *Server) attachTagInfo(m *database.Message) {
-	if m == nil {
-		return
-	}
-	m.Tags = make([]database.MessageTag, 0)
-	if s.Config != nil {
-		resolved := s.Config.ResolveTags(m.Flags)
-		for _, rt := range resolved {
-			m.Tags = append(m.Tags, database.MessageTag{
-				Key:   rt.Key,
-				Tag:   rt.Tag,
-				Color: rt.Color,
-			})
-		}
-		if len(m.Tags) > 0 {
-			primary := m.Tags[0]
-			m.TagKey = &primary.Key
-			m.TagName = &primary.Tag
-			m.TagColor = &primary.Color
-		} else {
-			m.TagKey = nil
-			m.TagName = nil
-			m.TagColor = nil
-		}
-	}
-	if m.ReviewCommitID != "" {
-		m.ReviewCommitIDHyphen = m.ReviewCommitID
-	}
+	s.messageService().AttachTagInfo(m)
 }
 
 func (s *Server) handleListMessages(w http.ResponseWriter, r *http.Request) {
@@ -157,18 +96,10 @@ func (s *Server) handleListMessages(w http.ResponseWriter, r *http.Request) {
 		sortOrder = "desc"
 	}
 
-	msgs, err := s.DB.ListMessagesWithOptions(folderID, limit, offset, sortBy, sortOrder, threaded)
+	msgs, err := s.messageService().ListMessages(folderID, limit, offset, sortBy, sortOrder, threaded)
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
-	}
-
-	for _, m := range msgs {
-		s.attachTagInfo(m)
-	}
-
-	if msgs == nil {
-		msgs = []*database.Message{}
 	}
 
 	w.Header().Set("Content-Type", "application/json")
@@ -464,18 +395,14 @@ func (s *Server) handleGetMessageMboxPath(w http.ResponseWriter, r *http.Request
 
 func (s *Server) handleDeleteMessage(w http.ResponseWriter, r *http.Request) {
 	idParam := chi.URLParam(r, "id")
-	msg, err := s.resolveMessage(idParam)
-	if err != nil || msg == nil {
-		http.Error(w, "Message not found", http.StatusNotFound)
-		return
-	}
-
-	if err := s.DB.DeleteMessage(msg.ID); err != nil {
+	msg, err := s.messageService().DeleteMessage(idParam)
+	if err != nil {
+		if errors.Is(err, service.ErrMessageNotFound) || errors.Is(err, service.ErrEmptyMessageID) {
+			http.Error(w, "Message not found", http.StatusNotFound)
+			return
+		}
 		http.Error(w, fmt.Sprintf("Failed to delete message: %v", err), http.StatusInternalServerError)
 		return
-	}
-	if msg.FilePath != "" && s.Maildir != nil {
-		_ = s.Maildir.DeleteMessage(msg.FilePath)
 	}
 
 	w.Header().Set("Content-Type", "application/json")
@@ -491,11 +418,6 @@ func (s *Server) handleDeleteMessage(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleSetMessageRead(w http.ResponseWriter, r *http.Request) {
 	idParam := chi.URLParam(r, "id")
-	msg, err := s.resolveMessage(idParam)
-	if err != nil || msg == nil {
-		http.Error(w, "Message not found", http.StatusNotFound)
-		return
-	}
 
 	var raw map[string]any
 	_ = json.NewDecoder(r.Body).Decode(&raw)
@@ -511,159 +433,32 @@ func (s *Server) handleSetMessageRead(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	_ = s.DB.SetMessageRead(msg.ID, isRead)
-	newPath := msg.FilePath
-	if s.Maildir != nil && msg.FilePath != "" {
-		var flagErr error
-		if isRead {
-			newPath, flagErr = s.Maildir.AddFlag(msg.FilePath, constants.FlagSeen)
-		} else {
-			newPath, flagErr = s.Maildir.RemoveFlag(msg.FilePath, constants.FlagSeen)
+	res, err := s.messageService().SetRead(idParam, isRead)
+	if err != nil {
+		if errors.Is(err, service.ErrMessageNotFound) || errors.Is(err, service.ErrEmptyMessageID) {
+			http.Error(w, "Message not found", http.StatusNotFound)
+			return
 		}
-		if flagErr == nil && newPath != msg.FilePath {
-			_ = s.DB.SetMessageFilePath(msg.ID, newPath)
-		}
-	}
-
-	flagsSlice := strings.Fields(msg.Flags)
-	var newFlagsSlice []string
-	hasSeen := false
-	for _, f := range flagsSlice {
-		if f == `\Seen` || f == "Seen" || f == "S" {
-			if isRead {
-				hasSeen = true
-				newFlagsSlice = append(newFlagsSlice, f)
-			}
-		} else {
-			newFlagsSlice = append(newFlagsSlice, f)
-		}
-	}
-	if isRead && !hasSeen {
-		newFlagsSlice = append(newFlagsSlice, `\Seen`)
-	}
-	newFlags := strings.Join(newFlagsSlice, " ")
-	_ = s.DB.SetMessageFlags(msg.ID, newFlags)
-
-	if s.IMAP != nil && msg.IMAPUID != nil && *msg.IMAPUID > 0 && msg.FolderName != "" {
-		folderName := msg.FolderName
-		uid := *msg.IMAPUID
-		go func() {
-			if err := s.IMAP.MarkIMAPMessageRead(folderName, uid, isRead); err != nil {
-				log.Printf("Warning: failed to update IMAP read flag for message %d (UID %d in %s): %v", msg.ID, uid, folderName, err)
-			}
-		}()
-	}
-
-	if s.Events != nil {
-		s.Events.Publish("message.updated", map[string]any{
-			"message_id":    msg.MessageID,
-			"message_db_id": msg.ID,
-			"folder":        msg.FolderName,
-			"folder_id":     msg.FolderID,
-			"is_read":       isRead,
-			"flags":         newFlagsSlice,
-		})
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
 	}
 
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(map[string]any{
 		"success":       true,
 		"status":        "ok",
-		"message_db_id": msg.ID,
-		"is_read":       isRead,
-		"file_path":     newPath,
+		"message_db_id": res.MessageDBID,
+		"is_read":       res.IsRead,
+		"file_path":     res.FilePath,
 	})
 }
 
 func (s *Server) markMessageAndCopiesReplied(target *database.Message, isReplied bool) string {
-	if target == nil || s.DB == nil {
-		return ""
-	}
-	seenIDs := make(map[int64]bool)
-	targets := []*database.Message{target}
-	seenIDs[target.ID] = true
-
-	if target.MessageID != "" {
-		if copies, err := s.DB.GetMessagesByMsgID(target.MessageID); err == nil {
-			for _, c := range copies {
-				if c != nil && !seenIDs[c.ID] && c.FolderName != constants.FolderDrafts && c.FolderName != constants.FolderSent {
-					seenIDs[c.ID] = true
-					targets = append(targets, c)
-				}
-			}
-		}
-	}
-
-	primaryNewPath := target.FilePath
-	for _, msg := range targets {
-		_ = s.DB.SetMessageReplied(msg.ID, isReplied)
-		newPath := msg.FilePath
-		if s.Maildir != nil && msg.FilePath != "" {
-			var flagErr error
-			if isReplied {
-				newPath, flagErr = s.Maildir.AddFlag(msg.FilePath, constants.FlagReplied)
-			} else {
-				newPath, flagErr = s.Maildir.RemoveFlag(msg.FilePath, constants.FlagReplied)
-			}
-			if flagErr == nil && newPath != msg.FilePath {
-				_ = s.DB.SetMessageFilePath(msg.ID, newPath)
-			}
-		}
-		if msg.ID == target.ID {
-			primaryNewPath = newPath
-		}
-
-		flagsSlice := strings.Fields(msg.Flags)
-		newFlagsSlice := make([]string, 0, len(flagsSlice)+1)
-		hasReplied := false
-		for _, f := range flagsSlice {
-			if f == `\Answered` || f == "Answered" || f == "R" {
-				if isReplied {
-					hasReplied = true
-					newFlagsSlice = append(newFlagsSlice, f)
-				}
-			} else {
-				newFlagsSlice = append(newFlagsSlice, f)
-			}
-		}
-		if isReplied && !hasReplied {
-			newFlagsSlice = append(newFlagsSlice, `\Answered`)
-		}
-		newFlags := strings.Join(newFlagsSlice, " ")
-		_ = s.DB.SetMessageFlags(msg.ID, newFlags)
-
-		if s.IMAP != nil && msg.IMAPUID != nil && *msg.IMAPUID > 0 && msg.FolderName != "" {
-			msgID := msg.ID
-			folderName := msg.FolderName
-			uid := *msg.IMAPUID
-			go func() {
-				if err := s.IMAP.MarkIMAPMessageReplied(folderName, uid, isReplied); err != nil {
-					log.Printf("Warning: failed to update IMAP replied flag for message %d (UID %d in %s): %v", msgID, uid, folderName, err)
-				}
-			}()
-		}
-
-		if s.Events != nil {
-			s.Events.Publish("message.updated", map[string]any{
-				"message_id":    msg.MessageID,
-				"message_db_id": msg.ID,
-				"folder":        msg.FolderName,
-				"folder_id":     msg.FolderID,
-				"is_replied":    isReplied,
-				"flags":         newFlagsSlice,
-			})
-		}
-	}
-	return primaryNewPath
+	return s.messageService().MarkMessageAndCopiesReplied(target, isReplied)
 }
 
 func (s *Server) handleSetMessageReplied(w http.ResponseWriter, r *http.Request) {
 	idParam := chi.URLParam(r, "id")
-	msg, err := s.resolveMessage(idParam)
-	if err != nil || msg == nil {
-		http.Error(w, "Message not found", http.StatusNotFound)
-		return
-	}
 
 	var raw map[string]any
 	_ = json.NewDecoder(r.Body).Decode(&raw)
@@ -679,25 +474,28 @@ func (s *Server) handleSetMessageReplied(w http.ResponseWriter, r *http.Request)
 		}
 	}
 
-	newPath := s.markMessageAndCopiesReplied(msg, isReplied)
+	res, err := s.messageService().SetReplied(idParam, isReplied)
+	if err != nil {
+		if errors.Is(err, service.ErrMessageNotFound) || errors.Is(err, service.ErrEmptyMessageID) {
+			http.Error(w, "Message not found", http.StatusNotFound)
+			return
+		}
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
 
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(map[string]any{
 		"success":       true,
 		"status":        "ok",
-		"message_db_id": msg.ID,
-		"is_replied":    isReplied,
-		"file_path":     newPath,
+		"message_db_id": res.MessageDBID,
+		"is_replied":    res.IsReplied,
+		"file_path":     res.FilePath,
 	})
 }
 
 func (s *Server) handleSetMessageTag(w http.ResponseWriter, r *http.Request) {
 	idParam := chi.URLParam(r, "id")
-	msg, err := s.resolveMessage(idParam)
-	if err != nil || msg == nil {
-		http.Error(w, "Message not found", http.StatusNotFound)
-		return
-	}
 
 	var body struct {
 		Tag    *string `json:"tag"`
@@ -705,213 +503,37 @@ func (s *Server) handleSetMessageTag(w http.ResponseWriter, r *http.Request) {
 	}
 	_ = json.NewDecoder(r.Body).Decode(&body)
 
-	allTags := make(map[string]config.TagDefinition)
-	if s.Config != nil {
-		allTags = s.Config.Tags
+	res, err := s.messageService().SetTag(idParam, body.Tag, body.Action)
+	if err != nil {
+		if errors.Is(err, service.ErrMessageNotFound) || errors.Is(err, service.ErrEmptyMessageID) {
+			http.Error(w, "Message not found", http.StatusNotFound)
+			return
+		}
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
 	}
-	lowerTagMap := make(map[string]string)
-	for k, v := range allTags {
-		lowerTagMap[strings.ToLower(k)] = k
-		if v.Tag != "" && lowerTagMap[strings.ToLower(v.Tag)] == "" {
-			lowerTagMap[strings.ToLower(v.Tag)] = k
-		}
-	}
-
-	currentTokens := strings.Fields(msg.Flags)
-	isRecognizedTagToken := func(tok string) (string, bool) {
-		if _, ok := allTags[tok]; ok {
-			return tok, true
-		}
-		if k, ok := lowerTagMap[strings.ToLower(tok)]; ok {
-			return k, true
-		}
-		return "", false
-	}
-
-	var currentCustomTags []string
-	seenCustomLower := make(map[string]bool)
-	for _, t := range currentTokens {
-		if canonKey, ok := isRecognizedTagToken(t); ok {
-			lower := strings.ToLower(canonKey)
-			if !seenCustomLower[lower] {
-				seenCustomLower[lower] = true
-				currentCustomTags = append(currentCustomTags, canonKey)
-			}
-		}
-	}
-
-	var newCustomTags []string
-	if body.Tag == nil || strings.TrimSpace(*body.Tag) == "" {
-		if strings.EqualFold(body.Action, "set") || strings.EqualFold(body.Action, "toggle") {
-			// Legacy action with empty tag is a no-op
-			newCustomTags = currentCustomTags
-		} else {
-			// Clear all custom tags
-			newCustomTags = nil
-		}
-	} else {
-		reqClean := strings.TrimSpace(*body.Tag)
-		targetKey := reqClean
-		if matchedKey, ok := lowerTagMap[strings.ToLower(reqClean)]; ok {
-			targetKey = matchedKey
-		}
-		targetLower := strings.ToLower(targetKey)
-		hasTarget := seenCustomLower[targetLower]
-		if !hasTarget {
-			for _, tok := range currentTokens {
-				if strings.EqualFold(tok, targetKey) {
-					hasTarget = true
-					break
-				}
-			}
-		}
-
-		switch strings.ToLower(strings.TrimSpace(body.Action)) {
-		case "replace":
-			newCustomTags = []string{targetKey}
-		case "set", "add":
-			newCustomTags = append(newCustomTags, currentCustomTags...)
-			if !hasTarget {
-				newCustomTags = append(newCustomTags, targetKey)
-			}
-		case "clear", "remove":
-			for _, ct := range currentCustomTags {
-				if !strings.EqualFold(ct, targetKey) {
-					newCustomTags = append(newCustomTags, ct)
-				}
-			}
-		default: // "" or "toggle": toggle targetKey while keeping other attached custom tags
-			if hasTarget {
-				for _, ct := range currentCustomTags {
-					if !strings.EqualFold(ct, targetKey) {
-						newCustomTags = append(newCustomTags, ct)
-					}
-				}
-			} else {
-				newCustomTags = append(newCustomTags, currentCustomTags...)
-				newCustomTags = append(newCustomTags, targetKey)
-			}
-		}
-	}
-
-	buildUpdatedFlags := func(origFlags string) string {
-		var kept []string
-		for _, tok := range strings.Fields(origFlags) {
-			if _, isTag := isRecognizedTagToken(tok); !isTag {
-				if body.Tag != nil && strings.EqualFold(tok, strings.TrimSpace(*body.Tag)) {
-					continue
-				}
-				kept = append(kept, tok)
-			}
-		}
-		kept = append(kept, newCustomTags...)
-		return strings.Join(kept, " ")
-	}
-
-	targets := []*database.Message{msg}
-	seenIDs := map[int64]bool{msg.ID: true}
-	if msg.MessageID != "" && !msg.IsAIReview && msg.FolderName != constants.FolderDrafts && msg.FolderName != constants.FolderAIReviews {
-		if copies, err := s.DB.GetMessagesByMsgID(msg.MessageID); err == nil {
-			for _, c := range copies {
-				if c == nil || seenIDs[c.ID] {
-					continue
-				}
-				if c.IsAIReview || c.FolderName == constants.FolderDrafts || c.FolderName == constants.FolderAIReviews {
-					continue
-				}
-				seenIDs[c.ID] = true
-				targets = append(targets, c)
-			}
-		}
-	}
-
-	newFlags := buildUpdatedFlags(msg.Flags)
 
 	var tagKey, tagName, tagColor any
-	msgTags := make([]database.MessageTag, 0)
-	if s.Config != nil {
-		for _, rt := range s.Config.ResolveTags(newFlags) {
-			msgTags = append(msgTags, database.MessageTag{
-				Key:   rt.Key,
-				Tag:   rt.Tag,
-				Color: rt.Color,
-			})
-		}
-		if len(msgTags) > 0 {
-			tagKey = msgTags[0].Key
-			tagName = msgTags[0].Tag
-			tagColor = msgTags[0].Color
-		}
+	if res.TagKey != nil {
+		tagKey = *res.TagKey
 	}
-
-	for _, targetMsg := range targets {
-		targetNewFlags := buildUpdatedFlags(targetMsg.Flags)
-		if err := s.DB.SetMessageFlags(targetMsg.ID, targetNewFlags); err != nil {
-			log.Printf("Warning: failed to update flags for message %d: %v", targetMsg.ID, err)
-		}
-
-		if s.IMAP != nil && targetMsg.IMAPUID != nil && *targetMsg.IMAPUID > 0 && targetMsg.FolderName != "" {
-			oldTokens := strings.Fields(targetMsg.Flags)
-			newTokens := strings.Fields(targetNewFlags)
-
-			oldMap := make(map[string]bool, len(oldTokens))
-			for _, t := range oldTokens {
-				oldMap[t] = true
-			}
-			newMap := make(map[string]bool, len(newTokens))
-			for _, t := range newTokens {
-				newMap[t] = true
-			}
-
-			var addFlags, removeFlags []string
-			for _, t := range newTokens {
-				if !oldMap[t] {
-					addFlags = append(addFlags, t)
-				}
-			}
-			for _, t := range oldTokens {
-				if !newMap[t] {
-					removeFlags = append(removeFlags, t)
-				}
-			}
-
-			if len(addFlags) > 0 || len(removeFlags) > 0 {
-				tID := targetMsg.ID
-				folderName := targetMsg.FolderName
-				uid := *targetMsg.IMAPUID
-				go func() {
-					if err := s.IMAP.UpdateIMAPMessageCustomTags(folderName, uid, addFlags, removeFlags); err != nil {
-						log.Printf("Warning: failed to update IMAP custom tags for message %d (UID %d in %s): %v", tID, uid, folderName, err)
-					}
-				}()
-			}
-		}
-
-		if s.Events != nil {
-			s.Events.Publish("message.updated", map[string]any{
-				"message_id":    targetMsg.MessageID,
-				"message_db_id": targetMsg.ID,
-				"folder":        targetMsg.FolderName,
-				"folder_id":     targetMsg.FolderID,
-				"tag":           tagKey,
-				"tag_name":      tagName,
-				"tag_color":     tagColor,
-				"tags":          msgTags,
-				"flags":         strings.Fields(targetNewFlags),
-			})
-		}
+	if res.TagName != nil {
+		tagName = *res.TagName
+	}
+	if res.TagColor != nil {
+		tagColor = *res.TagColor
 	}
 
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(map[string]any{
 		"success":    true,
 		"status":     "ok",
-		"message_id": msg.ID,
-		"flags":      newFlags,
+		"message_id": res.MessageDBID,
+		"flags":      res.Flags,
 		"tag_key":    tagKey,
 		"tag_name":   tagName,
 		"tag_color":  tagColor,
-		"tags":       msgTags,
+		"tags":       res.Tags,
 	})
 }
 
@@ -1048,33 +670,10 @@ func (s *Server) handleSearch(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	results, err := s.DB.Search(q, limit)
+	results, err := s.messageService().Search(q, limit)
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
-	}
-
-	if results == nil {
-		results = make([]*database.SearchResult, 0)
-	}
-	if s.Config != nil {
-		for _, item := range results {
-			resolved := s.Config.ResolveTags(item.Flags)
-			item.Tags = make([]database.MessageTag, 0, len(resolved))
-			for _, rt := range resolved {
-				item.Tags = append(item.Tags, database.MessageTag{
-					Key:   rt.Key,
-					Tag:   rt.Tag,
-					Color: rt.Color,
-				})
-			}
-			if len(item.Tags) > 0 {
-				primary := item.Tags[0]
-				item.TagKey = &primary.Key
-				item.TagName = &primary.Tag
-				item.TagColor = &primary.Color
-			}
-		}
 	}
 
 	w.Header().Set("Content-Type", "application/json")

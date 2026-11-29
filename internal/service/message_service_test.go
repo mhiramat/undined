@@ -1,0 +1,326 @@
+package service
+
+import (
+	"errors"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"testing"
+
+	"undined-go/internal/config"
+	"undined-go/internal/constants"
+	"undined-go/internal/storage/database"
+	"undined-go/internal/storage/maildir"
+	"undined-go/internal/storage/mailstore"
+)
+
+type recordedIMAPCall struct {
+	op         string
+	emailID    int64
+	folderID   int64
+	folderName string
+	imapUID    uint32
+	flagVal    bool
+	addTags    []string
+	removeTags []string
+}
+
+type recordingIMAPSyncer struct {
+	calls []recordedIMAPCall
+}
+
+func (r *recordingIMAPSyncer) MarkMessageRead(folderName string, imapUID uint32, isRead bool) error {
+	r.calls = append(r.calls, recordedIMAPCall{
+		op:         "read",
+		folderName: folderName,
+		imapUID:    imapUID,
+		flagVal:    isRead,
+	})
+	return nil
+}
+
+func (r *recordingIMAPSyncer) MarkMessageReplied(folderName string, imapUID uint32, isReplied bool) error {
+	r.calls = append(r.calls, recordedIMAPCall{
+		op:         "replied",
+		folderName: folderName,
+		imapUID:    imapUID,
+		flagVal:    isReplied,
+	})
+	return nil
+}
+
+func (r *recordingIMAPSyncer) UpdateMessageCustomTags(emailID, folderID int64, folderName string, imapUID uint32, addTags, removeTags []string) error {
+	r.calls = append(r.calls, recordedIMAPCall{
+		op:         "tags",
+		emailID:    emailID,
+		folderID:   folderID,
+		folderName: folderName,
+		imapUID:    imapUID,
+		addTags:    append([]string(nil), addTags...),
+		removeTags: append([]string(nil), removeTags...),
+	})
+	return nil
+}
+
+func setupMessageServiceTestEnv(t *testing.T) (*config.Config, *database.Database, *maildir.MaildirStore, *mailstore.Store, *recordingEventPublisher) {
+	t.Helper()
+	tmpDir := t.TempDir()
+	cfg := config.NewDefaultConfig()
+	db, err := database.NewDatabase(filepath.Join(tmpDir, "test.db"))
+	if err != nil {
+		t.Fatalf("NewDatabase failed: %v", err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+
+	md := maildir.NewMaildirStore(filepath.Join(tmpDir, "maildir"))
+	ms := mailstore.New(db, md)
+	return cfg, db, md, ms, &recordingEventPublisher{}
+}
+
+func mustGetMessageByID(t *testing.T, db *database.Database, id int64) *database.Message {
+	t.Helper()
+	msg, err := db.GetMessageByID(id)
+	if err != nil || msg == nil {
+		t.Fatalf("GetMessageByID(%d) = (%v, %v), want non-nil message", id, msg, err)
+	}
+	return msg
+}
+
+func TestMessageServiceReadAndCrossFolderRepliedPropagation(t *testing.T) {
+	cfg, db, md, ms, pub := setupMessageServiceTestEnv(t)
+	syncer := &recordingIMAPSyncer{}
+	svc := NewMessageService(cfg, db, md, nil, syncer, pub)
+
+	rawEmail := "From: Kernel Developer <dev@kernel.org>\n" +
+		"Subject: [PATCH] kernel/test: sample\n" +
+		"Message-ID: <shared-copy@kernel.org>\n" +
+		"Date: Mon, 1 Jan 2026 00:00:00 +0000\n\n" +
+		"Patch body line 1\n"
+
+	inboxID, _, err := ms.StoreAndIndex("INBOX", true, []byte(rawEmail), "", 101)
+	if err != nil {
+		t.Fatalf("StoreAndIndex INBOX failed: %v", err)
+	}
+	todoID, _, err := ms.StoreAndIndex(constants.FolderTODO, false, []byte(rawEmail), "S")
+	if err != nil {
+		t.Fatalf("StoreAndIndex TODO failed: %v", err)
+	}
+	draftID, _, err := ms.StoreAndIndex(constants.FolderDrafts, false, []byte(rawEmail), "SD")
+	if err != nil {
+		t.Fatalf("StoreAndIndex Drafts failed: %v", err)
+	}
+
+	// SetRead on INBOX message updates DB, Maildir, IMAPSyncer, and SSE
+	resRead, err := svc.SetRead(strconv.FormatInt(inboxID, 10), true)
+	if err != nil {
+		t.Fatalf("SetRead error = %v, want nil", err)
+	}
+	if !resRead.IsRead || resRead.MessageDBID != inboxID {
+		t.Fatalf("SetRead = %+v, want IsRead=true MessageDBID=%d", resRead, inboxID)
+	}
+
+	inboxMsg := mustGetMessageByID(t, db, inboxID)
+	if !inboxMsg.IsRead || !strings.Contains(inboxMsg.Flags, `\Seen`) {
+		t.Errorf("inboxMsg after SetRead = (IsRead:%v Flags:%q), want IsRead=true with \\Seen", inboxMsg.IsRead, inboxMsg.Flags)
+	}
+
+	// SetReplied on INBOX updates INBOX + TODO, skips Drafts, emits IMAP & SSE
+	pub.events = nil
+	syncer.calls = nil
+	resReplied, err := svc.SetReplied(strconv.FormatInt(inboxID, 10), true)
+	if err != nil {
+		t.Fatalf("SetReplied error = %v, want nil", err)
+	}
+	if !resReplied.IsReplied {
+		t.Fatalf("SetReplied = %+v, want IsReplied=true", resReplied)
+	}
+
+	inboxAfter := mustGetMessageByID(t, db, inboxID)
+	todoAfter := mustGetMessageByID(t, db, todoID)
+	draftAfter := mustGetMessageByID(t, db, draftID)
+	if !inboxAfter.IsReplied || !todoAfter.IsReplied {
+		t.Errorf("replied flags = (inbox:%v todo:%v), want both true", inboxAfter.IsReplied, todoAfter.IsReplied)
+	}
+	if draftAfter.IsReplied {
+		t.Errorf("draftAfter.IsReplied = true, want false (Drafts skipped)")
+	}
+	if len(syncer.calls) != 1 || syncer.calls[0].op != "replied" || syncer.calls[0].imapUID != 101 {
+		t.Errorf("syncer.calls = %+v, want 1 replied call for UID 101", syncer.calls)
+	}
+	if len(pub.events) != 2 {
+		t.Errorf("len(pub.events) = %d, want 2 (INBOX and TODO)", len(pub.events))
+	}
+}
+
+func TestMessageServiceMultiTagPropagationAndBatchQueue(t *testing.T) {
+	cfg, db, md, ms, pub := setupMessageServiceTestEnv(t)
+	queuedSyncer := NewQueuedIMAPSyncer(db)
+	svc := NewMessageService(cfg, db, md, nil, queuedSyncer, pub)
+
+	rawEmail := "From: Kernel Developer <dev@kernel.org>\n" +
+		"Subject: [PATCH] trace: tag test\n" +
+		"Message-ID: <tag-copy@kernel.org>\n" +
+		"Date: Mon, 1 Jan 2026 00:00:00 +0000\n\n" +
+		"Tag body\n"
+
+	inboxID, _, err := ms.StoreAndIndex("INBOX", true, []byte(rawEmail), `\Seen`, 202)
+	if err != nil {
+		t.Fatalf("StoreAndIndex INBOX failed: %v", err)
+	}
+	b4ID, _, err := ms.StoreAndIndex(constants.FolderB4Imports, false, []byte(rawEmail), "S")
+	if err != nil {
+		t.Fatalf("StoreAndIndex b4-imports failed: %v", err)
+	}
+
+	// 1. Toggle $cl_1 via SetTag across copies and verify imap_sync_queue entry
+	tag := "$cl_1"
+	tagRes, err := svc.SetTag("tag-copy@kernel.org", &tag, "")
+	if err != nil {
+		t.Fatalf("SetTag error = %v, want nil", err)
+	}
+	if tagRes.TagKey == nil || *tagRes.TagKey != "$cl_1" || len(tagRes.Tags) != 1 {
+		t.Fatalf("SetTag = %+v, want TagKey=$cl_1 len(Tags)=1", tagRes)
+	}
+
+	b4After := mustGetMessageByID(t, db, b4ID)
+	if !strings.Contains(b4After.Flags, "$cl_1") {
+		t.Errorf("b4After.Flags = %q, want $cl_1 propagated", b4After.Flags)
+	}
+	inboxAfter := mustGetMessageByID(t, db, inboxID)
+	if !strings.Contains(inboxAfter.Flags, "$cl_1") {
+		t.Errorf("inboxAfter.Flags = %q, want $cl_1", inboxAfter.Flags)
+	}
+
+	pending, err := db.CountPendingIMAPSyncQueue()
+	if err != nil || pending != 1 {
+		t.Fatalf("CountPendingIMAPSyncQueue = (%d, %v), want (1, nil)", pending, err)
+	}
+
+	// 2. Calling SetTag with action="add" retains an existing custom tag even when unconfigured.
+	customTag := "UnconfiguredTag"
+	addRes, err := svc.SetTag(strconv.FormatInt(b4ID, 10), &customTag, "add")
+	if err != nil {
+		t.Fatalf("SetTag(add customTag) error = %v, want nil", err)
+	}
+	if !strings.Contains(addRes.Flags, "UnconfiguredTag") {
+		t.Errorf("addRes.Flags = %q, want UnconfiguredTag retained", addRes.Flags)
+	}
+	idempAddRes, err := svc.SetTag(strconv.FormatInt(b4ID, 10), &customTag, "add")
+	if err != nil || !strings.Contains(idempAddRes.Flags, "UnconfiguredTag") {
+		t.Errorf("idempotent SetTag(add customTag) = (%+v, %v), want UnconfiguredTag retained", idempAddRes, err)
+	}
+
+	// 3. BatchUpdateTags adds $cl_2 and removes $cl_1 across copies atomically
+	batchRes, err := svc.BatchUpdateTags(BatchUpdateTagsRequest{
+		MessageIDs: []string{"tag-copy@kernel.org"},
+		AddTags:    []string{"$cl_2"},
+		RemoveTags: []string{"$cl_1"},
+		Scope:      "message",
+	})
+	if err != nil {
+		t.Fatalf("BatchUpdateTags error = %v, want nil", err)
+	}
+	if batchRes.UpdatedCount != 2 || batchRes.IMAPSyncQueuedCount != 1 {
+		t.Errorf("batchRes counts = (updated:%d queued:%d), want (2, 1)", batchRes.UpdatedCount, batchRes.IMAPSyncQueuedCount)
+	}
+	// Step 1 enqueued 1 job ($cl_1), step 2 enqueued 1 job (UnconfiguredTag propagated to INBOX),
+	// and step 3 enqueued 1 job ($cl_2/-$cl_1), totaling 3 pending jobs.
+	pendingAfter, err := db.CountPendingIMAPSyncQueue()
+	if err != nil || pendingAfter != 3 {
+		t.Errorf("CountPendingIMAPSyncQueue = (%d, %v), want (3, nil)", pendingAfter, err)
+	}
+
+	// 4. ListMessages and Search return non-nil slices with attached Tags
+	msgs, err := svc.ListMessages(nil, 10, 0, "date", "desc", false)
+	if err != nil || len(msgs) != 2 {
+		t.Fatalf("ListMessages = (len %d, %v), want 2", len(msgs), err)
+	}
+	if len(msgs[0].Tags) != 1 || msgs[0].Tags[0].Key != "$cl_2" {
+		t.Errorf("msgs[0].Tags = %+v, want $cl_2", msgs[0].Tags)
+	}
+
+	searchRes, err := svc.Search("tag test", 10)
+	if err != nil || len(searchRes) == 0 || len(searchRes[0].Tags) != 1 || searchRes[0].Tags[0].Key != "$cl_2" {
+		t.Errorf("Search = (%+v, %v), want match with $cl_2 tag", searchRes, err)
+	}
+
+	// 5. DeleteMessage removes DB row
+	if _, err := svc.DeleteMessage(strconv.FormatInt(inboxID, 10)); err != nil {
+		t.Fatalf("DeleteMessage(%d) error = %v, want nil", inboxID, err)
+	}
+	if _, err := svc.ResolveMessageNoHydrate(strconv.FormatInt(inboxID, 10)); !errors.Is(err, ErrMessageNotFound) {
+		t.Errorf("ResolveMessageNoHydrate(%d) after delete err = %v, want ErrMessageNotFound", inboxID, err)
+	}
+
+	// 6. When using NoOpIMAPSyncer, BatchUpdateTags keeps IMAPSyncQueued=false cleanly.
+	svc.SetIMAP(nil, NoOpIMAPSyncer{})
+	b4NoOpRes, err := svc.BatchUpdateTags(BatchUpdateTagsRequest{
+		MessageIDs: []string{strconv.FormatInt(b4ID, 10)},
+		AddTags:    []string{"$cl_3"},
+		Scope:      "message",
+	})
+	if err != nil || b4NoOpRes.IMAPSyncQueuedCount != 0 || b4NoOpRes.Results[0].IMAPSyncQueued {
+		t.Errorf("NoOp BatchUpdateTags = (%+v, %v), want IMAPSyncQueuedCount=0 and per-item IMAPSyncQueued=false", b4NoOpRes, err)
+	}
+}
+
+func TestMessageServiceHydrateAndValidationGuards(t *testing.T) {
+	cfg, db, md, ms, pub := setupMessageServiceTestEnv(t)
+	svc := NewMessageService(cfg, db, md, nil, nil, pub)
+
+	rawEmail := "From: Kernel Developer <dev@kernel.org>\n" +
+		"Subject: Hydrate Disk Test\n" +
+		"Message-ID: <hydrate-disk@kernel.org>\n" +
+		"Date: Mon, 1 Jan 2026 00:00:00 +0000\n\n" +
+		"Hydrated body from disk\n"
+
+	id, _, err := ms.StoreAndIndex("b4-imports", false, []byte(rawEmail), "S")
+	if err != nil {
+		t.Fatalf("StoreAndIndex failed: %v", err)
+	}
+	if err := db.UpdateMessageSubjectAndBody(id, "Hydrate Disk Test", ""); err != nil {
+		t.Fatalf("clear body failed: %v", err)
+	}
+
+	msg, err := svc.ResolveAndHydrateFromDisk("hydrate-disk@kernel.org")
+	if err != nil || !strings.Contains(msg.BodyPlain, "Hydrated body from disk") {
+		t.Fatalf("ResolveAndHydrateFromDisk = (%+v, %v), want hydrated body", msg, err)
+	}
+
+	// Empty ID sentinel and nil-receiver EnsureHydrated safety
+	if _, err := svc.ResolveMessageNoHydrate("   "); !errors.Is(err, ErrEmptyMessageID) {
+		t.Errorf("ResolveMessageNoHydrate(blank) err = %v, want ErrEmptyMessageID", err)
+	}
+	var nilSvc *MessageService
+	var uid uint32 = 42
+	if got := nilSvc.EnsureHydrated(&database.Message{IMAPUID: &uid}); got == nil || got.IMAPUID == nil || *got.IMAPUID != 42 {
+		t.Errorf("(*MessageService)(nil).EnsureHydrated = %+v, want unchanged message", got)
+	}
+
+	// Non-nil empty Search result
+	emptySearch, err := svc.Search("nonexistent_token_xyz", 10)
+	if err != nil || emptySearch == nil || len(emptySearch) != 0 {
+		t.Fatalf("Search(empty) = (%#v, %v), want non-nil empty slice", emptySearch, err)
+	}
+
+	// Validation errors map to InvalidParamsError
+	_, err = svc.BatchUpdateTags(BatchUpdateTagsRequest{
+		MessageIDs:     []string{"hydrate-disk@kernel.org"},
+		AddTags:        []string{"$cl_1"},
+		ReplaceTags:    []string{"$cl_2"},
+		HasReplaceTags: true,
+	})
+	var inv *InvalidParamsError
+	if !errors.As(err, &inv) {
+		t.Errorf("BatchUpdateTags(replace+add) err = %T (%v), want *InvalidParamsError", err, err)
+	}
+
+	// Nil / uninitialized DB guards
+	uninitSvc := NewMessageService(cfg, &database.Database{}, md, nil, nil, nil)
+	if _, err := uninitSvc.ListMessages(nil, 10, 0, "date", "desc", true); !errors.Is(err, ErrDatabaseNotInitialized) {
+		t.Errorf("uninit ListMessages err = %v, want ErrDatabaseNotInitialized", err)
+	}
+	if _, err := uninitSvc.Search("test", 10); !errors.Is(err, ErrDatabaseNotInitialized) {
+		t.Errorf("uninit Search err = %v, want ErrDatabaseNotInitialized", err)
+	}
+}

@@ -52,6 +52,7 @@ type Server struct {
 	FrontendDir string
 	Events      *events.Hub
 	Comments    *service.CommentService
+	Messages    *service.MessageService
 	router      *chi.Mux
 
 	logMu     sync.Mutex
@@ -96,6 +97,7 @@ func NewServer(
 		FrontendDir: frontendDir,
 		Events:      hub,
 		Comments:    service.NewCommentService(db, service.NewEventPublisher(hub)),
+		Messages:    service.NewMessageService(cfg, db, store, imapPoller, service.NewLiveIMAPSyncer(imapPoller), service.NewEventPublisher(hub)),
 	}
 	if s.IMAP != nil {
 		s.IMAP.SetEvents(hub)
@@ -113,6 +115,9 @@ func (s *Server) SetEventHub(hub *events.Hub) {
 	if s.Comments != nil {
 		s.Comments.SetEvents(service.NewEventPublisher(hub))
 	}
+	if s.Messages != nil {
+		s.Messages.SetEvents(service.NewEventPublisher(hub))
+	}
 	if s.IMAP != nil {
 		s.IMAP.SetEvents(hub)
 	}
@@ -121,6 +126,17 @@ func (s *Server) SetEventHub(hub *events.Hub) {
 	}
 	if s.Series != nil {
 		s.Series.SetEvents(hub)
+	}
+}
+
+// SetIMAP overrides or sets the IMAP Poller and updates dependent services.
+func (s *Server) SetIMAP(poller *imap.Poller) {
+	s.IMAP = poller
+	if s.IMAP != nil {
+		s.IMAP.SetEvents(s.Events)
+	}
+	if s.Messages != nil {
+		s.Messages.SetIMAP(poller, service.NewLiveIMAPSyncer(poller))
 	}
 }
 

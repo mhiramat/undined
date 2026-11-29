@@ -44,6 +44,7 @@ type Server struct {
 	Patchwork *patchwork.Client
 	Events    *events.Hub
 	Comments  *service.CommentService
+	Messages  *service.MessageService
 
 	logMu     sync.Mutex
 	logWriter io.Writer
@@ -88,6 +89,7 @@ func NewServer(
 		B4:        b4Runner,
 		Patchwork: pwClient,
 		Comments:  service.NewCommentService(db, nil),
+		Messages:  service.NewMessageService(cfg, db, store, nil, service.NewQueuedIMAPSyncer(db), nil),
 	}
 }
 
@@ -101,9 +103,20 @@ func (s *Server) SetLogWriter(w io.Writer) {
 // SetEventHub attaches an optional SSE Event Hub so MCP draft staging can broadcast live updates.
 func (s *Server) SetEventHub(hub *events.Hub) {
 	s.Events = hub
+	pub := service.NewEventPublisher(hub)
 	if s.Comments != nil {
-		s.Comments.SetEvents(service.NewEventPublisher(hub))
+		s.Comments.SetEvents(pub)
 	}
+	if s.Messages != nil {
+		s.Messages.SetEvents(pub)
+	}
+}
+
+func (s *Server) messageService() *service.MessageService {
+	if s.Messages != nil {
+		return s.Messages
+	}
+	return service.NewMessageService(s.Config, s.DB, s.Maildir, nil, service.NewQueuedIMAPSyncer(s.DB), service.NewEventPublisher(s.Events))
 }
 
 func (s *Server) writeAccessLog(level, message string) {
@@ -1330,52 +1343,11 @@ func (s *Server) toolSearchEmails(args map[string]interface{}) (interface{}, err
 }
 
 func (s *Server) resolveMessage(idOrMsgID string) (*database.Message, error) {
-	if s.DB == nil {
-		return nil, fmt.Errorf("database not initialized")
-	}
-	idOrMsgID = strings.TrimSpace(idOrMsgID)
-	if idOrMsgID == "" {
-		return nil, fmt.Errorf("message ID cannot be empty")
-	}
-
-	// 1. Try numeric DB ID
-	if idVal, err := strconv.ParseInt(idOrMsgID, 10, 64); err == nil {
-		if msg, err := s.DB.GetMessageByID(idVal); err == nil && msg != nil {
-			s.hydrateMessageBody(msg)
-			return msg, nil
-		}
-	}
-
-	// 2. Try cleaned Message-ID (strips angle brackets <...>)
-	cleaned := parser.CleanMsgID(idOrMsgID)
-	if cleaned != "" {
-		if msg, err := s.DB.GetMessageByMsgID(cleaned); err == nil && msg != nil {
-			s.hydrateMessageBody(msg)
-			return msg, nil
-		}
-	}
-
-	// 3. Try raw idOrMsgID if different from cleaned
-	if cleaned != idOrMsgID {
-		if msg, err := s.DB.GetMessageByMsgID(idOrMsgID); err == nil && msg != nil {
-			s.hydrateMessageBody(msg)
-			return msg, nil
-		}
-	}
-
-	return nil, fmt.Errorf("message not found: %s", idOrMsgID)
+	return s.messageService().ResolveAndHydrateFromDisk(idOrMsgID)
 }
 
 func (s *Server) hydrateMessageBody(m *database.Message) {
-	if m == nil || m.BodyPlain != "" || m.FilePath == "" {
-		return
-	}
-	if data, err := os.ReadFile(m.FilePath); err == nil {
-		if parsed, err := parser.ParseEmail(data); err == nil && parsed.BodyPlain != "" {
-			m.BodyPlain = parsed.BodyPlain
-			_ = s.DB.UpdateMessageSubjectAndBody(m.ID, m.Subject, m.BodyPlain)
-		}
-	}
+	s.messageService().HydrateBodyFromDisk(m)
 }
 
 func (s *Server) toolGetEmail(args map[string]interface{}) (interface{}, error) {
