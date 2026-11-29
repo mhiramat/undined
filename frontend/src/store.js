@@ -380,6 +380,9 @@ class UndineDStore {
         this.state.selectedMessageId = this.state.messages[idx].id;
       }
       this.state.pendingTargetMessageId = null;
+    } else if (this.state.selectedSeriesId !== null) {
+      this.state.selectedMessageIndex = -1;
+      this.state.selectedMessageId = null;
     } else if (this.state.selectedMessageId !== null) {
       const idx = this.state.messages.findIndex((m) => m.id === this.state.selectedMessageId);
       this.state.selectedMessageIndex = idx;
@@ -586,7 +589,7 @@ class UndineDStore {
     this.state.rawMessages = messages || [];
     this.syncSelectedFolderUnreadCount();
     this.recomputeMessages();
-    if (this.state.messages.length > 0 && this.state.selectedMessageIndex >= 0) {
+    if (!this.state.selectedSeriesId && this.state.messages.length > 0 && this.state.selectedMessageIndex >= 0) {
       const current = this.state.messages[this.state.selectedMessageIndex];
       if (current.id !== prevSelectedId || !this.state.activeMessageDetail) {
         this.notify(EVENT_MESSAGE_SELECTED, current);
@@ -659,7 +662,7 @@ class UndineDStore {
     }
     this.syncSelectedFolderUnreadCount();
     this.recomputeMessages();
-    if (idSet.has(Number(this.state.selectedMessageId))) {
+    if (this.state.selectedMessageId != null && idSet.has(Number(this.state.selectedMessageId))) {
       if (this.state.messages.length > 0) {
         const nextIdx = Math.min(
           this.state.selectedMessageIndex >= 0 ? this.state.selectedMessageIndex : 0,

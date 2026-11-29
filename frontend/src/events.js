@@ -371,16 +371,25 @@ export class NotificationChannel {
     });
 
     this.es.addEventListener("series_draft_updated", (e) => {
-      fetchSeriesList()
-        .then((list) => this.store.setSeriesList(list))
-        .catch(() => {});
-      this.debouncedSyncFolders("Drafts");
       try {
         const data = JSON.parse(e.data);
+        if (data?.series_id) {
+          const existing = (this.store.getState().seriesList || []).find((s) => s?.series_id === data.series_id);
+          if (existing && Array.isArray(existing.items)) {
+            for (const it of existing.items) {
+              if (it?.draft_msg_id != null) invalidateMessageDetailCache(it.draft_msg_id);
+              if (it?.rfc_message_id) invalidateMessageDetailCache(it.rfc_message_id);
+            }
+          }
+        }
         if (data?.deleted && this.store.getState().selectedSeriesId === data.series_id) {
           this.store.selectSeries(null);
         }
       } catch (_) {}
+      fetchSeriesList()
+        .then((list) => this.store.setSeriesList(list))
+        .catch(() => {});
+      this.debouncedSyncFolders("Drafts");
     });
 
     this.es.addEventListener("series_send_progress", (e) => {

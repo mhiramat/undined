@@ -12,6 +12,7 @@ import {
   fetchSeriesList,
   getCachedTranslation,
   getInFlightTranslation,
+  invalidateMessageDetailCache,
   invalidateTranslationCache,
   openEditor,
   sendSeries,
@@ -196,6 +197,12 @@ export async function renderSeriesWorkspace(container, seriesId, stateRef = {}) 
 
   if (stateRef.loadSeq !== loadSeq || store.getState().selectedSeriesId !== seriesId) {
     return;
+  }
+  const isSwitchingSeries = Boolean(stateRef.currentSeriesId && stateRef.currentSeriesId !== seriesId);
+  if (isSwitchingSeries) {
+    stateRef.selectedSeqIndex = null;
+    stateRef.editMode = false;
+    stateRef.editedIndices = new Set();
   }
   stateRef.currentSeriesId = seriesId;
   if (!detail.is_sending_now && detail.status !== "sending") {
@@ -494,10 +501,12 @@ export async function renderSeriesWorkspace(container, seriesId, stateRef = {}) 
 
     // Wire preview/edit toggles
     container.querySelector("#btn-series-mode-preview")?.addEventListener("click", () => {
+      if (isBusy) return;
       editMode = false;
       renderWorkspace();
     });
     container.querySelector("#btn-series-mode-edit")?.addEventListener("click", () => {
+      if (!activeItem || activeItem.status === "sent" || isBusy) return;
       editMode = true;
       renderWorkspace();
     });
@@ -579,8 +588,14 @@ export async function renderSeriesWorkspace(container, seriesId, stateRef = {}) 
           in_reply_to: inReplyTo,
           send_delay_sec: sendDelaySec,
         });
+        for (const it of detail.items || []) {
+          if (it?.draft_msg_id != null) invalidateMessageDetailCache(it.draft_msg_id);
+          if (it?.rfc_message_id) invalidateMessageDetailCache(it.rfc_message_id);
+        }
         showToast("Shared series headers updated across all unsent drafts.", "success");
-        renderWorkspace();
+        if (store.getState().selectedSeriesId === detail.series_id && stateRef.loadSeq === loadSeq) {
+          renderWorkspace();
+        }
       } catch (err) {
         showToast(err.message, "error");
       }
@@ -601,6 +616,8 @@ export async function renderSeriesWorkspace(container, seriesId, stateRef = {}) 
           extra_cc: extraCc,
         });
         editedIndices.add(activeItem.seq_index);
+        invalidateMessageDetailCache(activeItem.draft_msg_id);
+        invalidateMessageDetailCache(activeItem.rfc_message_id);
         invalidateTranslationCache(activeItem.draft_msg_id);
         invalidateTranslationCache(activeItem.rfc_message_id);
         translationStates.delete(getItemTranslationKey(activeItem));
@@ -611,7 +628,9 @@ export async function renderSeriesWorkspace(container, seriesId, stateRef = {}) 
         } else {
           showToast(`Saved item #${activeItem.seq_index}.`, "success");
         }
-        renderWorkspace();
+        if (store.getState().selectedSeriesId === detail.series_id && stateRef.loadSeq === loadSeq) {
+          renderWorkspace();
+        }
       } catch (err) {
         showToast(err.message, "error");
       }

@@ -254,7 +254,9 @@ async function init() {
           if (draftsFolder && store.getState().selectedFolderId !== draftsFolder.id) {
             store.selectFolder(draftsFolder.id);
           }
-          store.selectSeries(sid);
+          if (store.getState().selectedSeriesId !== sid) {
+            store.selectSeries(sid);
+          }
           return true;
         }
       }

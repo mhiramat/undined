@@ -97,6 +97,9 @@ export function renderViewerPane(container) {
     // Check if message is already in cache to render immediately and avoid redundant requests
     const cached = getCachedMessageDetail(requestedId);
     if (cached) {
+      if (store.getState().selectedSeriesId) {
+        return;
+      }
       store.setActiveMessageDetail(cached);
 
       // Auto mark as read if needed
@@ -123,8 +126,8 @@ export function renderViewerPane(container) {
     container.innerHTML = `<div style="padding: 24px; color: var(--text-muted);">Loading email ${escapeHtml(msg.subject)}...</div>`;
     try {
       const detail = await fetchMessageDetail(requestedId);
-      // Ensure the user hasn't selected another message while this request was in flight
-      if (store.getState().selectedMessageId !== requestedId) {
+      // Ensure the user hasn't selected another message or a series while this request was in flight
+      if (store.getState().selectedSeriesId || store.getState().selectedMessageId !== requestedId) {
         return;
       }
       store.setActiveMessageDetail(detail);
@@ -148,7 +151,7 @@ export function renderViewerPane(container) {
           .catch(() => {});
       }
     } catch (err) {
-      if (store.getState().selectedMessageId === requestedId) {
+      if (!store.getState().selectedSeriesId && store.getState().selectedMessageId === requestedId) {
         container.innerHTML = `<div style="padding: 24px; color: var(--accent-red);">Failed to load email: ${escapeHtml(err.message)}</div>`;
       }
     }
@@ -1767,21 +1770,28 @@ export function renderViewerPane(container) {
         loadDetail(null);
       }
     } else if (event === EVENT_MESSAGE_SELECTED) {
-      loadDetail(payload);
+      if (!store.getState().selectedSeriesId) {
+        loadDetail(payload);
+      }
     } else if (event === EVENT_MESSAGE_DETAIL_LOADED) {
-      render(payload);
+      if (!store.getState().selectedSeriesId) {
+        render(payload);
+      }
     } else if (
       event === EVENT_CONFIG_LOADED ||
       event === EVENT_NOTES_UPDATED ||
       event === EVENT_AI_REVIEW_STATE_CHANGED
     ) {
-      if (event === EVENT_CONFIG_LOADED && store.getState().selectedSeriesId) {
-        renderSeriesWorkspace(container, store.getState().selectedSeriesId, seriesWorkspaceState);
+      if (store.getState().selectedSeriesId) {
+        if (event === EVENT_CONFIG_LOADED) {
+          renderSeriesWorkspace(container, store.getState().selectedSeriesId, seriesWorkspaceState);
+        }
       } else if (currentDetail) {
         render(currentDetail);
       }
     } else if (event === EVENT_MESSAGE_TAG_UPDATED) {
       if (
+        !store.getState().selectedSeriesId &&
         currentDetail &&
         currentDetail.message &&
         (currentDetail.message.id === payload.messageId ||
@@ -1799,6 +1809,7 @@ export function renderViewerPane(container) {
       }
     } else if (event === EVENT_MESSAGE_REPLIED_UPDATED) {
       if (
+        !store.getState().selectedSeriesId &&
         currentDetail &&
         currentDetail.message &&
         (currentDetail.message.id === payload?.id ||
