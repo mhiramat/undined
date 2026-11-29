@@ -1108,3 +1108,64 @@ func TestReconcileBaseCommitPatchesOnStartup(t *testing.T) {
 		t.Errorf("reconciled.IsPatch = false, want true after reconcileBaseCommitPatches")
 	}
 }
+
+func TestEnqueueIMAPTagSync(t *testing.T) {
+	tmpDir := t.TempDir()
+	db, err := NewDatabase(filepath.Join(tmpDir, "enqueue_sync.db"))
+	if err != nil {
+		t.Fatalf("NewDatabase failed: %v", err)
+	}
+	defer db.Close()
+
+	inboxFolder, err := db.GetOrCreateFolder("INBOX", true)
+	if err != nil {
+		t.Fatalf("GetOrCreateFolder(INBOX) failed: %v", err)
+	}
+	res, err := db.DB.Exec(`
+		INSERT INTO messages (message_id, folder_id, file_path, imap_uid, subject)
+		VALUES ('enqueue-sync-1@example.com', ?, '', 42, 'Tag sync subject');
+	`, inboxFolder.ID)
+	if err != nil {
+		t.Fatalf("INSERT message failed: %v", err)
+	}
+	emailID, err := res.LastInsertId()
+	if err != nil {
+		t.Fatalf("LastInsertId failed: %v", err)
+	}
+
+	// Skip conditions: nil database, empty folder, zero UID, local-only folder, empty tag diffs
+	var nilDB *Database
+	if err := nilDB.EnqueueIMAPTagSync(emailID, inboxFolder.ID, "INBOX", 42, []string{"$cl_1"}, nil); err != nil {
+		t.Fatalf("nil Database.EnqueueIMAPTagSync failed: %v", err)
+	}
+	if err := db.EnqueueIMAPTagSync(emailID, inboxFolder.ID, "   ", 42, []string{"$cl_1"}, nil); err != nil {
+		t.Fatalf("EnqueueIMAPTagSync(empty folder) failed: %v", err)
+	}
+	if err := db.EnqueueIMAPTagSync(emailID, inboxFolder.ID, "INBOX", 0, []string{"$cl_1"}, nil); err != nil {
+		t.Fatalf("EnqueueIMAPTagSync(uid=0) failed: %v", err)
+	}
+	if err := db.EnqueueIMAPTagSync(emailID, inboxFolder.ID, constants.FolderDrafts, 42, []string{"$cl_1"}, nil); err != nil {
+		t.Fatalf("EnqueueIMAPTagSync(Drafts) failed: %v", err)
+	}
+	if err := db.EnqueueIMAPTagSync(emailID, inboxFolder.ID, "INBOX", 42, nil, nil); err != nil {
+		t.Fatalf("EnqueueIMAPTagSync(empty tags) failed: %v", err)
+	}
+
+	if err := db.EnqueueIMAPTagSync(emailID, inboxFolder.ID, "INBOX", 42, []string{"$cl_1"}, []string{"$cl_2"}); err != nil {
+		t.Fatalf("EnqueueIMAPTagSync(valid) failed: %v", err)
+	}
+
+	items, err := db.ListPendingIMAPSyncQueue(10)
+	if err != nil {
+		t.Fatalf("ListPendingIMAPSyncQueue failed: %v", err)
+	}
+	if len(items) != 1 {
+		t.Fatalf("len(ListPendingIMAPSyncQueue) = %d, want 1", len(items))
+	}
+	if items[0].EmailID != emailID || items[0].IMAPUID != 42 || items[0].FolderName != "INBOX" {
+		t.Errorf("queued item = %+v, want EmailID=%d IMAPUID=42 FolderName=INBOX", items[0], emailID)
+	}
+	if len(items[0].AddTags) != 1 || items[0].AddTags[0] != "$cl_1" || len(items[0].RemoveTags) != 1 || items[0].RemoveTags[0] != "$cl_2" {
+		t.Errorf("queued tags = add:%v remove:%v, want add:[$cl_1] remove:[$cl_2]", items[0].AddTags, items[0].RemoveTags)
+	}
+}

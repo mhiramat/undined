@@ -200,6 +200,55 @@ type TagUpdateOp struct {
 	EnqueueIMAPSync bool
 }
 
+type sqlExecer interface {
+	Exec(query string, args ...any) (sql.Result, error)
+}
+
+func insertIMAPSyncQueue(ex sqlExecer, emailID, folderID int64, folderName string, imapUID uint32, addTags, removeTags []string, now int64) error {
+	_, err := ex.Exec(`
+		INSERT INTO imap_sync_queue (
+			email_id, folder_id, folder_name, imap_uid,
+			add_tags, remove_tags, status, attempts, last_error, created_at, updated_at
+		) VALUES (?, ?, ?, ?, ?, ?, 'pending', 0, '', ?, ?);
+	`,
+		emailID,
+		folderID,
+		folderName,
+		imapUID,
+		strings.Join(addTags, " "),
+		strings.Join(removeTags, " "),
+		now,
+		now,
+	)
+	if err != nil {
+		return fmt.Errorf("enqueue imap tag sync for message %d: %w", emailID, err)
+	}
+	return nil
+}
+
+func shouldEnqueueIMAPTagSync(folderName string, imapUID uint32, addTags, removeTags []string) bool {
+	return strings.TrimSpace(folderName) != "" &&
+		imapUID > 0 &&
+		!IsLocalOnlyFolder(folderName) &&
+		(len(addTags) > 0 || len(removeTags) > 0)
+}
+
+// EnqueueIMAPTagSync records a pending IMAP custom keyword flag synchronization job
+// in imap_sync_queue for asynchronous execution by the daemon poller.
+func (d *Database) EnqueueIMAPTagSync(emailID, folderID int64, folderName string, imapUID uint32, addTags, removeTags []string) error {
+	if d == nil || d.DB == nil {
+		return nil
+	}
+	if !shouldEnqueueIMAPTagSync(folderName, imapUID, addTags, removeTags) {
+		return nil
+	}
+	if err := insertIMAPSyncQueue(d.DB, emailID, folderID, folderName, imapUID, addTags, removeTags, time.Now().Unix()); err != nil {
+		return err
+	}
+	d.MarkInProcessWrite()
+	return nil
+}
+
 // BatchUpdateEmailTags applies all provided tag updates inside a single SQLite
 // transaction, updating messages.flags, email_tags, and conditionally enqueueing
 // remote IMAP flag synchronization jobs in imap_sync_queue.
@@ -224,23 +273,9 @@ func (d *Database) BatchUpdateEmailTags(ops []TagUpdateOp) (int, error) {
 		if err := syncEmailTagsTx(tx, op.EmailID, op.AfterTags, now); err != nil {
 			return 0, err
 		}
-		if op.EnqueueIMAPSync && op.IMAPUID > 0 && !IsLocalOnlyFolder(op.FolderName) && (len(op.AddTags) > 0 || len(op.RemoveTags) > 0) {
-			if _, err := tx.Exec(`
-				INSERT INTO imap_sync_queue (
-					email_id, folder_id, folder_name, imap_uid,
-					add_tags, remove_tags, status, attempts, last_error, created_at, updated_at
-				) VALUES (?, ?, ?, ?, ?, ?, 'pending', 0, '', ?, ?);
-			`,
-				op.EmailID,
-				op.FolderID,
-				op.FolderName,
-				op.IMAPUID,
-				strings.Join(op.AddTags, " "),
-				strings.Join(op.RemoveTags, " "),
-				now,
-				now,
-			); err != nil {
-				return 0, fmt.Errorf("enqueue imap tag sync for message %d: %w", op.EmailID, err)
+		if op.EnqueueIMAPSync && shouldEnqueueIMAPTagSync(op.FolderName, op.IMAPUID, op.AddTags, op.RemoveTags) {
+			if err := insertIMAPSyncQueue(tx, op.EmailID, op.FolderID, op.FolderName, op.IMAPUID, op.AddTags, op.RemoveTags, now); err != nil {
+				return 0, err
 			}
 			queuedCount++
 		}
