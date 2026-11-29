@@ -28,6 +28,7 @@ import (
 	"undined-go/internal/patchwork"
 	"undined-go/internal/security"
 	"undined-go/internal/series"
+	"undined-go/internal/service"
 	"undined-go/internal/smtp"
 	"undined-go/internal/storage/database"
 	"undined-go/internal/storage/maildir"
@@ -36,24 +37,25 @@ import (
 
 // Server encapsulates the UndineD HTTP API and web interface.
 type Server struct {
-	Config       *config.Config
-	DB           *database.Database
-	Maildir      *maildir.MaildirStore
-	Security     *security.SecurityManager
-	IMAP         *imap.Poller
-	SMTP         *smtp.Client
-	B4           *b4.B4Runner
-	Review       *review.Runner
-	Patchwork    *patchwork.Client
-	Translate    *translate.Client
-	Series       *series.Manager
-	Launcher     *bridge.Launcher
-	FrontendDir  string
-	Events       *events.Hub
-	router       *chi.Mux
+	Config      *config.Config
+	DB          *database.Database
+	Maildir     *maildir.MaildirStore
+	Security    *security.SecurityManager
+	IMAP        *imap.Poller
+	SMTP        *smtp.Client
+	B4          *b4.B4Runner
+	Review      *review.Runner
+	Patchwork   *patchwork.Client
+	Translate   *translate.Client
+	Series      *series.Manager
+	Launcher    *bridge.Launcher
+	FrontendDir string
+	Events      *events.Hub
+	Comments    *service.CommentService
+	router      *chi.Mux
 
-	logMu        sync.Mutex
-	logWriter    io.Writer
+	logMu     sync.Mutex
+	logWriter io.Writer
 }
 
 // NewServer initializes the HTTP API Server.
@@ -79,20 +81,21 @@ func NewServer(
 	}
 
 	s := &Server{
-		Config:       cfg,
-		DB:           db,
-		Maildir:      store,
-		Security:     sec,
-		IMAP:         imapPoller,
-		SMTP:         smtpClient,
-		B4:           b4Runner,
-		Review:       reviewRunner,
-		Patchwork:    pwClient,
-		Translate:    translate.NewClient(cfg),
-		Series:       series.NewManager(cfg, db, store, smtpClient, hub),
-		Launcher:     launcher,
-		FrontendDir:  frontendDir,
-		Events:       hub,
+		Config:      cfg,
+		DB:          db,
+		Maildir:     store,
+		Security:    sec,
+		IMAP:        imapPoller,
+		SMTP:        smtpClient,
+		B4:          b4Runner,
+		Review:      reviewRunner,
+		Patchwork:   pwClient,
+		Translate:   translate.NewClient(cfg),
+		Series:      series.NewManager(cfg, db, store, smtpClient, hub),
+		Launcher:    launcher,
+		FrontendDir: frontendDir,
+		Events:      hub,
+		Comments:    service.NewCommentService(db, service.NewEventPublisher(hub)),
 	}
 	if s.IMAP != nil {
 		s.IMAP.SetEvents(hub)
@@ -107,6 +110,9 @@ func NewServer(
 // SetEventHub overrides or sets the Event Hub instance.
 func (s *Server) SetEventHub(hub *events.Hub) {
 	s.Events = hub
+	if s.Comments != nil {
+		s.Comments.SetEvents(service.NewEventPublisher(hub))
+	}
 	if s.IMAP != nil {
 		s.IMAP.SetEvents(hub)
 	}
@@ -540,4 +546,3 @@ func (s *Server) StartDataVersionWatcher(ctx context.Context, checkInterval time
 		}
 	}()
 }
-

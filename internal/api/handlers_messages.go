@@ -16,9 +16,17 @@ import (
 	"undined-go/internal/config"
 	"undined-go/internal/constants"
 	"undined-go/internal/lkml/patch"
+	"undined-go/internal/service"
 	"undined-go/internal/storage/database"
 	"undined-go/internal/storage/parser"
 )
+
+func (s *Server) commentService() *service.CommentService {
+	if s.Comments != nil {
+		return s.Comments
+	}
+	return service.NewCommentService(s.DB, service.NewEventPublisher(s.Events))
+}
 
 func (s *Server) resolveMessage(idOrMsgID string) (*database.Message, error) {
 	if unescaped, err := url.PathUnescape(idOrMsgID); err == nil && unescaped != "" {
@@ -196,10 +204,10 @@ func (s *Server) handleGetMessageDetail(w http.ResponseWriter, r *http.Request) 
 		}
 	}
 
-	// Fetch inline comments
+	// Fetch inline comments; gracefully fall back to an empty slice on DB read error so message detail still renders.
 	var comments []*database.PatchComment
 	if !isAIReview && msg.MessageID != "" {
-		comments, _ = s.DB.GetMessageComments(msg.MessageID)
+		comments, _ = s.commentService().ListComments(msg.MessageID, "")
 	}
 	if comments == nil {
 		comments = make([]*database.PatchComment, 0)
@@ -916,13 +924,10 @@ func (s *Server) handleGetComments(w http.ResponseWriter, r *http.Request) {
 	}
 
 	state := r.URL.Query().Get("state")
-	comments, err := s.DB.GetMessageComments(msg.MessageID, state)
+	comments, err := s.commentService().ListComments(msg.MessageID, state)
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
-	}
-	if comments == nil {
-		comments = make([]*database.PatchComment, 0)
 	}
 
 	w.Header().Set("Content-Type", "application/json")
@@ -966,9 +971,6 @@ func (s *Server) handleSaveComment(w http.ResponseWriter, r *http.Request) {
 	if filePath == "" && body.File != "" {
 		filePath = body.File
 	}
-	if strings.EqualFold(filePath, "DESCRIPTION") {
-		filePath = "DESCRIPTION"
-	}
 
 	lineNo := body.LineNo
 	if lineNo == 0 && body.LineNoAlt != nil {
@@ -986,20 +988,10 @@ func (s *Server) handleSaveComment(w http.ResponseWriter, r *http.Request) {
 		Author:    body.Author,
 	}
 
-	saved, err := s.DB.SavePatchComment(&req)
+	saved, err := s.commentService().SaveComment(&req)
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
-	}
-
-	if s.Events != nil && saved != nil {
-		s.Events.Publish("review.comment_added", map[string]any{
-			"message_id": msg.MessageID,
-			"comment_id": saved.ID,
-			"file":       saved.FilePath,
-			"line_no":    saved.LineNo,
-			"author":     saved.Author,
-		})
 	}
 
 	w.Header().Set("Content-Type", "application/json")
@@ -1017,14 +1009,10 @@ func (s *Server) handleDiscardComments(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	discarded, _ := s.DB.DiscardDraftComments(msg.MessageID)
-
-	if s.Events != nil {
-		s.Events.Publish("review.comment_added", map[string]any{
-			"message_id":      msg.MessageID,
-			"action":          "discarded",
-			"discarded_count": discarded,
-		})
+	discarded, err := s.commentService().DiscardDraftComments(msg.MessageID)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
 	}
 
 	w.Header().Set("Content-Type", "application/json")
@@ -1042,16 +1030,9 @@ func (s *Server) handleDeleteComment(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if err := s.DB.DeleteComment(cID); err != nil {
+	if err := s.commentService().DeleteComment(cID); err != nil {
 		http.Error(w, fmt.Sprintf("Failed to delete comment: %v", err), http.StatusInternalServerError)
 		return
-	}
-
-	if s.Events != nil {
-		s.Events.Publish("review.comment_added", map[string]any{
-			"comment_id": cID,
-			"action":     "deleted",
-		})
 	}
 
 	w.Header().Set("Content-Type", "application/json")

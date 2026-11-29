@@ -27,6 +27,7 @@ import (
 	"undined-go/internal/lkml/patch"
 	"undined-go/internal/lkml/quote"
 	"undined-go/internal/patchwork"
+	"undined-go/internal/service"
 	"undined-go/internal/smtp"
 	"undined-go/internal/storage/database"
 	"undined-go/internal/storage/maildir"
@@ -42,6 +43,7 @@ type Server struct {
 	B4        *b4.B4Runner
 	Patchwork *patchwork.Client
 	Events    *events.Hub
+	Comments  *service.CommentService
 
 	logMu     sync.Mutex
 	logWriter io.Writer
@@ -85,6 +87,7 @@ func NewServer(
 		DB:        db,
 		B4:        b4Runner,
 		Patchwork: pwClient,
+		Comments:  service.NewCommentService(db, nil),
 	}
 }
 
@@ -98,6 +101,9 @@ func (s *Server) SetLogWriter(w io.Writer) {
 // SetEventHub attaches an optional SSE Event Hub so MCP draft staging can broadcast live updates.
 func (s *Server) SetEventHub(hub *events.Hub) {
 	s.Events = hub
+	if s.Comments != nil {
+		s.Comments.SetEvents(service.NewEventPublisher(hub))
+	}
 }
 
 func (s *Server) writeAccessLog(level, message string) {
@@ -2185,185 +2191,54 @@ func (s *Server) toolPostReviewComment(toolName string, args map[string]interfac
 		return map[string]interface{}{"success": false, "error": "Message ID cannot be empty"}, nil
 	}
 
-	if !strings.Contains(target, ":") {
-		durMs := time.Since(t0).Seconds() * 1000.0
-		s.writeAccessLog("WARNING", fmt.Sprintf("MCP access: %s(%q, target=%q) -> REJECTED (Invalid target format) (%.1fms)",
-			toolName, effectiveMsgID, target, durMs))
-		return map[string]interface{}{"success": false, "error": fmt.Sprintf("Invalid target format '%s'. Expected 'FILE:LINE'.", target)}, nil
+	state := ""
+	if statePtr != nil {
+		state = *statePtr
 	}
 
-	parts := strings.Split(target, ":")
-	filePart := strings.TrimSpace(strings.Join(parts[:len(parts)-1], ":"))
-	linePart := strings.TrimSpace(parts[len(parts)-1])
-
-	if filePart == "" {
-		durMs := time.Since(t0).Seconds() * 1000.0
-		s.writeAccessLog("WARNING", fmt.Sprintf("MCP access: %s(%q, target=%q) -> REJECTED (Missing file part) (%.1fms)",
-			toolName, effectiveMsgID, target, durMs))
-		return map[string]interface{}{"success": false, "error": fmt.Sprintf("Missing file part in target '%s'.", target)}, nil
+	var orig *database.Message
+	commentsSvc := s.Comments
+	if s.DB == nil || commentsSvc == nil {
+		commentsSvc = service.NewCommentService(s.DB, service.NewEventPublisher(s.Events))
+	}
+	if s.DB != nil {
+		orig, _ = s.resolveMessage(effectiveMsgID)
 	}
 
-	lineNo, err := strconv.Atoi(linePart)
-	if err != nil {
-		durMs := time.Since(t0).Seconds() * 1000.0
-		s.writeAccessLog("WARNING", fmt.Sprintf("MCP access: %s(%q, target=%q) -> REJECTED (Invalid line number) (%.1fms)",
-			toolName, effectiveMsgID, target, durMs))
-		return map[string]interface{}{"success": false, "error": fmt.Sprintf("Invalid line number in target '%s'.", target)}, nil
-	}
-
-	if lineNo <= 0 {
-		durMs := time.Since(t0).Seconds() * 1000.0
-		s.writeAccessLog("WARNING", fmt.Sprintf("MCP access: %s(%q, target=%q) -> REJECTED (Non-positive line number) (%.1fms)",
-			toolName, effectiveMsgID, target, durMs))
-		return map[string]interface{}{"success": false, "error": fmt.Sprintf("Line number must be positive in target '%s'.", target)}, nil
-	}
-
-	isDesc := strings.EqualFold(filePart, "DESCRIPTION")
-	if isDesc {
-		filePart = "DESCRIPTION"
-	} else {
-		filePart = patch.NormalizePath(filePart)
-	}
-
-	if s.DB == nil {
-		return map[string]interface{}{"success": false, "error": "Database not initialized"}, nil
-	}
-
-	orig, _ := s.resolveMessage(effectiveMsgID)
-	if orig == nil {
-		durMs := time.Since(t0).Seconds() * 1000.0
-		s.writeAccessLog("WARNING", fmt.Sprintf("MCP access: %s(%q, target=%q) -> REJECTED (Message not found) (%.1fms)",
-			toolName, effectiveMsgID, target, durMs))
-		return map[string]interface{}{"success": false, "error": fmt.Sprintf("Message not found: %s", effectiveMsgID)}, nil
-	}
-
-	parsed := patch.Parse(orig.BodyPlain)
-	canonicalFile := filePart
-	lineMapped := false
-	chosenSide := strings.ToLower(strings.TrimSpace(side))
-	if chosenSide == "" {
-		chosenSide = "new"
-	}
-
-	if isDesc {
-		canonicalFile = "DESCRIPTION"
-		descText := ""
-		if parsed.IsPatch && parsed.Preamble != "" {
-			descText = parsed.Preamble
-		} else {
-			descText = orig.BodyPlain
-		}
-		descLines := strings.Split(descText, "\n")
-		if lineNo >= 1 && lineNo <= len(descLines) {
-			lineMapped = true
-		}
-	} else {
-		var matchedFile *patch.DiffFile
-		for _, f := range parsed.Files {
-			if patch.FileMatches(filePart, f.NewPath) || patch.FileMatches(filePart, f.OldPath) {
-				matchedFile = f
-				break
-			}
-		}
-
-		if matchedFile != nil {
-			if matchedFile.NewPath != "" {
-				canonicalFile = patch.NormalizePath(matchedFile.NewPath)
-			} else if matchedFile.OldPath != "" {
-				canonicalFile = patch.NormalizePath(matchedFile.OldPath)
-			}
-
-			if chosenSide == "old" || chosenSide == "left" {
-				for _, hunk := range matchedFile.Hunks {
-					for _, row := range hunk.PairedRows {
-						if row.Left.LineNo != nil && *row.Left.LineNo == lineNo {
-							lineMapped = true
-							chosenSide = "old"
-							break
-						}
-					}
-					if lineMapped {
-						break
-					}
-				}
-				if !lineMapped {
-					for _, hunk := range matchedFile.Hunks {
-						for _, row := range hunk.PairedRows {
-							if row.Right.LineNo != nil && *row.Right.LineNo == lineNo {
-								lineMapped = true
-								chosenSide = "new"
-								break
-							}
-						}
-						if lineMapped {
-							break
-						}
-					}
-				}
-			} else {
-				for _, hunk := range matchedFile.Hunks {
-					for _, row := range hunk.PairedRows {
-						if row.Right.LineNo != nil && *row.Right.LineNo == lineNo {
-							lineMapped = true
-							chosenSide = "new"
-							break
-						}
-					}
-					if lineMapped {
-						break
-					}
-				}
-				if !lineMapped {
-					for _, hunk := range matchedFile.Hunks {
-						for _, row := range hunk.PairedRows {
-							if row.Left.LineNo != nil && *row.Left.LineNo == lineNo {
-								lineMapped = true
-								chosenSide = "old"
-								break
-							}
-						}
-						if lineMapped {
-							break
-						}
-					}
-				}
-			}
-		}
-	}
-
-	cleanID := parser.CleanMsgID(orig.MessageID)
-	commentState := "draft"
-	if statePtr != nil && *statePtr != "" {
-		commentState = *statePtr
-	}
-
-	commentRow, err := s.DB.SavePatchComment(&database.PatchComment{
-		MessageID: cleanID,
-		FilePath:  canonicalFile,
-		LineNo:    lineNo,
-		Side:      chosenSide,
-		State:     commentState,
-		Author:    "agent",
-		Text:      strings.TrimSpace(comment),
+	res, err := commentsSvc.PostReviewComment(orig, service.PostReviewCommentInput{
+		RequestedMessageID: effectiveMsgID,
+		Target:             target,
+		Comment:            comment,
+		Side:               side,
+		State:              state,
 	})
 	if err != nil {
+		var valErr *service.CommentValidationError
+		if errors.As(err, &valErr) {
+			durMs := time.Since(t0).Seconds() * 1000.0
+			s.writeAccessLog("WARNING", fmt.Sprintf("MCP access: %s(%q, target=%q) -> REJECTED (%s) (%.1fms)",
+				toolName, effectiveMsgID, target, valErr.Reason, durMs))
+			return map[string]interface{}{"success": false, "error": valErr.Message}, nil
+		}
+		if errors.Is(err, service.ErrDatabaseNotInitialized) {
+			return map[string]interface{}{"success": false, "error": "Database not initialized"}, nil
+		}
 		return nil, err
 	}
-	_ = s.DB.SetMessageNotes(orig.ID, true)
 
 	durMs := time.Since(t0).Seconds() * 1000.0
 	s.writeAccessLog("INFO", fmt.Sprintf("MCP access: %s(%q, target=%s:%d, side=%q) -> SUCCESS (comment_id=%d, mapped=%v, state=%q) (%.1fms)",
-		toolName, effectiveMsgID, canonicalFile, lineNo, chosenSide, commentRow.ID, lineMapped, commentState, durMs))
+		toolName, effectiveMsgID, res.File, res.LineNo, res.Side, res.Comment.ID, res.Mapped, res.Comment.State, durMs))
 
 	return map[string]interface{}{
 		"success":    true,
-		"comment_id": commentRow.ID,
-		"message_id": orig.MessageID,
-		"file":       canonicalFile,
-		"line_no":    lineNo,
-		"side":       chosenSide,
-		"comment":    strings.TrimSpace(comment),
-		"mapped":     lineMapped,
+		"comment_id": res.Comment.ID,
+		"message_id": res.MessageID,
+		"file":       res.File,
+		"line_no":    res.LineNo,
+		"side":       res.Side,
+		"comment":    res.Text,
+		"mapped":     res.Mapped,
 	}, nil
 }
 
