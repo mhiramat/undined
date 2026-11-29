@@ -14,6 +14,7 @@ import (
 	"undined-go/internal/lkml/patch"
 	"undined-go/internal/lkml/quote"
 	"undined-go/internal/smtp"
+	"undined-go/internal/storage/mailstore"
 	"undined-go/internal/storage/parser"
 )
 
@@ -416,7 +417,7 @@ func (s *Server) handleSaveDraft(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	dbID, err := s.DB.IndexEmailFile(draftFolder.ID, path)
+	dbID, err := mailstore.New(s.DB, s.Maildir).IndexEmailFile(draftFolder.ID, path)
 	if err != nil {
 		if s.Maildir != nil {
 			_ = s.Maildir.DeleteMessage(path)

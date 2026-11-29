@@ -18,6 +18,7 @@ import (
 	"undined-go/internal/constants"
 	"undined-go/internal/storage/database"
 	"undined-go/internal/storage/maildir"
+	"undined-go/internal/storage/mailstore"
 	"undined-go/internal/storage/parser"
 )
 
@@ -928,7 +929,7 @@ func (c *Client) SyncTodoFromPatchwork(states []string) (*SyncTodoResult, error)
 			continue
 		}
 
-		dbID, err := c.DB.IndexEmailFile(todoFolder.ID, savedPath)
+		dbID, err := mailstore.New(c.DB, c.Maildir).IndexEmailFile(todoFolder.ID, savedPath)
 		if err == nil {
 			syncedCount++
 			name, _ := p["name"].(string)

@@ -16,6 +16,7 @@ import (
 	"undined-go/internal/constants"
 	"undined-go/internal/storage/database"
 	"undined-go/internal/storage/maildir"
+	"undined-go/internal/storage/mailstore"
 	"undined-go/internal/storage/parser"
 )
 
@@ -172,7 +173,7 @@ func (b *B4Runner) ImportThread(msgIDOrURL string) ([]int64, error) {
 		if err != nil {
 			return nil, fmt.Errorf("failed to store mbox message: %w", err)
 		}
-		dbID, err := b.DB.IndexEmailFile(folder.ID, path)
+		dbID, err := mailstore.New(b.DB, b.Maildir).IndexEmailFile(folder.ID, path)
 		if err != nil {
 			return nil, fmt.Errorf("failed to index imported message: %w", err)
 		}

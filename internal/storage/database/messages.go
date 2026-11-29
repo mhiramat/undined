@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"undined-go/internal/constants"
+	"undined-go/internal/mailid"
 	"undined-go/internal/storage/maildir"
 	"undined-go/internal/storage/parser"
 )
@@ -59,7 +60,7 @@ type Message struct {
 	ReviewedMessage *ReviewedMessage     `json:"reviewed_message,omitempty"`
 	AIReviewMessage *ReviewedMessage     `json:"ai_review_message,omitempty"`
 	HasAIReview     bool                 `json:"has_ai_review,omitempty"`
-	Attachments     []*parser.Attachment `json:"attachments,omitempty"`
+	Attachments     []*mailid.Attachment `json:"attachments,omitempty"`
 }
 
 // SearchResult represents full-text search match from FTS5.
@@ -84,8 +85,41 @@ type SearchResult struct {
 	Snippet          string       `json:"snippet"`
 }
 
+// MessageRecord holds normalized email metadata ready for SQLite persistence.
+type MessageRecord struct {
+	MessageID        string
+	FolderID         int64
+	IMAPUID          *uint32
+	FilePath         string
+	Subject          string
+	FromName         string
+	FromAddr         string
+	ToAddr           string
+	CcAddr           string
+	Date             string
+	EpochTimestamp   int64
+	InReplyTo        string
+	ReferencesHeader string
+	BodyPlain        string
+	IsPatch          bool
+	IsRead           bool
+	IsReplied        bool
+	HasNotes         bool
+	Flags            string
+	ReviewCommitID   string
+}
+
+// InheritCustomTags merges custom color tag flags already set on other folder
+// copies of msgID into currentFlags.
+func (d *Database) InheritCustomTags(msgID, currentFlags string) string {
+	return d.inheritCustomTags(msgID, currentFlags)
+}
+
 func (d *Database) inheritCustomTags(msgID, currentFlags string) string {
-	cleanID := parser.CleanMsgID(msgID)
+	if d == nil || d.DB == nil {
+		return currentFlags
+	}
+	cleanID := mailid.CleanMsgID(msgID)
 	if cleanID == "" {
 		return currentFlags
 	}
@@ -127,44 +161,33 @@ func (d *Database) inheritCustomTags(msgID, currentFlags string) string {
 	return strings.Join(tokens, " ")
 }
 
-// IndexEmailFile reads a raw .eml file from disk, parses it, and indexes it into the messages table.
-func (d *Database) IndexEmailFile(folderID int64, filePath string, imapUID ...uint32) (int64, error) {
-	data, err := os.ReadFile(filePath)
-	if err != nil {
-		return 0, fmt.Errorf("failed to read email file %s: %w", filePath, err)
+func (d *Database) finalizeUpsertMessage(folderID int64, msgID, toAddr, ccAddr, flags, contextLabel string) (int64, error) {
+	if toAddr != "" || ccAddr != "" {
+		// Best-effort address book enrichment; never fail message indexing if it errors.
+		_ = d.RecordKnownAddressesFromHeaders(toAddr, ccAddr)
 	}
 
-	parsed, err := parser.ParseEmail(data)
-	if err != nil {
-		return 0, fmt.Errorf("failed to parse email file %s: %w", filePath, err)
+	var id int64
+	if err := d.DB.QueryRow(
+		"SELECT id FROM messages WHERE folder_id = ? AND message_id = ?;",
+		folderID, msgID,
+	).Scan(&id); err != nil {
+		d.MarkInProcessWrite()
+		return 0, fmt.Errorf("failed to resolve %s id for %q: %w", contextLabel, msgID, err)
 	}
-
-	var uidVal *uint32
-	if len(imapUID) > 0 && imapUID[0] > 0 {
-		uidVal = &imapUID[0]
+	if syncErr := syncEmailTagsDB(d.DB, id, flags); syncErr != nil {
+		d.MarkInProcessWrite()
+		return id, fmt.Errorf("failed to sync email_tags for %s %d: %w", contextLabel, id, syncErr)
 	}
+	d.MarkInProcessWrite()
+	return id, nil
+}
 
-	flags := maildir.ExtractFlags(filePath)
-	isRead := maildir.IsRead(filePath)
-	isReplied := maildir.IsReplied(filePath)
-
-	msgID := parser.CleanMsgID(parsed.MessageID)
-	if msgID == "" {
-		// Fallback for draft or synthesized emails without Message-ID
-		msgID = fmt.Sprintf("undine-%d-%d@local", folderID, parsed.EpochTimestamp)
+// UpsertMessage inserts or updates a full indexed message row in SQLite.
+func (d *Database) UpsertMessage(rec MessageRecord) (int64, error) {
+	if d == nil || d.DB == nil {
+		return 0, fmt.Errorf("database is not initialized")
 	}
-	if !isReplied && d.hasRepliedEvidence(msgID) {
-		isReplied = true
-		if isMaildirFilePath(filePath) {
-			mdStore := maildir.NewMaildirStore("")
-			if updatedPath, flagErr := mdStore.AddFlag(filePath, constants.FlagReplied); flagErr == nil && updatedPath != "" {
-				filePath = updatedPath
-				flags = maildir.ExtractFlags(filePath)
-			}
-		}
-	}
-	flags = d.inheritCustomTags(msgID, flags)
-
 	query := `
 	INSERT INTO messages (
 		message_id, folder_id, imap_uid, file_path, subject, from_name, from_addr,
@@ -190,56 +213,146 @@ func (d *Database) IndexEmailFile(folderID int64, filePath string, imapUID ...ui
 		flags = excluded.flags;
 	`
 
-	res, err := d.DB.Exec(
+	_, err := d.DB.Exec(
 		query,
-		msgID,
-		folderID,
-		uidVal,
-		filePath,
-		parsed.Subject,
-		parsed.FromName,
-		parsed.FromAddr,
-		parsed.ToAddr,
-		parsed.CcAddr,
-		parsed.Date,
-		parsed.EpochTimestamp,
-		parsed.InReplyTo,
-		parsed.ReferencesHeader,
-		parsed.BodyPlain,
-		parsed.IsPatch,
-		isRead,
-		isReplied,
-		false,
-		flags,
+		rec.MessageID,
+		rec.FolderID,
+		rec.IMAPUID,
+		rec.FilePath,
+		rec.Subject,
+		rec.FromName,
+		rec.FromAddr,
+		rec.ToAddr,
+		rec.CcAddr,
+		rec.Date,
+		rec.EpochTimestamp,
+		rec.InReplyTo,
+		rec.ReferencesHeader,
+		rec.BodyPlain,
+		rec.IsPatch,
+		rec.IsRead,
+		rec.IsReplied,
+		rec.HasNotes,
+		rec.Flags,
 	)
 	if err != nil {
 		return 0, fmt.Errorf("failed to insert/update message in db: %w", err)
 	}
+	return d.finalizeUpsertMessage(rec.FolderID, rec.MessageID, rec.ToAddr, rec.CcAddr, rec.Flags, "message")
+}
 
-	if parsed.ToAddr != "" || parsed.CcAddr != "" {
-		_ = d.RecordKnownAddressesFromHeaders(parsed.ToAddr, parsed.CcAddr)
+// UpsertHeaderSummary inserts or updates an unhydrated IMAP header summary row in SQLite.
+func (d *Database) UpsertHeaderSummary(rec MessageRecord) (int64, error) {
+	if d == nil || d.DB == nil {
+		return 0, fmt.Errorf("database is not initialized")
+	}
+	readVal := 0
+	if rec.IsRead {
+		readVal = 1
+	}
+	repliedVal := 0
+	if rec.IsReplied {
+		repliedVal = 1
+	}
+	var revCommit sql.NullString
+	if rec.ReviewCommitID != "" {
+		revCommit = sql.NullString{String: rec.ReviewCommitID, Valid: true}
 	}
 
-	id, err := res.LastInsertId()
-	if err != nil || id == 0 {
-		// If ON CONFLICT updated an existing row, fetch its ID
-		var existingID int64
-		err2 := d.DB.QueryRow(
-			"SELECT id FROM messages WHERE folder_id = ? AND message_id = ?;",
-			folderID, msgID,
-		).Scan(&existingID)
-		if err2 == nil {
-			id = existingID
+	query := `
+	INSERT INTO messages (
+		message_id, folder_id, imap_uid, file_path, subject, from_name, from_addr,
+		to_addr, cc_addr, date, epoch_timestamp, in_reply_to, references_header,
+		body_plain, is_patch, is_read, is_replied, has_notes, flags, review_commit_id
+	) VALUES (?, ?, ?, '', ?, ?, ?, ?, ?, ?, ?, ?, ?, '', 0, ?, ?, 0, ?, ?)
+	ON CONFLICT(folder_id, message_id) DO UPDATE SET
+		imap_uid = COALESCE(excluded.imap_uid, messages.imap_uid),
+		subject = excluded.subject,
+		from_name = excluded.from_name,
+		from_addr = excluded.from_addr,
+		to_addr = excluded.to_addr,
+		cc_addr = excluded.cc_addr,
+		date = excluded.date,
+		epoch_timestamp = excluded.epoch_timestamp,
+		in_reply_to = excluded.in_reply_to,
+		references_header = excluded.references_header,
+		is_read = excluded.is_read,
+		is_replied = CASE WHEN excluded.is_replied = 1 OR messages.is_replied = 1 THEN 1 ELSE 0 END,
+		flags = excluded.flags,
+		review_commit_id = COALESCE(excluded.review_commit_id, messages.review_commit_id);
+	`
+
+	_, err := d.DB.Exec(
+		query,
+		rec.MessageID, rec.FolderID, rec.IMAPUID, rec.Subject, rec.FromName, rec.FromAddr,
+		rec.ToAddr, rec.CcAddr, rec.Date, rec.EpochTimestamp, rec.InReplyTo,
+		rec.ReferencesHeader, readVal, repliedVal, rec.Flags, revCommit,
+	)
+	if err != nil {
+		return 0, fmt.Errorf("failed to insert header summary: %w", err)
+	}
+	return d.finalizeUpsertMessage(rec.FolderID, rec.MessageID, rec.ToAddr, rec.CcAddr, rec.Flags, "header summary")
+}
+
+// IndexEmailFile reads a raw .eml file from disk, parses it, and indexes it into the messages table.
+func (d *Database) IndexEmailFile(folderID int64, filePath string, imapUID ...uint32) (int64, error) {
+	data, err := os.ReadFile(filePath)
+	if err != nil {
+		return 0, fmt.Errorf("failed to read email file %s: %w", filePath, err)
+	}
+
+	parsed, err := parser.ParseEmail(data)
+	if err != nil {
+		return 0, fmt.Errorf("failed to parse email file %s: %w", filePath, err)
+	}
+
+	var uidVal *uint32
+	if len(imapUID) > 0 && imapUID[0] > 0 {
+		uidVal = &imapUID[0]
+	}
+
+	flags := maildir.ExtractFlags(filePath)
+	isRead := maildir.IsRead(filePath)
+	isReplied := maildir.IsReplied(filePath)
+
+	msgID := mailid.CleanMsgID(parsed.MessageID)
+	if msgID == "" {
+		// Fallback for draft or synthesized emails without Message-ID
+		msgID = fmt.Sprintf("undine-%d-%d@local", folderID, parsed.EpochTimestamp)
+	}
+	if !isReplied && d.hasRepliedEvidence(msgID) {
+		isReplied = true
+		if isMaildirFilePath(filePath) {
+			mdStore := maildir.NewMaildirStore("")
+			if updatedPath, flagErr := mdStore.AddFlag(filePath, constants.FlagReplied); flagErr == nil && updatedPath != "" {
+				filePath = updatedPath
+				flags = maildir.ExtractFlags(filePath)
+			}
 		}
 	}
-	if id > 0 {
-		if syncErr := syncEmailTagsDB(d.DB, id, flags); syncErr != nil {
-			d.MarkInProcessWrite()
-			return id, fmt.Errorf("failed to sync email_tags for message %d: %w", id, syncErr)
-		}
-	}
-	d.MarkInProcessWrite()
-	return id, nil
+	flags = d.inheritCustomTags(msgID, flags)
+
+	return d.UpsertMessage(MessageRecord{
+		MessageID:        msgID,
+		FolderID:         folderID,
+		IMAPUID:          uidVal,
+		FilePath:         filePath,
+		Subject:          parsed.Subject,
+		FromName:         parsed.FromName,
+		FromAddr:         parsed.FromAddr,
+		ToAddr:           parsed.ToAddr,
+		CcAddr:           parsed.CcAddr,
+		Date:             parsed.Date,
+		EpochTimestamp:   parsed.EpochTimestamp,
+		InReplyTo:        parsed.InReplyTo,
+		ReferencesHeader: parsed.ReferencesHeader,
+		BodyPlain:        parsed.BodyPlain,
+		IsPatch:          parsed.IsPatch,
+		IsRead:           isRead,
+		IsReplied:        isReplied,
+		HasNotes:         false,
+		Flags:            flags,
+	})
 }
 
 func scanMessage(row interface {
@@ -324,7 +437,7 @@ func (d *Database) GetMessageByID(id int64) (*Message, error) {
 // Prefers hydrated messages (those with non-empty body_plain or file_path) over
 // unhydrated IMAP header-only summaries when the same Message-ID exists in multiple folders.
 func (d *Database) GetMessageByMsgID(msgID string) (*Message, error) {
-	cleaned := parser.CleanMsgID(msgID)
+	cleaned := mailid.CleanMsgID(msgID)
 	query := fmt.Sprintf(`
 		SELECT %s
 		FROM messages m
@@ -341,7 +454,7 @@ func (d *Database) GetMessageByMsgID(msgID string) (*Message, error) {
 
 // GetMessagesByMsgID retrieves all message rows across all folders matching the given Message-ID.
 func (d *Database) GetMessagesByMsgID(msgID string) ([]*Message, error) {
-	cleaned := parser.CleanMsgID(msgID)
+	cleaned := mailid.CleanMsgID(msgID)
 	if cleaned == "" && msgID == "" {
 		return []*Message{}, nil
 	}
@@ -372,8 +485,18 @@ func (d *Database) GetMessagesByMsgID(msgID string) ([]*Message, error) {
 	return result, nil
 }
 
+// HasRepliedEvidence reports whether msgID already has replied evidence in the
+// database (either another folder copy with is_replied = 1 or a Sent message
+// whose In-Reply-To matches msgID).
+func (d *Database) HasRepliedEvidence(msgID string) bool {
+	return d.hasRepliedEvidence(msgID)
+}
+
 func (d *Database) hasRepliedEvidence(msgID string) bool {
-	cleaned := parser.CleanMsgID(msgID)
+	if d == nil || d.DB == nil {
+		return false
+	}
+	cleaned := mailid.CleanMsgID(msgID)
 	if cleaned == "" {
 		return false
 	}
@@ -393,7 +516,7 @@ func (d *Database) hasRepliedEvidence(msgID string) bool {
 
 // GetMessageByFolderAndMsgID retrieves a message within a specific folder.
 func (d *Database) GetMessageByFolderAndMsgID(folderID int64, msgID string) (*Message, error) {
-	cleaned := parser.CleanMsgID(msgID)
+	cleaned := mailid.CleanMsgID(msgID)
 	query := fmt.Sprintf(`
 		SELECT %s
 		FROM messages m
@@ -565,7 +688,7 @@ func (d *Database) UpdateMessageSubjectAndBody(id int64, subject, body string) e
 
 // SetMessageReviewCommit associates a git review commit ID with a message ID.
 func (d *Database) SetMessageReviewCommit(msgID, commitID string) error {
-	cleaned := parser.CleanMsgID(msgID)
+	cleaned := mailid.CleanMsgID(msgID)
 	_, err := d.DB.Exec(`
 		INSERT INTO review_commits (message_id, commit_id) VALUES (?, ?)
 		ON CONFLICT(message_id) DO UPDATE SET commit_id = excluded.commit_id;
@@ -583,7 +706,7 @@ func (d *Database) SetMessageReviewCommit(msgID, commitID string) error {
 
 // GetReviewCommit retrieves the review commit ID for a message if one exists.
 func (d *Database) GetReviewCommit(msgID string) (string, error) {
-	cleaned := parser.CleanMsgID(msgID)
+	cleaned := mailid.CleanMsgID(msgID)
 	var commitID string
 	err := d.DB.QueryRow("SELECT commit_id FROM review_commits WHERE message_id = ?;", cleaned).Scan(&commitID)
 	if err == sql.ErrNoRows {
@@ -619,7 +742,7 @@ func (d *Database) InsertHeaderSummary(
 		return 0, fmt.Errorf("failed to parse email headers: %w", err)
 	}
 
-	msgID := parser.CleanMsgID(parsed.MessageID)
+	msgID := mailid.CleanMsgID(parsed.MessageID)
 	if msgID == "" {
 		msgID = fmt.Sprintf("gen-imap-%d-%d", folderID, imapUID)
 	}
@@ -631,69 +754,26 @@ func (d *Database) InsertHeaderSummary(
 	}
 	flags = d.inheritCustomTags(msgID, flags)
 
-	// Check Review-Commit-ID
 	revCommit, _ := d.GetReviewCommit(msgID)
 
-	readVal := 0
-	if isRead {
-		readVal = 1
-	}
-	repliedVal := 0
-	if isReplied {
-		repliedVal = 1
-	}
-
-	query := `
-	INSERT INTO messages (
-		message_id, folder_id, imap_uid, file_path, subject, from_name, from_addr,
-		to_addr, cc_addr, date, epoch_timestamp, in_reply_to, references_header,
-		body_plain, is_patch, is_read, is_replied, has_notes, flags, review_commit_id
-	) VALUES (?, ?, ?, '', ?, ?, ?, ?, ?, ?, ?, ?, ?, '', 0, ?, ?, 0, ?, ?)
-	ON CONFLICT(folder_id, message_id) DO UPDATE SET
-		imap_uid = COALESCE(excluded.imap_uid, messages.imap_uid),
-		subject = excluded.subject,
-		from_name = excluded.from_name,
-		from_addr = excluded.from_addr,
-		to_addr = excluded.to_addr,
-		cc_addr = excluded.cc_addr,
-		date = excluded.date,
-		epoch_timestamp = excluded.epoch_timestamp,
-		in_reply_to = excluded.in_reply_to,
-		references_header = excluded.references_header,
-		is_read = excluded.is_read,
-		is_replied = CASE WHEN excluded.is_replied = 1 OR messages.is_replied = 1 THEN 1 ELSE 0 END,
-		flags = excluded.flags,
-		review_commit_id = COALESCE(excluded.review_commit_id, messages.review_commit_id);
-	`
-
-	res, err := d.DB.Exec(
-		query,
-		msgID, folderID, imapUID, parsed.Subject, parsed.FromName, parsed.FromAddr,
-		parsed.ToAddr, parsed.CcAddr, parsed.Date, parsed.EpochTimestamp, parsed.InReplyTo,
-		parsed.ReferencesHeader, readVal, repliedVal, flags, revCommit,
-	)
-	if err != nil {
-		return 0, fmt.Errorf("failed to insert header summary: %w", err)
-	}
-
-	if parsed.ToAddr != "" || parsed.CcAddr != "" {
-		_ = d.RecordKnownAddressesFromHeaders(parsed.ToAddr, parsed.CcAddr)
-	}
-
-	id, err := res.LastInsertId()
-	if err != nil || id == 0 {
-		var existingID int64
-		_ = d.DB.QueryRow("SELECT id FROM messages WHERE folder_id = ? AND message_id = ?;", folderID, msgID).Scan(&existingID)
-		id = existingID
-	}
-	if id > 0 {
-		if syncErr := syncEmailTagsDB(d.DB, id, flags); syncErr != nil {
-			d.MarkInProcessWrite()
-			return id, fmt.Errorf("failed to sync email_tags for header summary %d: %w", id, syncErr)
-		}
-	}
-	d.MarkInProcessWrite()
-	return id, nil
+	return d.UpsertHeaderSummary(MessageRecord{
+		MessageID:        msgID,
+		FolderID:         folderID,
+		IMAPUID:          &imapUID,
+		Subject:          parsed.Subject,
+		FromName:         parsed.FromName,
+		FromAddr:         parsed.FromAddr,
+		ToAddr:           parsed.ToAddr,
+		CcAddr:           parsed.CcAddr,
+		Date:             parsed.Date,
+		EpochTimestamp:   parsed.EpochTimestamp,
+		InReplyTo:        parsed.InReplyTo,
+		ReferencesHeader: parsed.ReferencesHeader,
+		IsRead:           isRead,
+		IsReplied:        isReplied,
+		Flags:            flags,
+		ReviewCommitID:   revCommit,
+	})
 }
 
 // HydrateMessageBody updates a message row with its downloaded file path, plain body text, and patch status.
@@ -852,7 +932,7 @@ func (d *Database) FindReviewedMessage(msg *Message) (*ReviewedMessage, error) {
 
 	// 1. Resolve from InReplyTo
 	if msg.InReplyTo != "" {
-		cleanedRef := parser.CleanMsgID(msg.InReplyTo)
+		cleanedRef := mailid.CleanMsgID(msg.InReplyTo)
 		if strings.HasPrefix(cleanedRef, "id-") {
 			if idNum, err := strconv.ParseInt(cleanedRef[3:], 10, 64); err == nil && idNum > 0 {
 				orig, _ = d.GetMessageByID(idNum)
@@ -895,7 +975,7 @@ func (d *Database) FindReviewedMessage(msg *Message) (*ReviewedMessage, error) {
 					line = strings.TrimSpace(line)
 					if strings.HasPrefix(strings.ToLower(line), "x-reviewed-message-id:") {
 						val := strings.TrimSpace(line[len("x-reviewed-message-id:"):])
-						cleaned := parser.CleanMsgID(val)
+						cleaned := mailid.CleanMsgID(val)
 						if cleaned != "" {
 							orig, _ = d.GetMessageByMsgID(cleaned)
 							if orig != nil {
@@ -964,7 +1044,7 @@ func (d *Database) FindAIReviewMessage(msg *Message) (*ReviewedMessage, error) {
 		return nil, nil
 	}
 
-	cleanedMid := parser.CleanMsgID(msg.MessageID)
+	cleanedMid := mailid.CleanMsgID(msg.MessageID)
 	commitID := msg.ReviewCommitID
 	if commitID == "" && cleanedMid != "" {
 		commitID, _ = d.GetReviewCommit(cleanedMid)
@@ -1042,7 +1122,7 @@ func (d *Database) FindAIReviewMessage(msg *Message) (*ReviewedMessage, error) {
 								}
 							}
 							if cleanedMid != "" && strings.HasPrefix(lower, "x-reviewed-message-id:") {
-								mVal := parser.CleanMsgID(line[len("x-reviewed-message-id:"):])
+								mVal := mailid.CleanMsgID(line[len("x-reviewed-message-id:"):])
 								if mVal == cleanedMid {
 									matched = true
 									break

@@ -1,5 +1,5 @@
 // Package mailid provides dependency-free helpers for RFC 5322 Message-ID normalization,
-// header decoding, and email address list parsing and formatting.
+// header decoding, email address parsing/formatting, and shared attachment metadata.
 package mailid
 
 import (
@@ -17,6 +17,15 @@ var bracketedMsgIDRegex = regexp.MustCompile(`<([^>]+)>`)
 type ExtractedAddress struct {
 	Name    string `json:"name"`
 	Address string `json:"address"`
+}
+
+// Attachment represents extracted MIME attachment metadata and payload.
+type Attachment struct {
+	Index       int    `json:"index"`
+	FileName    string `json:"filename"`
+	ContentType string `json:"content_type"`
+	Size        int64  `json:"size"`
+	Payload     []byte `json:"-"`
 }
 
 // CleanMsgID strips angle brackets and surrounding whitespace from a Message-ID.

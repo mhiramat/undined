@@ -24,6 +24,7 @@ import (
 	"undined-go/internal/events"
 	"undined-go/internal/storage/database"
 	"undined-go/internal/storage/maildir"
+	"undined-go/internal/storage/mailstore"
 	"undined-go/internal/storage/parser"
 )
 
@@ -69,6 +70,10 @@ func NewPoller(cfg *config.Config, store *maildir.MaildirStore, db *database.Dat
 		syncProgress:    make(map[int64]*SyncStatus),
 		cancelRequested: make(map[int64]bool),
 	}
+}
+
+func (p *Poller) mailStore() *mailstore.Store {
+	return mailstore.New(p.DB, p.Maildir)
 }
 
 func (p *Poller) getTLSConfig() *tls.Config {
@@ -267,7 +272,7 @@ func (p *Poller) SyncFolder(c *client.Client, folderID int64, folderName string,
 					batchErr = fmt.Errorf("empty or unreadable header for UID %d in %s", msg.Uid, folderName)
 					break
 				}
-				_, insErr := p.DB.InsertHeaderSummary(folderID, msg.Uid, headerBytes, isSeen, flagsStr)
+				_, insErr := p.mailStore().InsertHeaderSummary(folderID, msg.Uid, headerBytes, isSeen, flagsStr)
 				if insErr != nil {
 					batchErr = fmt.Errorf("failed to insert header summary for UID %d in %s: %w", msg.Uid, folderName, insErr)
 					break
@@ -507,7 +512,7 @@ func (p *Poller) SyncFullFolder(folderID int64, folderName string) (int, error) 
 			for _, literal := range msg.Body {
 				headerBytes, _ := io.ReadAll(literal)
 				if len(headerBytes) > 0 {
-					_, insErr := p.DB.InsertHeaderSummary(folderID, msg.Uid, headerBytes, isSeen, flagsStr)
+					_, insErr := p.mailStore().InsertHeaderSummary(folderID, msg.Uid, headerBytes, isSeen, flagsStr)
 					if insErr == nil {
 						syncedCount++
 						batchSynced++
@@ -696,7 +701,7 @@ func (p *Poller) FetchAndHydrateMessage(folderName string, folderID int64, imapU
 	}
 
 	// Direct hydration without prior summary: index the saved email file
-	dbID, err := p.DB.IndexEmailFile(folderID, savedPath, imapUID)
+	dbID, err := p.mailStore().IndexEmailFile(folderID, savedPath, imapUID)
 	if err != nil {
 		return nil, fmt.Errorf("failed to index hydrated email in DB: %w", err)
 	}

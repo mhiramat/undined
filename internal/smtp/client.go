@@ -19,6 +19,7 @@ import (
 	"undined-go/internal/mailid"
 	"undined-go/internal/storage/database"
 	"undined-go/internal/storage/maildir"
+	"undined-go/internal/storage/mailstore"
 )
 
 // Client handles outgoing email delivery via strict plaintext SMTP.
@@ -218,7 +219,7 @@ func (c *Client) SendRawMessage(rawEmail string, recipients []string) (bool, str
 			if err != nil {
 				log.Printf("Warning: failed to store sent email in maildir: %v", err)
 			} else {
-				if _, err := c.DB.IndexEmailFile(sentFolder.ID, path); err != nil {
+				if _, err := mailstore.New(c.DB, c.Maildir).IndexEmailFile(sentFolder.ID, path); err != nil {
 					log.Printf("Warning: failed to index sent email into database: %v", err)
 				}
 			}

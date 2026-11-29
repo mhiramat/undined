@@ -20,6 +20,7 @@ import (
 	"undined-go/internal/smtp"
 	"undined-go/internal/storage/database"
 	"undined-go/internal/storage/maildir"
+	"undined-go/internal/storage/mailstore"
 	"undined-go/internal/storage/parser"
 )
 
@@ -495,7 +496,7 @@ func (m *Manager) rewriteDraftItemFile(series *database.PatchSeriesDraft, item *
 		if err := os.WriteFile(msg.FilePath, []byte(raw), 0600); err != nil {
 			return fmt.Errorf("write draft file %s: %w", msg.FilePath, err)
 		}
-		if _, err := m.DB.IndexEmailFile(msg.FolderID, msg.FilePath); err != nil {
+		if _, err := mailstore.New(m.DB, m.Maildir).IndexEmailFile(msg.FolderID, msg.FilePath); err != nil {
 			return fmt.Errorf("reindex draft file %s: %w", msg.FilePath, err)
 		}
 		return nil
@@ -509,7 +510,7 @@ func (m *Manager) rewriteDraftItemFile(series *database.PatchSeriesDraft, item *
 	if err != nil {
 		return fmt.Errorf("add draft file: %w", err)
 	}
-	dbID, err := m.DB.IndexEmailFile(draftFolder.ID, savedPath)
+	dbID, err := mailstore.New(m.DB, m.Maildir).IndexEmailFile(draftFolder.ID, savedPath)
 	if err != nil {
 		return fmt.Errorf("index new draft file: %w", err)
 	}

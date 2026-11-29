@@ -43,13 +43,7 @@ func DetectPatch(text string) bool {
 }
 
 // Attachment represents extracted MIME attachment metadata and payload.
-type Attachment struct {
-	Index       int    `json:"index"`
-	FileName    string `json:"filename"`
-	ContentType string `json:"content_type"`
-	Size        int64  `json:"size"`
-	Payload     []byte `json:"-"`
-}
+type Attachment = mailid.Attachment
 
 // ParsedEmail represents extracted email metadata and plain-text content.
 type ParsedEmail struct {

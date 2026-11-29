@@ -6,7 +6,7 @@ import (
 	"strconv"
 	"strings"
 
-	"undined-go/internal/storage/parser"
+	"undined-go/internal/mailid"
 )
 
 const untaggedPriorityRank = 9999
@@ -89,11 +89,11 @@ type ThreadNode struct {
 
 // FindParentID finds the parent Message-ID prioritizing In-Reply-To, then References.
 func FindParentID(msg *Message, msgMap map[string]*Message) string {
-	selfID := parser.CleanMsgID(msg.MessageID)
+	selfID := mailid.CleanMsgID(msg.MessageID)
 
 	// 1. In-Reply-To
 	if msg.InReplyTo != "" {
-		candidates := parser.ExtractMsgIDs(msg.InReplyTo)
+		candidates := mailid.ExtractMsgIDs(msg.InReplyTo)
 		for i := len(candidates) - 1; i >= 0; i-- {
 			cand := candidates[i]
 			if cand != selfID {
@@ -106,7 +106,7 @@ func FindParentID(msg *Message, msgMap map[string]*Message) string {
 
 	// 2. References (reversed search for nearest ancestor)
 	if msg.ReferencesHeader != "" {
-		candidates := parser.ExtractMsgIDs(msg.ReferencesHeader)
+		candidates := mailid.ExtractMsgIDs(msg.ReferencesHeader)
 		for i := len(candidates) - 1; i >= 0; i-- {
 			cand := candidates[i]
 			if cand != selfID {
@@ -130,7 +130,7 @@ func ThreadMessages(messages []*Message, sortBy, sortOrder string) []*Message {
 	nodes := make(map[string]*ThreadNode, len(messages))
 
 	for _, m := range messages {
-		mid := parser.CleanMsgID(m.MessageID)
+		mid := mailid.CleanMsgID(m.MessageID)
 		if mid == "" {
 			mid = fmtKey(m.ID)
 		}
@@ -338,12 +338,12 @@ func (d *Database) GetThreadHierarchy(msgID string) ([]*Message, error) {
 	}
 
 	// Follow references and in-reply-to to identify root
-	rootID := parser.CleanMsgID(orig.MessageID)
-	refs := parser.ExtractMsgIDs(orig.ReferencesHeader)
+	rootID := mailid.CleanMsgID(orig.MessageID)
+	refs := mailid.ExtractMsgIDs(orig.ReferencesHeader)
 	if len(refs) > 0 {
 		rootID = refs[0]
 	} else if orig.InReplyTo != "" {
-		inReplies := parser.ExtractMsgIDs(orig.InReplyTo)
+		inReplies := mailid.ExtractMsgIDs(orig.InReplyTo)
 		if len(inReplies) > 0 {
 			rootID = inReplies[0]
 		}
@@ -402,8 +402,8 @@ func (d *Database) FindParentInfo(
 ) (missingParent bool, parentMsgID string, parentInfo *ParentInfo) {
 	var candidates []string
 	if inReplyTo != "" {
-		candidates = append(candidates, parser.ExtractMsgIDs(inReplyTo)...)
-		cleaned := parser.CleanMsgID(inReplyTo)
+		candidates = append(candidates, mailid.ExtractMsgIDs(inReplyTo)...)
+		cleaned := mailid.CleanMsgID(inReplyTo)
 		if cleaned != "" {
 			already := false
 			for _, c := range candidates {
@@ -418,7 +418,7 @@ func (d *Database) FindParentInfo(
 		}
 	}
 	if referencesHeader != "" {
-		refs := parser.ExtractMsgIDs(referencesHeader)
+		refs := mailid.ExtractMsgIDs(referencesHeader)
 		for i := len(refs) - 1; i >= 0; i-- {
 			r := refs[i]
 			already := false
@@ -438,7 +438,7 @@ func (d *Database) FindParentInfo(
 		return false, "", nil
 	}
 
-	cleanedCurr := parser.CleanMsgID(currentMsgID)
+	cleanedCurr := mailid.CleanMsgID(currentMsgID)
 	primaryParentID := candidates[0]
 
 	// 1. First check if parent exists in b4-imports

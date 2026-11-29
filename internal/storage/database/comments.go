@@ -5,7 +5,7 @@ import (
 	"fmt"
 	"strings"
 
-	"undined-go/internal/storage/parser"
+	"undined-go/internal/mailid"
 )
 
 // PatchComment represents an inline review comment on a patch diff.
@@ -25,7 +25,7 @@ type PatchComment struct {
 
 // SavePatchComment inserts or updates an inline review comment.
 func (d *Database) SavePatchComment(c *PatchComment) (*PatchComment, error) {
-	cleanMsgID := parser.CleanMsgID(c.MessageID)
+	cleanMsgID := mailid.CleanMsgID(c.MessageID)
 	if cleanMsgID == "" {
 		return nil, fmt.Errorf("message_id cannot be empty")
 	}
@@ -110,7 +110,7 @@ func (d *Database) SavePatchComment(c *PatchComment) (*PatchComment, error) {
 
 // GetMessageComments retrieves review comments for a message, optionally filtered by state (e.g. 'draft' or 'submitted').
 func (d *Database) GetMessageComments(msgID string, state ...string) ([]*PatchComment, error) {
-	cleanMsgID := parser.CleanMsgID(msgID)
+	cleanMsgID := mailid.CleanMsgID(msgID)
 	query := `
 	SELECT id, message_id, message_db_id, file_path, line_no, side, text, state, author, created_at, updated_at
 	FROM patch_comments
@@ -149,7 +149,7 @@ func (d *Database) GetMessageComments(msgID string, state ...string) ([]*PatchCo
 
 // DiscardDraftComments removes all comments in 'draft' state (or legacy 'submitted') for the message and returns the discarded count.
 func (d *Database) DiscardDraftComments(msgID string) (int64, error) {
-	cleanMsgID := parser.CleanMsgID(msgID)
+	cleanMsgID := mailid.CleanMsgID(msgID)
 	res, err := d.DB.Exec("DELETE FROM patch_comments WHERE message_id = ? AND (state = 'draft' OR state = 'submitted' OR state = '' OR state IS NULL);", cleanMsgID)
 	if err != nil {
 		return 0, err

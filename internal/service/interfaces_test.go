@@ -133,3 +133,10 @@ func TestIMAPSyncerHelpersAndQueuedSyncer(t *testing.T) {
 		t.Errorf("items[0].RemoveTags = %v, want [$cl_1]", items[0].RemoveTags)
 	}
 }
+
+func TestNewMailStore(t *testing.T) {
+	ms := NewMailStore(nil, nil)
+	if ms == nil {
+		t.Fatal("NewMailStore(nil, nil) = nil, want non-nil *MailStore")
+	}
+}

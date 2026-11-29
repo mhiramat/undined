@@ -409,6 +409,11 @@ func reconcileSentReplies(db *sql.DB) error {
 	return nil
 }
 
+// HasRepliedFlagToken reports whether flags contains an IMAP or Maildir replied flag.
+func HasRepliedFlagToken(flags string) bool {
+	return hasRepliedFlagToken(flags)
+}
+
 func hasRepliedFlagToken(flags string) bool {
 	for _, tok := range strings.Fields(flags) {
 		if tok == `\Answered` || tok == "Answered" {
@@ -419,6 +424,11 @@ func hasRepliedFlagToken(flags string) bool {
 		}
 	}
 	return false
+}
+
+// EnsureRepliedFlagToken appends the appropriate replied flag token if missing.
+func EnsureRepliedFlagToken(flags string, isIMAP bool) string {
+	return ensureRepliedFlagToken(flags, isIMAP)
 }
 
 func ensureRepliedFlagToken(flags string, isIMAP bool) string {
@@ -432,6 +442,11 @@ func ensureRepliedFlagToken(flags string, isIMAP bool) string {
 		tokens = append(tokens, constants.FlagReplied)
 	}
 	return strings.Join(tokens, " ")
+}
+
+// IsMaildirFilePath reports whether filePath looks like a Maildir cur/new file path.
+func IsMaildirFilePath(filePath string) bool {
+	return isMaildirFilePath(filePath)
 }
 
 func isMaildirFilePath(filePath string) bool {

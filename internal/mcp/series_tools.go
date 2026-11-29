@@ -18,6 +18,7 @@ import (
 	"undined-go/internal/lkml/patch"
 	"undined-go/internal/smtp"
 	"undined-go/internal/storage/database"
+	"undined-go/internal/storage/mailstore"
 	"undined-go/internal/storage/parser"
 )
 
@@ -270,7 +271,7 @@ func (s *Server) toolCreateMailDraft(args map[string]interface{}) (interface{}, 
 		return nil, fmt.Errorf("write draft to Maildir: %w", err)
 	}
 
-	dbID, err := s.DB.IndexEmailFile(draftFolder.ID, savedPath)
+	dbID, err := mailstore.New(s.DB, s.Maildir).IndexEmailFile(draftFolder.ID, savedPath)
 	if err != nil {
 		// Best-effort cleanup of Maildir file when DB indexing fails.
 		_ = os.Remove(savedPath)
@@ -529,7 +530,7 @@ func (s *Server) toolStagePatchSeries(args map[string]interface{}) (interface{},
 			return nil, fmt.Errorf("write series item %d to Maildir: %w", msgInput.Index, err)
 		}
 
-		dbID, err := s.DB.IndexEmailFile(draftFolder.ID, savedPath)
+		dbID, err := mailstore.New(s.DB, s.Maildir).IndexEmailFile(draftFolder.ID, savedPath)
 		if err != nil {
 			// Best-effort cleanup of Maildir file when DB indexing fails.
 			_ = os.Remove(savedPath)

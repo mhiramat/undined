@@ -18,6 +18,7 @@ import (
 	"undined-go/internal/events"
 	"undined-go/internal/storage/database"
 	"undined-go/internal/storage/maildir"
+	"undined-go/internal/storage/mailstore"
 	"undined-go/internal/storage/parser"
 )
 
@@ -671,7 +672,7 @@ func (r *Runner) saveOrUpdateReviewMessage(job *Job, bodyText, statusTag string)
 	}
 
 	job.FilePath = filepath.Clean(savedPath)
-	dbID, err := r.DB.IndexEmailFile(folder.ID, savedPath)
+	dbID, err := mailstore.New(r.DB, r.Maildir).IndexEmailFile(folder.ID, savedPath)
 	if err == nil {
 		job.ReviewDBID = &dbID
 		if job.CommitID != "" {

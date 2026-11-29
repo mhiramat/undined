@@ -4,7 +4,7 @@ import (
 	"database/sql"
 	"strings"
 
-	"undined-go/internal/storage/parser"
+	"undined-go/internal/mailid"
 )
 
 // KnownAddress represents an email address and display name tracked from past emails.
@@ -44,7 +44,7 @@ func (d *Database) RecordKnownAddress(name, address string) error {
 
 // RecordKnownAddressesFromHeaders extracts addresses from To/Cc header strings and upserts them.
 func (d *Database) RecordKnownAddressesFromHeaders(headers ...string) error {
-	addrs := parser.ExtractAddresses(headers...)
+	addrs := mailid.ExtractAddresses(headers...)
 	if len(addrs) == 0 {
 		return nil
 	}
@@ -115,7 +115,7 @@ func (d *Database) CollectKnownAddresses() (int, error) {
 		if err := rows.Scan(&toAddr, &ccAddr); err != nil {
 			continue
 		}
-		addrs := parser.ExtractAddresses(toAddr.String, ccAddr.String)
+		addrs := mailid.ExtractAddresses(toAddr.String, ccAddr.String)
 		for _, a := range addrs {
 			if _, err := stmt.Exec(a.Name, a.Address); err == nil {
 				count++

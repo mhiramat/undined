@@ -130,6 +130,19 @@ func syncEmailTagsDB(db *sql.DB, emailID int64, flags string) error {
 	return tx.Commit()
 }
 
+// SyncAllEmailTagsFromFlags rebuilds the normalized email_tags index from
+// messages.flags across all rows.
+func (d *Database) SyncAllEmailTagsFromFlags() error {
+	if d == nil || d.DB == nil {
+		return nil
+	}
+	if err := syncAllEmailTagsFromFlags(d.DB); err != nil {
+		return err
+	}
+	d.MarkInProcessWrite()
+	return nil
+}
+
 func syncAllEmailTagsFromFlags(db *sql.DB) error {
 	rows, err := db.Query("SELECT id, COALESCE(flags, '') FROM messages;")
 	if err != nil {

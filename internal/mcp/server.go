@@ -30,6 +30,7 @@ import (
 	"undined-go/internal/smtp"
 	"undined-go/internal/storage/database"
 	"undined-go/internal/storage/maildir"
+	"undined-go/internal/storage/mailstore"
 	"undined-go/internal/storage/parser"
 )
 
@@ -2005,7 +2006,7 @@ func (s *Server) toolWriteDraftMessage(toolName string, args map[string]interfac
 		return map[string]interface{}{"success": false, "error": err.Error()}, nil
 	}
 
-	dbID, err := s.DB.IndexEmailFile(draftFolder.ID, savedPath)
+	dbID, err := mailstore.New(s.DB, s.Maildir).IndexEmailFile(draftFolder.ID, savedPath)
 	if err != nil {
 		return map[string]interface{}{"success": false, "error": err.Error()}, nil
 	}
