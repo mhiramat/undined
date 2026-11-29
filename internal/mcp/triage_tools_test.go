@@ -16,6 +16,7 @@ import (
 	"undined-go/internal/events"
 	"undined-go/internal/storage/database"
 	"undined-go/internal/storage/maildir"
+	"undined-go/internal/storage/mailstore"
 )
 
 func setupTriageTestServer(t *testing.T) (*Server, *database.Database, *maildir.MaildirStore, *bytes.Buffer, *events.Hub) {
@@ -67,7 +68,7 @@ func indexRawMail(t *testing.T, db *database.Database, store *maildir.MaildirSto
 	if err != nil {
 		t.Fatalf("add maildir msg: %v", err)
 	}
-	id, err := db.IndexEmailFile(folder.ID, fp, imapUID...)
+	id, err := mailstore.New(db, store).IndexEmailFile(folder.ID, fp, imapUID...)
 	if err != nil {
 		t.Fatalf("index email: %v", err)
 	}
@@ -323,11 +324,11 @@ func TestUpdateEmailTagsCrossFolderIMAPQueueDryRunAndSSE(t *testing.T) {
 	if err != nil {
 		t.Fatalf("create imap folder: %v", err)
 	}
-	imapCoverID, err := db.InsertHeaderSummary(imapFolder.ID, 501, []byte(coverRaw), true, `\Seen`)
+	imapCoverID, err := mailstore.New(db, nil).InsertHeaderSummary(imapFolder.ID, 501, []byte(coverRaw), true, `\Seen`)
 	if err != nil {
 		t.Fatalf("insert imap cover: %v", err)
 	}
-	imapP1ID, err := db.InsertHeaderSummary(imapFolder.ID, 502, []byte(patch1Raw), true, `\Seen`)
+	imapP1ID, err := mailstore.New(db, nil).InsertHeaderSummary(imapFolder.ID, 502, []byte(patch1Raw), true, `\Seen`)
 	if err != nil {
 		t.Fatalf("insert imap p1: %v", err)
 	}
@@ -531,13 +532,13 @@ func TestGetEmailAndThreadContextDedupAndLocalCacheOnly(t *testing.T) {
 
 	// Unhydrated duplicate in IMAP folder + unhydrated IMAP reply
 	imapFolder, _ := db.GetOrCreateFolder("kernel.org/maintainer", true)
-	_, err := db.InsertHeaderSummary(imapFolder.ID, 601, []byte(
+	_, err := mailstore.New(db, nil).InsertHeaderSummary(imapFolder.ID, 601, []byte(
 		"Message-ID: <dedup-p1@example.com>\r\nFrom: Alice <alice@example.com>\r\nSubject: [PATCH] tracing: fix bug\r\nDate: Tue, 17 Nov 2026 10:00:00 +0000\r\n\r\n",
 	), true, `\Seen`)
 	if err != nil {
 		t.Fatalf("insert unhydrated dup: %v", err)
 	}
-	unhydratedReplyID, err := db.InsertHeaderSummary(imapFolder.ID, 602, []byte(
+	unhydratedReplyID, err := mailstore.New(db, nil).InsertHeaderSummary(imapFolder.ID, 602, []byte(
 		"Message-ID: <dedup-reply@example.com>\r\nIn-Reply-To: <dedup-p1@example.com>\r\nReferences: <dedup-p1@example.com>\r\nFrom: Bob <bob@example.com>\r\nSubject: Re: [PATCH] tracing: fix bug\r\nDate: Tue, 17 Nov 2026 11:00:00 +0000\r\n\r\n",
 	), false, "")
 	if err != nil {
@@ -639,7 +640,7 @@ func TestListThreadsIncrementalTriageAndPagination(t *testing.T) {
 		))
 	}
 	imapFolder, _ := db.GetOrCreateFolder("kernel.org/maintainer", true)
-	_, _ = db.InsertHeaderSummary(imapFolder.ID, 701, []byte(
+	_, _ = mailstore.New(db, nil).InsertHeaderSummary(imapFolder.ID, 701, []byte(
 		"Message-ID: <alice-rep@example.com>\r\nIn-Reply-To: <alice-0@example.com>\r\nReferences: <alice-0@example.com>\r\nFrom: Reviewer <rev@example.com>\r\nSubject: Re: [PATCH v4 0/3] riscv: probes\r\nDate: Wed, 18 Nov 2026 12:00:00 +0000\r\n\r\n",
 	), false, "")
 

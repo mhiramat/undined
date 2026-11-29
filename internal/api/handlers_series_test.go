@@ -18,6 +18,7 @@ import (
 	"undined-go/internal/smtp"
 	"undined-go/internal/storage/database"
 	"undined-go/internal/storage/maildir"
+	"undined-go/internal/storage/mailstore"
 )
 
 func TestSeriesRESTEndpoints(t *testing.T) {
@@ -74,11 +75,11 @@ func TestSeriesRESTEndpoints(t *testing.T) {
 	if err != nil {
 		t.Fatalf("AddMessage 1 failed: %v", err)
 	}
-	id0, err := db.IndexEmailFile(draftFolder.ID, p0Path)
+	id0, err := mailstore.New(db, store).IndexEmailFile(draftFolder.ID, p0Path)
 	if err != nil {
 		t.Fatalf("IndexEmailFile 0 failed: %v", err)
 	}
-	id1, err := db.IndexEmailFile(draftFolder.ID, p1Path)
+	id1, err := mailstore.New(db, store).IndexEmailFile(draftFolder.ID, p1Path)
 	if err != nil {
 		t.Fatalf("IndexEmailFile 1 failed: %v", err)
 	}

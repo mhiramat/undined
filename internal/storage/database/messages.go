@@ -10,8 +10,6 @@ import (
 
 	"undined-go/internal/constants"
 	"undined-go/internal/mailid"
-	"undined-go/internal/storage/maildir"
-	"undined-go/internal/storage/parser"
 )
 
 // MessageTag represents a resolved custom color tag attached to an email.
@@ -292,67 +290,6 @@ func (d *Database) UpsertHeaderSummary(rec MessageRecord) (int64, error) {
 		return 0, fmt.Errorf("failed to insert header summary: %w", err)
 	}
 	return d.finalizeUpsertMessage(rec.FolderID, rec.MessageID, rec.ToAddr, rec.CcAddr, rec.Flags, "header summary")
-}
-
-// IndexEmailFile reads a raw .eml file from disk, parses it, and indexes it into the messages table.
-func (d *Database) IndexEmailFile(folderID int64, filePath string, imapUID ...uint32) (int64, error) {
-	data, err := os.ReadFile(filePath)
-	if err != nil {
-		return 0, fmt.Errorf("failed to read email file %s: %w", filePath, err)
-	}
-
-	parsed, err := parser.ParseEmail(data)
-	if err != nil {
-		return 0, fmt.Errorf("failed to parse email file %s: %w", filePath, err)
-	}
-
-	var uidVal *uint32
-	if len(imapUID) > 0 && imapUID[0] > 0 {
-		uidVal = &imapUID[0]
-	}
-
-	flags := maildir.ExtractFlags(filePath)
-	isRead := maildir.IsRead(filePath)
-	isReplied := maildir.IsReplied(filePath)
-
-	msgID := mailid.CleanMsgID(parsed.MessageID)
-	if msgID == "" {
-		// Fallback for draft or synthesized emails without Message-ID
-		msgID = fmt.Sprintf("undine-%d-%d@local", folderID, parsed.EpochTimestamp)
-	}
-	if !isReplied && d.hasRepliedEvidence(msgID) {
-		isReplied = true
-		if isMaildirFilePath(filePath) {
-			mdStore := maildir.NewMaildirStore("")
-			if updatedPath, flagErr := mdStore.AddFlag(filePath, constants.FlagReplied); flagErr == nil && updatedPath != "" {
-				filePath = updatedPath
-				flags = maildir.ExtractFlags(filePath)
-			}
-		}
-	}
-	flags = d.inheritCustomTags(msgID, flags)
-
-	return d.UpsertMessage(MessageRecord{
-		MessageID:        msgID,
-		FolderID:         folderID,
-		IMAPUID:          uidVal,
-		FilePath:         filePath,
-		Subject:          parsed.Subject,
-		FromName:         parsed.FromName,
-		FromAddr:         parsed.FromAddr,
-		ToAddr:           parsed.ToAddr,
-		CcAddr:           parsed.CcAddr,
-		Date:             parsed.Date,
-		EpochTimestamp:   parsed.EpochTimestamp,
-		InReplyTo:        parsed.InReplyTo,
-		ReferencesHeader: parsed.ReferencesHeader,
-		BodyPlain:        parsed.BodyPlain,
-		IsPatch:          parsed.IsPatch,
-		IsRead:           isRead,
-		IsReplied:        isReplied,
-		HasNotes:         false,
-		Flags:            flags,
-	})
 }
 
 func scanMessage(row interface {
@@ -727,53 +664,6 @@ func (d *Database) DeleteMessage(id int64) error {
 // Search performs full-text search using SQLite FTS5 with matched snippets.
 func (d *Database) Search(query string, limit int) ([]*SearchResult, error) {
 	return d.SearchWithOptions(query, SearchOptions{Limit: limit})
-}
-
-// InsertHeaderSummary inserts or updates a message row using lightweight header bytes without a body or file.
-func (d *Database) InsertHeaderSummary(
-	folderID int64,
-	imapUID uint32,
-	headersBytes []byte,
-	isRead bool,
-	flags string,
-) (int64, error) {
-	parsed, err := parser.ParseEmail(headersBytes)
-	if err != nil {
-		return 0, fmt.Errorf("failed to parse email headers: %w", err)
-	}
-
-	msgID := mailid.CleanMsgID(parsed.MessageID)
-	if msgID == "" {
-		msgID = fmt.Sprintf("gen-imap-%d-%d", folderID, imapUID)
-	}
-
-	isReplied := hasRepliedFlagToken(flags)
-	if !isReplied && d.hasRepliedEvidence(msgID) {
-		isReplied = true
-		flags = ensureRepliedFlagToken(flags, imapUID > 0)
-	}
-	flags = d.inheritCustomTags(msgID, flags)
-
-	revCommit, _ := d.GetReviewCommit(msgID)
-
-	return d.UpsertHeaderSummary(MessageRecord{
-		MessageID:        msgID,
-		FolderID:         folderID,
-		IMAPUID:          &imapUID,
-		Subject:          parsed.Subject,
-		FromName:         parsed.FromName,
-		FromAddr:         parsed.FromAddr,
-		ToAddr:           parsed.ToAddr,
-		CcAddr:           parsed.CcAddr,
-		Date:             parsed.Date,
-		EpochTimestamp:   parsed.EpochTimestamp,
-		InReplyTo:        parsed.InReplyTo,
-		ReferencesHeader: parsed.ReferencesHeader,
-		IsRead:           isRead,
-		IsReplied:        isReplied,
-		Flags:            flags,
-		ReviewCommitID:   revCommit,
-	})
 }
 
 // HydrateMessageBody updates a message row with its downloaded file path, plain body text, and patch status.

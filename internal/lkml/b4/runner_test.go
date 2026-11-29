@@ -9,6 +9,7 @@ import (
 
 	"undined-go/internal/config"
 	"undined-go/internal/storage/database"
+	"undined-go/internal/storage/mailstore"
 )
 
 func TestExtractSeriesVersion(t *testing.T) {
@@ -135,10 +136,10 @@ func TestRecordSeriesCommits(t *testing.T) {
 	msg1Header := []byte("Message-ID: <patch-1@example.com>\nSubject: [PATCH 1/2] ftrace: update kprobes\nFrom: dev@example.com\nDate: Mon, 1 Jan 2026 00:00:00 +0000\n\n")
 	msg2Header := []byte("Message-ID: <patch-2@example.com>\nSubject: [PATCH 2/2] ftrace: add self test\nFrom: dev@example.com\nDate: Mon, 1 Jan 2026 00:00:01 +0000\nIn-Reply-To: <patch-1@example.com>\nReferences: <patch-1@example.com>\n\n")
 
-	if _, err := db.InsertHeaderSummary(folder.ID, 1, msg1Header, false, ""); err != nil {
+	if _, err := mailstore.New(db, nil).InsertHeaderSummary(folder.ID, 1, msg1Header, false, ""); err != nil {
 		t.Fatalf("failed to insert msg1: %v", err)
 	}
-	if _, err := db.InsertHeaderSummary(folder.ID, 2, msg2Header, false, ""); err != nil {
+	if _, err := mailstore.New(db, nil).InsertHeaderSummary(folder.ID, 2, msg2Header, false, ""); err != nil {
 		t.Fatalf("failed to insert msg2: %v", err)
 	}
 
@@ -210,10 +211,10 @@ func TestRecordSeriesCommits_SubjectAndIndexMatching(t *testing.T) {
 	msg1Header := []byte("Message-ID: <patch-a@example.com>\nSubject: [PATCH 1/2] tracing: fix bug A\nFrom: dev@example.com\nDate: Mon, 1 Jan 2026 00:00:00 +0000\n\n")
 	msg2Header := []byte("Message-ID: <patch-b@example.com>\nSubject: [PATCH 2/2] tracing: fix bug B\nFrom: dev@example.com\nDate: Mon, 1 Jan 2026 00:00:01 +0000\nIn-Reply-To: <patch-a@example.com>\nReferences: <patch-a@example.com>\n\n")
 
-	if _, err := db.InsertHeaderSummary(folder.ID, 1, msg1Header, false, ""); err != nil {
+	if _, err := mailstore.New(db, nil).InsertHeaderSummary(folder.ID, 1, msg1Header, false, ""); err != nil {
 		t.Fatalf("failed to insert msg1: %v", err)
 	}
-	if _, err := db.InsertHeaderSummary(folder.ID, 2, msg2Header, false, ""); err != nil {
+	if _, err := mailstore.New(db, nil).InsertHeaderSummary(folder.ID, 2, msg2Header, false, ""); err != nil {
 		t.Fatalf("failed to insert msg2: %v", err)
 	}
 
@@ -296,7 +297,7 @@ func TestApplyPatch_LocalFallbackWithGitSignature(t *testing.T) {
 		"From: Kernel Developer <dev@example.com>\n" +
 		"Date: Sat, 24 Oct 2026 12:00:00 +0000\n\n")
 
-	msgID, err := db.InsertHeaderSummary(folder.ID, 1, msgHeader, false, "")
+	msgID, err := mailstore.New(db, nil).InsertHeaderSummary(folder.ID, 1, msgHeader, false, "")
 	if err != nil {
 		t.Fatalf("failed to insert header: %v", err)
 	}

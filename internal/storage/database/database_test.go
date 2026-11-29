@@ -5,11 +5,9 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"strings"
 	"testing"
 
 	"undined-go/internal/constants"
-	"undined-go/internal/storage/maildir"
 )
 
 // TestLegacySchemaMigration verifies Rule 2:
@@ -141,34 +139,29 @@ func TestDatabaseIndexingAndSearch(t *testing.T) {
 	}
 	defer db.Close()
 
-	// 1. Create a test email in maildir
-	store := maildir.NewMaildirStore(tmpDir)
-	raw := `From: "Kernel Developer" <dev@example.com>
-To: linux-trace-kernel@vger.kernel.org
-Subject: [PATCH] ftrace: tracepoint kprobe optimization
-Date: Mon, 12 Oct 2026 10:00:00 +0900
-Message-ID: <patch-1234@kernel.org>
-Content-Type: text/plain; charset=utf-8
-
-This patch optimizes tracepoint handling for kprobes.
-It significantly reduces instruction cache misses.
----
-diff --git a/kernel/trace/trace_kprobe.c b/kernel/trace/trace_kprobe.c
-`
-	msgPath, err := store.AddMessage("b4-imports", []byte(raw), constants.FlagSeen)
-	if err != nil {
-		t.Fatalf("failed to add message to maildir: %v", err)
-	}
-
 	folder, err := db.GetFolderByName("b4-imports")
 	if err != nil {
 		t.Fatalf("failed to get folder: %v", err)
 	}
 
-	// 2. Index file
-	id, err := db.IndexEmailFile(folder.ID, msgPath)
+	// 1. Upsert message record directly
+	id, err := db.UpsertMessage(MessageRecord{
+		MessageID:      "patch-1234@kernel.org",
+		FolderID:       folder.ID,
+		FilePath:       filepath.Join(tmpDir, "b4-imports", "cur", "patch-1234:2,S"),
+		Subject:        "[PATCH] ftrace: tracepoint kprobe optimization",
+		FromName:       "Kernel Developer",
+		FromAddr:       "dev@example.com",
+		ToAddr:         "linux-trace-kernel@vger.kernel.org",
+		Date:           "Mon, 12 Oct 2026 10:00:00 +0900",
+		EpochTimestamp: 1791766800,
+		BodyPlain:      "This patch optimizes tracepoint handling for kprobes.\nIt significantly reduces instruction cache misses.\n---\ndiff --git a/kernel/trace/trace_kprobe.c b/kernel/trace/trace_kprobe.c\n",
+		IsPatch:        true,
+		IsRead:         true,
+		Flags:          constants.FlagSeen,
+	})
 	if err != nil {
-		t.Fatalf("failed to index email file: %v", err)
+		t.Fatalf("failed to upsert message: %v", err)
 	}
 
 	msg, err := db.GetMessageByID(id)
@@ -185,7 +178,7 @@ diff --git a/kernel/trace/trace_kprobe.c b/kernel/trace/trace_kprobe.c
 		t.Errorf("expected message to be detected as patch")
 	}
 
-	// 3. FTS5 Search
+	// 2. FTS5 Search
 	results, err := db.Search("tracepoint kprobe", 10)
 	if err != nil {
 		t.Fatalf("search failed: %v", err)
@@ -326,9 +319,45 @@ func TestListMessagesWithOptions(t *testing.T) {
 	}
 
 	// Insert 3 messages with different timestamps and subjects
-	m1ID, _ := db.InsertHeaderSummary(folder.ID, 1, []byte("Message-ID: <m1@example.com>\r\nSubject: Banana\r\nDate: Mon, 12 Oct 2026 10:00:00 +0000\r\n\r\n"), true, "")
-	m2ID, _ := db.InsertHeaderSummary(folder.ID, 2, []byte("Message-ID: <m2@example.com>\r\nIn-Reply-To: <m1@example.com>\r\nSubject: Re: Banana\r\nDate: Mon, 12 Oct 2026 11:00:00 +0000\r\n\r\n"), true, "")
-	m3ID, _ := db.InsertHeaderSummary(folder.ID, 3, []byte("Message-ID: <m3@example.com>\r\nSubject: Apple\r\nDate: Mon, 12 Oct 2026 09:00:00 +0000\r\n\r\n"), false, "$cl_1")
+	uid1, uid2, uid3 := uint32(1), uint32(2), uint32(3)
+	m1ID, err := db.UpsertHeaderSummary(MessageRecord{
+		MessageID:      "m1@example.com",
+		FolderID:       folder.ID,
+		IMAPUID:        &uid1,
+		Subject:        "Banana",
+		Date:           "Mon, 12 Oct 2026 10:00:00 +0000",
+		EpochTimestamp: 1791799200,
+		IsRead:         true,
+	})
+	if err != nil {
+		t.Fatalf("UpsertHeaderSummary(m1) failed: %v", err)
+	}
+	m2ID, err := db.UpsertHeaderSummary(MessageRecord{
+		MessageID:      "m2@example.com",
+		FolderID:       folder.ID,
+		IMAPUID:        &uid2,
+		InReplyTo:      "<m1@example.com>",
+		Subject:        "Re: Banana",
+		Date:           "Mon, 12 Oct 2026 11:00:00 +0000",
+		EpochTimestamp: 1791802800,
+		IsRead:         true,
+	})
+	if err != nil {
+		t.Fatalf("UpsertHeaderSummary(m2) failed: %v", err)
+	}
+	m3ID, err := db.UpsertHeaderSummary(MessageRecord{
+		MessageID:      "m3@example.com",
+		FolderID:       folder.ID,
+		IMAPUID:        &uid3,
+		Subject:        "Apple",
+		Date:           "Mon, 12 Oct 2026 09:00:00 +0000",
+		EpochTimestamp: 1791795600,
+		IsRead:         false,
+		Flags:          "$cl_1",
+	})
+	if err != nil {
+		t.Fatalf("UpsertHeaderSummary(m3) failed: %v", err)
+	}
 
 	if m1ID == 0 || m2ID == 0 || m3ID == 0 {
 		t.Fatalf("failed inserting headers")
@@ -378,13 +407,18 @@ func TestFindReviewedMessage(t *testing.T) {
 		t.Fatalf("failed creating b4 folder: %v", err)
 	}
 
-	origID, err := db.InsertHeaderSummary(
-		b4Folder.ID,
-		101,
-		[]byte("Message-ID: <patch-123@kernel.org>\r\nSubject: [PATCH] trace: fix race in ring buffer\r\nFrom: Dev <dev@kernel.org>\r\nDate: Sat, 17 Oct 2026 12:00:00 +0000\r\n\r\n"),
-		true,
-		"",
-	)
+	uid101 := uint32(101)
+	origID, err := db.UpsertHeaderSummary(MessageRecord{
+		MessageID:      "patch-123@kernel.org",
+		FolderID:       b4Folder.ID,
+		IMAPUID:        &uid101,
+		Subject:        "[PATCH] trace: fix race in ring buffer",
+		FromName:       "Dev",
+		FromAddr:       "dev@kernel.org",
+		Date:           "Sat, 17 Oct 2026 12:00:00 +0000",
+		EpochTimestamp: 1792238400,
+		IsRead:         true,
+	})
 	if err != nil {
 		t.Fatalf("failed inserting patch message: %v", err)
 	}
@@ -472,17 +506,33 @@ func TestGetMessageByMsgIDPrefersHydratedRow(t *testing.T) {
 
 	// 1. Insert hydrated message in TODO (older ID, has body_plain and file_path)
 	emlPath := filepath.Join(tmpDir, "todo_patch.eml")
-	raw := []byte("Message-ID: <dup-msgid@kernel.org>\r\nFrom: Dev <dev@example.com>\r\nSubject: [PATCH] test\r\nDate: Sat, 22 Aug 2026 23:09:06 +0800\r\n\r\nFull patch body line 1\r\nFull patch body line 2\r\n")
-	if err := os.WriteFile(emlPath, raw, 0600); err != nil {
-		t.Fatalf("failed to write test eml: %v", err)
-	}
-	todoMsgID, err := db.IndexEmailFile(todoFolder.ID, emlPath)
+	todoMsgID, err := db.UpsertMessage(MessageRecord{
+		MessageID:      "dup-msgid@kernel.org",
+		FolderID:       todoFolder.ID,
+		FilePath:       emlPath,
+		FromName:       "Dev",
+		FromAddr:       "dev@example.com",
+		Subject:        "[PATCH] test",
+		Date:           "Sat, 22 Aug 2026 23:09:06 +0800",
+		EpochTimestamp: 1787411346,
+		BodyPlain:      "Full patch body line 1\r\nFull patch body line 2\r\n",
+	})
 	if err != nil {
-		t.Fatalf("failed to index hydrated message: %v", err)
+		t.Fatalf("failed to upsert hydrated message: %v", err)
 	}
 
 	// 2. Insert newer unhydrated IMAP header summary with the same Message-ID in INBOX (higher ID, empty body_plain)
-	imapMsgID, err := db.InsertHeaderSummary(imapFolder.ID, 999, raw[:120], false, "")
+	uid999 := uint32(999)
+	imapMsgID, err := db.UpsertHeaderSummary(MessageRecord{
+		MessageID:      "dup-msgid@kernel.org",
+		FolderID:       imapFolder.ID,
+		IMAPUID:        &uid999,
+		FromName:       "Dev",
+		FromAddr:       "dev@example.com",
+		Subject:        "[PATCH] test",
+		Date:           "Sat, 22 Aug 2026 23:09:06 +0800",
+		EpochTimestamp: 1787411346,
+	})
 	if err != nil {
 		t.Fatalf("failed to insert header summary: %v", err)
 	}
@@ -554,11 +604,18 @@ func TestFindAIReviewMessage(t *testing.T) {
 
 	// Create a patch message in INBOX
 	patchEmlPath := filepath.Join(tmpDir, "patch1.eml")
-	patchRaw := "Message-ID: <patch-01@example.com>\r\nFrom: Dev <dev@example.com>\r\nSubject: [PATCH] Fix test bug\r\nDate: Sat, 22 Aug 2026 23:09:06 +0800\r\n\r\n--- a/file\n+++ b/file\n@@ -1,1 +1,1 @@\n-old\n+new\n"
-	if err := os.WriteFile(patchEmlPath, []byte(patchRaw), 0600); err != nil {
-		t.Fatalf("failed to write patch eml: %v", err)
-	}
-	patchMsgID, err := db.IndexEmailFile(inboxFolder.ID, patchEmlPath)
+	patchMsgID, err := db.UpsertMessage(MessageRecord{
+		MessageID:      "patch-01@example.com",
+		FolderID:       inboxFolder.ID,
+		FilePath:       patchEmlPath,
+		FromName:       "Dev",
+		FromAddr:       "dev@example.com",
+		Subject:        "[PATCH] Fix test bug",
+		Date:           "Sat, 22 Aug 2026 23:09:06 +0800",
+		EpochTimestamp: 1787411346,
+		BodyPlain:      "--- a/file\n+++ b/file\n@@ -1,1 +1,1 @@\n-old\n+new\n",
+		IsPatch:        true,
+	})
 	if err != nil {
 		t.Fatalf("failed to index patch email: %v", err)
 	}
@@ -586,7 +643,18 @@ func TestFindAIReviewMessage(t *testing.T) {
 	if err := os.WriteFile(reviewEmlPath, []byte(reviewRaw), 0600); err != nil {
 		t.Fatalf("failed to write review eml: %v", err)
 	}
-	revMsgID, err := db.IndexEmailFile(aiFolder.ID, reviewEmlPath)
+	revMsgID, err := db.UpsertMessage(MessageRecord{
+		MessageID:      "ai-rev-01@example.com",
+		FolderID:       aiFolder.ID,
+		FilePath:       reviewEmlPath,
+		FromName:       "Reviewer",
+		FromAddr:       "dev@example.com",
+		Subject:        "AI review: [PATCH] Fix test bug",
+		Date:           "Sat, 22 Aug 2026 23:15:00 +0800",
+		EpochTimestamp: 1787411700,
+		InReplyTo:      "<patch-01@example.com>",
+		BodyPlain:      "Review findings...\n",
+	})
 	if err != nil {
 		t.Fatalf("failed to index review email: %v", err)
 	}
@@ -614,22 +682,35 @@ func TestFindAIReviewMessage(t *testing.T) {
 
 	// Test finding by InReplyTo when patch has no commit ID
 	patch2EmlPath := filepath.Join(tmpDir, "patch2.eml")
-	patch2Raw := "Message-ID: <patch-02@example.com>\r\nFrom: Dev <dev@example.com>\r\nSubject: [PATCH] Second test patch\r\nDate: Sat, 22 Aug 2026 23:20:00 +0800\r\n\r\nDiff content\n"
-	if err := os.WriteFile(patch2EmlPath, []byte(patch2Raw), 0600); err != nil {
-		t.Fatalf("failed to write patch 2: %v", err)
-	}
-	patch2MsgID, err := db.IndexEmailFile(inboxFolder.ID, patch2EmlPath)
+	patch2MsgID, err := db.UpsertMessage(MessageRecord{
+		MessageID:      "patch-02@example.com",
+		FolderID:       inboxFolder.ID,
+		FilePath:       patch2EmlPath,
+		FromName:       "Dev",
+		FromAddr:       "dev@example.com",
+		Subject:        "[PATCH] Second test patch",
+		Date:           "Sat, 22 Aug 2026 23:20:00 +0800",
+		EpochTimestamp: 1787412000,
+		BodyPlain:      "Diff content\n",
+	})
 	if err != nil {
 		t.Fatalf("failed to index patch 2: %v", err)
 	}
 	patch2Msg, _ := db.GetMessageByID(patch2MsgID)
 
 	review2EmlPath := filepath.Join(tmpDir, "ai_rev2.eml")
-	review2Raw := "Message-ID: <ai-rev-02@example.com>\r\nFrom: Reviewer <dev@example.com>\r\nSubject: AI review: [PATCH] Second test patch\r\nDate: Sat, 22 Aug 2026 23:25:00 +0800\r\nIn-Reply-To: <patch-02@example.com>\r\n\r\nReview findings 2...\n"
-	if err := os.WriteFile(review2EmlPath, []byte(review2Raw), 0600); err != nil {
-		t.Fatalf("failed to write review 2: %v", err)
-	}
-	rev2MsgID, err := db.IndexEmailFile(aiFolder.ID, review2EmlPath)
+	rev2MsgID, err := db.UpsertMessage(MessageRecord{
+		MessageID:      "ai-rev-02@example.com",
+		FolderID:       aiFolder.ID,
+		FilePath:       review2EmlPath,
+		FromName:       "Reviewer",
+		FromAddr:       "dev@example.com",
+		Subject:        "AI review: [PATCH] Second test patch",
+		Date:           "Sat, 22 Aug 2026 23:25:00 +0800",
+		EpochTimestamp: 1787412300,
+		InReplyTo:      "<patch-02@example.com>",
+		BodyPlain:      "Review findings 2...\n",
+	})
 	if err != nil {
 		t.Fatalf("failed to index review 2: %v", err)
 	}
@@ -764,10 +845,19 @@ func TestExternalMCPCommentAfterInProcessWrites(t *testing.T) {
 	if err != nil {
 		t.Fatalf("GetOrCreateFolder failed: %v", err)
 	}
-	rawHeader := []byte("Message-ID: <mcp-watch-1@kernel.org>\nSubject: [PATCH] test\nFrom: Kernel Developer <dev@example.com>\nDate: Sat, 24 Oct 2026 12:00:00 +0000\n\n")
-	msgID, err := db.InsertHeaderSummary(folder.ID, 1, rawHeader, false, "")
+	uid1 := uint32(1)
+	msgID, err := db.UpsertHeaderSummary(MessageRecord{
+		MessageID:      "mcp-watch-1@kernel.org",
+		FolderID:       folder.ID,
+		IMAPUID:        &uid1,
+		Subject:        "[PATCH] test",
+		FromName:       "Kernel Developer",
+		FromAddr:       "dev@example.com",
+		Date:           "Sat, 24 Oct 2026 12:00:00 +0000",
+		EpochTimestamp: 1792843200,
+	})
 	if err != nil {
-		t.Fatalf("InsertHeaderSummary failed: %v", err)
+		t.Fatalf("UpsertHeaderSummary failed: %v", err)
 	}
 	if err := db.SetMessageRead(msgID, true); err != nil {
 		t.Fatalf("SetMessageRead failed: %v", err)
@@ -838,274 +928,6 @@ func TestExternalMCPCommentAfterInProcessWrites(t *testing.T) {
 	}
 	if got := db.CheckAndResetExternalChange(verCombined); !got {
 		t.Fatalf("CheckAndResetExternalChange() = %v, want true when external write preceded in-process write", got)
-	}
-}
-
-func TestStartupSanitizeLocalFolderMessages(t *testing.T) {
-	tmpDir := t.TempDir()
-	dbPath := filepath.Join(tmpDir, "sanitize_test.db")
-
-	db, err := NewDatabase(dbPath)
-	if err != nil {
-		t.Fatalf("failed to create db: %v", err)
-	}
-
-	todoFolder, err := db.GetOrCreateFolder(constants.FolderTODO, false)
-	if err != nil {
-		t.Fatalf("failed to get TODO folder: %v", err)
-	}
-	imapFolder, err := db.GetOrCreateFolder("INBOX", true)
-	if err != nil {
-		t.Fatalf("failed to get INBOX folder: %v", err)
-	}
-
-	store := maildir.NewMaildirStore(tmpDir)
-	raw1 := []byte("Message-ID: <stale-replied@kernel.org>\r\nFrom: Dev <dev@example.com>\r\nSubject: [PATCH 1/2] test\r\n\r\nBody 1\r\n")
-	pathSeenOnly, err := store.AddMessage(constants.FolderTODO, raw1, constants.FlagSeen)
-	if err != nil {
-		t.Fatalf("failed to add seen message to TODO maildir: %v", err)
-	}
-
-	raw2 := []byte("Message-ID: <valid-replied@kernel.org>\r\nFrom: Dev <dev@example.com>\r\nSubject: [PATCH 2/2] test\r\n\r\nBody 2\r\n")
-	pathRepliedSeen, err := store.AddMessage(constants.FolderTODO, raw2, constants.FlagReplied+constants.FlagSeen)
-	if err != nil {
-		t.Fatalf("failed to add replied message to TODO maildir: %v", err)
-	}
-
-	// Simulate pre-migration collision state in TODO:
-	// Row 1 has imap_uid = 110380, is_replied = 1, flags = "\Answered \Seen $label1", but Maildir file is only :2,S
-	res1, err := db.DB.Exec(`
-		INSERT INTO messages (message_id, folder_id, imap_uid, file_path, subject, from_addr, body_plain, is_read, is_replied, flags)
-		VALUES ('stale-replied@kernel.org', ?, 110380, ?, '[PATCH 1/2] test', 'dev@example.com', 'Body 1', 1, 1, '\Answered \Seen $label1');
-	`, todoFolder.ID, pathSeenOnly)
-	if err != nil {
-		t.Fatalf("failed to insert stale TODO row: %v", err)
-	}
-	id1, err := res1.LastInsertId()
-	if err != nil {
-		t.Fatalf("LastInsertId() for row 1 failed: %v", err)
-	}
-
-	// Row 2 has Maildir file :2,RS and is genuinely replied
-	res2, err := db.DB.Exec(`
-		INSERT INTO messages (message_id, folder_id, imap_uid, file_path, subject, from_addr, body_plain, is_read, is_replied, flags)
-		VALUES ('valid-replied@kernel.org', ?, NULL, ?, '[PATCH 2/2] test', 'dev@example.com', 'Body 2', 1, 1, 'RS');
-	`, todoFolder.ID, pathRepliedSeen)
-	if err != nil {
-		t.Fatalf("failed to insert valid replied TODO row: %v", err)
-	}
-	id2, err := res2.LastInsertId()
-	if err != nil {
-		t.Fatalf("LastInsertId() for row 2 failed: %v", err)
-	}
-
-	// Row 3 in INBOX (IMAP folder) has imap_uid = 500 and a stale non-existent file_path from a purged TODO file
-	stalePath := filepath.Join(tmpDir, "TODO", "cur", "deleted.devnote2:2,S")
-	res3, err := db.DB.Exec(`
-		INSERT INTO messages (message_id, folder_id, imap_uid, file_path, subject, from_addr, body_plain, is_read, is_replied, flags)
-		VALUES ('imap-stale-path@kernel.org', ?, 500, ?, '[PATCH] imap', 'dev@example.com', 'Body 3', 1, 0, '\Seen');
-	`, imapFolder.ID, stalePath)
-	if err != nil {
-		t.Fatalf("failed to insert IMAP row with stale path: %v", err)
-	}
-	id3, err := res3.LastInsertId()
-	if err != nil {
-		t.Fatalf("LastInsertId() for row 3 failed: %v", err)
-	}
-
-	db.Close()
-
-	// Re-open database to trigger startup sanitization
-	db2, err := NewDatabase(dbPath)
-	if err != nil {
-		t.Fatalf("failed to reopen db: %v", err)
-	}
-	defer db2.Close()
-
-	m1, err := db2.GetMessageByID(id1)
-	if err != nil {
-		t.Fatalf("GetMessageByID(id1) failed: %v", err)
-	}
-	if m1.IMAPUID != nil {
-		t.Errorf("m1.IMAPUID = %v, want nil for local TODO folder", *m1.IMAPUID)
-	}
-	if !m1.IsRead {
-		t.Errorf("m1.IsRead = false, want true (matching :2,S)")
-	}
-	if m1.IsReplied {
-		t.Errorf("m1.IsReplied = true, want false (matching :2,S without R)")
-	}
-	if m1.Flags != "S $label1" {
-		t.Errorf("m1.Flags = %q, want %q", m1.Flags, "S $label1")
-	}
-
-	m2, err := db2.GetMessageByID(id2)
-	if err != nil {
-		t.Fatalf("GetMessageByID(id2) failed: %v", err)
-	}
-	if !m2.IsRead || !m2.IsReplied {
-		t.Errorf("m2 read/replied = %v/%v, want true/true (matching :2,RS)", m2.IsRead, m2.IsReplied)
-	}
-	if m2.Flags != "RS" {
-		t.Errorf("m2.Flags = %q, want %q", m2.Flags, "RS")
-	}
-
-	m3, err := db2.GetMessageByID(id3)
-	if err != nil {
-		t.Fatalf("GetMessageByID(id3) failed: %v", err)
-	}
-	if m3.IMAPUID == nil || *m3.IMAPUID != 500 {
-		t.Errorf("m3.IMAPUID = %v, want 500", m3.IMAPUID)
-	}
-	if m3.FilePath != "" {
-		t.Errorf("m3.FilePath = %q, want empty string for missing stale file", m3.FilePath)
-	}
-}
-
-func TestReconcileSentRepliesAndPreserveRepliedAcrossFolders(t *testing.T) {
-	tmpDir := t.TempDir()
-	dbPath := filepath.Join(tmpDir, "test_reconcile_replies.db")
-	db, err := NewDatabase(dbPath)
-	if err != nil {
-		t.Fatalf("NewDatabase() failed: %v", err)
-	}
-
-	inboxFolder, err := db.GetOrCreateFolder("INBOX", true)
-	if err != nil {
-		t.Fatalf("GetOrCreateFolder(INBOX) failed: %v", err)
-	}
-	b4Folder, err := db.GetOrCreateFolder("b4-imports", true)
-	if err != nil {
-		t.Fatalf("GetOrCreateFolder(b4-imports) failed: %v", err)
-	}
-	sentFolder, err := db.GetOrCreateFolder("Sent", true)
-	if err != nil {
-		t.Fatalf("GetOrCreateFolder(Sent) failed: %v", err)
-	}
-
-	b4CurDir := filepath.Join(tmpDir, "b4-imports", "cur")
-	if err := os.MkdirAll(b4CurDir, 0700); err != nil {
-		t.Fatalf("os.MkdirAll(b4CurDir) failed: %v", err)
-	}
-	b4FilePath := filepath.Join(b4CurDir, "1700000100.1.devnote2:2,S")
-	rawParent := "From: Kernel Developer <dev@kernel.org>\r\n" +
-		"Subject: [PATCH] tracing: fix buffer\r\n" +
-		"Message-ID: <replied-parent@kernel.org>\r\n\r\n" +
-		"Patch body\r\n"
-	if err := os.WriteFile(b4FilePath, []byte(rawParent), 0600); err != nil {
-		t.Fatalf("os.WriteFile(b4FilePath) failed: %v", err)
-	}
-
-	// Insert parent message into INBOX and b4-imports with is_replied = 0
-	inboxID, err := db.InsertHeaderSummary(inboxFolder.ID, 10, []byte(rawParent), true, `\Seen`)
-	if err != nil {
-		t.Fatalf("InsertHeaderSummary(INBOX) failed: %v", err)
-	}
-	b4ID, err := db.IndexEmailFile(b4Folder.ID, b4FilePath)
-	if err != nil {
-		t.Fatalf("IndexEmailFile(b4-imports) failed: %v", err)
-	}
-
-	// Insert a sent reply in Sent with in_reply_to = "<replied-parent@kernel.org>"
-	if _, err := db.DB.Exec(`
-		INSERT INTO messages (message_id, folder_id, file_path, in_reply_to, subject, from_addr, to_addr, body_plain, is_read, is_replied, flags)
-		VALUES ('sent-reply-1@kernel.org', ?, '', '<replied-parent@kernel.org>', 'Re: [PATCH] tracing: fix buffer', 'dev@example.com', 'dev@kernel.org', 'LGTM', 1, 0, 'S');
-	`, sentFolder.ID); err != nil {
-		t.Fatalf("failed to insert Sent reply: %v", err)
-	}
-
-	db.Close()
-
-	// Re-open database to trigger startup reconcileSentReplies + sanitizeLocalFolderMessages
-	db2, err := NewDatabase(dbPath)
-	if err != nil {
-		t.Fatalf("NewDatabase(reopen) failed: %v", err)
-	}
-	defer db2.Close()
-
-	inboxMsg, err := db2.GetMessageByID(inboxID)
-	if err != nil {
-		t.Fatalf("GetMessageByID(inboxID) failed: %v", err)
-	}
-	if !inboxMsg.IsReplied {
-		t.Errorf("inboxMsg.IsReplied = false, want true after Sent reconciliation")
-	}
-	if !strings.Contains(inboxMsg.Flags, `\Answered`) {
-		t.Errorf("inboxMsg.Flags = %q, want substring \\Answered", inboxMsg.Flags)
-	}
-
-	b4Msg, err := db2.GetMessageByID(b4ID)
-	if err != nil {
-		t.Fatalf("GetMessageByID(b4ID) failed: %v", err)
-	}
-	if !b4Msg.IsReplied {
-		t.Errorf("b4Msg.IsReplied = false, want true after Sent reconciliation")
-	}
-	if !strings.HasSuffix(b4Msg.FilePath, ":2,RS") {
-		t.Errorf("b4Msg.FilePath = %q, want suffix :2,RS", b4Msg.FilePath)
-	}
-
-	// Verify InsertHeaderSummary without \Answered does NOT overwrite existing is_replied = 1
-	if _, err := db2.InsertHeaderSummary(inboxFolder.ID, 10, []byte(rawParent), true, `\Seen`); err != nil {
-		t.Fatalf("InsertHeaderSummary(re-sync) failed: %v", err)
-	}
-	inboxMsgAfterSync, err := db2.GetMessageByID(inboxID)
-	if err != nil {
-		t.Fatalf("GetMessageByID(inboxID after sync) failed: %v", err)
-	}
-	if !inboxMsgAfterSync.IsReplied {
-		t.Errorf("inboxMsgAfterSync.IsReplied = false, want true preserved on conflict")
-	}
-}
-
-func TestReconcileBaseCommitPatchesOnStartup(t *testing.T) {
-	tmpDir := t.TempDir()
-	dbPath := filepath.Join(tmpDir, "base_commit_reconcile.db")
-	db, err := NewDatabase(dbPath)
-	if err != nil {
-		t.Fatalf("NewDatabase failed: %v", err)
-	}
-
-	b4Folder, err := db.GetOrCreateFolder(constants.FolderB4Imports, false)
-	if err != nil {
-		t.Fatalf("GetOrCreateFolder failed: %v", err)
-	}
-
-	patchBody := "Commit description.\n\nSigned-off-by: Kernel Developer <dev@example.com>\n---\n" +
-		"diff --git a/kernel/trace/trace.c b/kernel/trace/trace.c\n" +
-		"--- a/kernel/trace/trace.c\n" +
-		"+++ b/kernel/trace/trace.c\n" +
-		"@@ -1,3 +1,4 @@\n" +
-		" int a;\n" +
-		"+int b;\n\n" +
-		"base-commit: 6628e7d4c6b25c8d18f1345e3a20d21829aae7e4\n" +
-		"-- \n2.56.1\n"
-
-	res, err := db.DB.Exec(`
-		INSERT INTO messages (message_id, folder_id, file_path, subject, from_addr, to_addr, body_plain, is_patch, is_read)
-		VALUES ('20261117-base-commit@example.com', ?, '', '[PATCH] trace: lock reader', 'dev@example.com', 'linux-trace-kernel@vger.kernel.org', ?, 0, 1);
-	`, b4Folder.ID, patchBody)
-	if err != nil {
-		t.Fatalf("INSERT message failed: %v", err)
-	}
-	msgID, err := res.LastInsertId()
-	if err != nil {
-		t.Fatalf("res.LastInsertId() failed: %v", err)
-	}
-	db.Close()
-
-	db2, err := NewDatabase(dbPath)
-	if err != nil {
-		t.Fatalf("NewDatabase(reopen) failed: %v", err)
-	}
-	defer db2.Close()
-
-	reconciled, err := db2.GetMessageByID(msgID)
-	if err != nil {
-		t.Fatalf("GetMessageByID failed: %v", err)
-	}
-	if !reconciled.IsPatch {
-		t.Errorf("reconciled.IsPatch = false, want true after reconcileBaseCommitPatches")
 	}
 }
 

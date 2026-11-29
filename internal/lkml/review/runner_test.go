@@ -12,6 +12,7 @@ import (
 	"undined-go/internal/events"
 	"undined-go/internal/storage/database"
 	"undined-go/internal/storage/maildir"
+	"undined-go/internal/storage/mailstore"
 )
 
 func setupTestReviewRunner(t *testing.T) (*Runner, *database.Database, *maildir.MaildirStore, string) {
@@ -37,11 +38,11 @@ func setupTestReviewRunner(t *testing.T) (*Runner, *database.Database, *maildir.
 
 	patch1 := "Subject: [PATCH] trace: fix buffer\r\nMessage-ID: <20261017-test-msg@example.com>\r\nFrom: Alice <alice@example.com>\r\n\r\n--- a/f.c\n+++ b/f.c\n@@ -1 +1 @@\n-old\n+new\n"
 	p1, _ := store.AddMessage("INBOX", []byte(patch1), constants.FlagSeen)
-	_, _ = db.IndexEmailFile(inbox.ID, p1)
+	_, _ = mailstore.New(db, store).IndexEmailFile(inbox.ID, p1)
 
 	patch2 := "Subject: [PATCH] trace: cancel test\r\nMessage-ID: <msg-cancel@example.com>\r\nFrom: Bob <bob@example.com>\r\n\r\n--- a/f.c\n+++ b/f.c\n@@ -1 +1 @@\n-old\n+new\n"
 	p2, _ := store.AddMessage("INBOX", []byte(patch2), constants.FlagSeen)
-	_, _ = db.IndexEmailFile(inbox.ID, p2)
+	_, _ = mailstore.New(db, store).IndexEmailFile(inbox.ID, p2)
 
 	cfg := config.NewDefaultConfig()
 	cfg.Review.Command = "echo 'AI Review Output for' {commit_id}"

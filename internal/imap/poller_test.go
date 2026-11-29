@@ -14,6 +14,7 @@ import (
 	"undined-go/internal/config"
 	"undined-go/internal/storage/database"
 	"undined-go/internal/storage/maildir"
+	"undined-go/internal/storage/mailstore"
 )
 
 func TestPollerSyncStatusAndCancellation(t *testing.T) {
@@ -95,7 +96,7 @@ func TestPollerInsertHeaderSummaryAndHydration(t *testing.T) {
 		"Subject: [PATCH] ftrace: Fix event ring buffer\r\n" +
 		"In-Reply-To: <parent-100@kernel.org>\r\n\r\n")
 
-	msgID, err := db.InsertHeaderSummary(folder.ID, 501, headers, false, "")
+	msgID, err := mailstore.New(db, nil).InsertHeaderSummary(folder.ID, 501, headers, false, "")
 	if err != nil {
 		t.Fatalf("InsertHeaderSummary failed: %v", err)
 	}
@@ -1020,7 +1021,7 @@ func TestPollerProcessTagSyncQueue(t *testing.T) {
 		t.Fatalf("create folder: %v", err)
 	}
 
-	msgID, err := db.InsertHeaderSummary(folder.ID, 42, []byte(
+	msgID, err := mailstore.New(db, nil).InsertHeaderSummary(folder.ID, 42, []byte(
 		"Message-ID: <q-1@example.com>\r\nFrom: Alice <alice@example.com>\r\nSubject: Queue test\r\nDate: Wed, 18 Nov 2026 10:00:00 +0000\r\n\r\n",
 	), true, `\Seen`)
 	if err != nil {

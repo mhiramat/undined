@@ -17,6 +17,7 @@ import (
 	"undined-go/internal/smtp"
 	"undined-go/internal/storage/database"
 	"undined-go/internal/storage/maildir"
+	"undined-go/internal/storage/mailstore"
 )
 
 type capturedSMTPMsg struct {
@@ -179,7 +180,7 @@ func stageSampleSeriesForTest(t *testing.T, mgr *Manager, count int) string {
 		if err != nil {
 			t.Fatalf("AddMessage failed: %v", err)
 		}
-		dbID, err := mgr.DB.IndexEmailFile(draftFolder.ID, savedPath)
+		dbID, err := mailstore.New(mgr.DB, mgr.Maildir).IndexEmailFile(draftFolder.ID, savedPath)
 		if err != nil {
 			t.Fatalf("IndexEmailFile failed: %v", err)
 		}

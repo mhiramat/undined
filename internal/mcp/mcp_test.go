@@ -19,6 +19,7 @@ import (
 	"undined-go/internal/patchwork"
 	"undined-go/internal/storage/database"
 	"undined-go/internal/storage/maildir"
+	"undined-go/internal/storage/mailstore"
 	"undined-go/internal/storage/parser"
 )
 
@@ -66,7 +67,7 @@ func setupTestMCPEnv(t *testing.T) (*Server, *database.Database, *maildir.Maildi
 		t.Fatalf("Failed to save email: %v", err)
 	}
 
-	msgID, err := db.IndexEmailFile(b4Folder.ID, savedPath)
+	msgID, err := mailstore.New(db, store).IndexEmailFile(b4Folder.ID, savedPath)
 	if err != nil {
 		t.Fatalf("Failed to index email: %v", err)
 	}
@@ -308,7 +309,7 @@ diff --git a/kernel/trace/ftrace.c b/kernel/trace/ftrace.c
 	if err != nil {
 		t.Fatalf("Failed to save email: %v", err)
 	}
-	_, err = db.IndexEmailFile(b4Folder.ID, savedPath)
+	_, err = mailstore.New(db, store).IndexEmailFile(b4Folder.ID, savedPath)
 	if err != nil {
 		t.Fatalf("Failed to index email: %v", err)
 	}

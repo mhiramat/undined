@@ -30,6 +30,7 @@ import (
 	"undined-go/internal/smtp"
 	"undined-go/internal/storage/database"
 	"undined-go/internal/storage/maildir"
+	"undined-go/internal/storage/mailstore"
 )
 
 const version = "UndineD 0.1.0"
@@ -424,6 +425,12 @@ func main() {
 
 	b4Runner := b4.NewB4Runner(cfg, store, db)
 	pwClient := patchwork.NewClient(cfg, db, store)
+
+	if !mcpStdio && !noServer {
+		if err := mailstore.New(db, store).ReconcileOnStartup(); err != nil {
+			log.Printf("Warning: startup mailstore reconciliation completed with warnings: %v", err)
+		}
+	}
 
 	// Mode A: MCP STDIO Server Mode
 	if mcpStdio {

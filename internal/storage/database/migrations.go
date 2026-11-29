@@ -4,12 +4,10 @@ import (
 	"database/sql"
 	"fmt"
 	"log"
-	"os"
 	"strings"
 
 	"undined-go/internal/constants"
-	"undined-go/internal/storage/maildir"
-	"undined-go/internal/storage/parser"
+	"undined-go/internal/mailid"
 )
 
 // initDB runs safe schema migrations, creates tables and indexes, and seeds standard folders.
@@ -103,18 +101,9 @@ func initDB(db *sql.DB) error {
 	// 7. Migrate legacy comments erroneously saved as 'submitted' to 'draft'
 	_, _ = db.Exec("UPDATE patch_comments SET state = 'draft' WHERE state = 'submitted';")
 
-	// 8. Reconcile replied status across folders from Sent messages and sanitize local-only folders
-	if err := reconcileSentReplies(db); err != nil {
-		log.Printf("[database] warning: failed to reconcile sent replies: %v", err)
-	}
-	if err := sanitizeLocalFolderMessages(db); err != nil {
-		log.Printf("[database] warning: failed to sanitize local folder messages: %v", err)
-	}
+	// 8. Clean up completed patch series drafts and reconcile tag indices
 	if err := cleanupCompletedPatchSeriesDrafts(db); err != nil {
 		log.Printf("[database] warning: failed to clean up completed patch series drafts: %v", err)
-	}
-	if err := reconcileBaseCommitPatches(db); err != nil {
-		log.Printf("[database] warning: failed to reconcile base-commit patches: %v", err)
 	}
 	if err := reconcileCrossFolderTags(db); err != nil {
 		log.Printf("[database] warning: failed to reconcile cross-folder tags: %v", err)
@@ -154,7 +143,7 @@ func reconcileCrossFolderTags(db *sql.DB) error {
 		if err := rows.Scan(&id, &rawMid, &flags); err != nil {
 			continue
 		}
-		cleanID := parser.CleanMsgID(rawMid)
+		cleanID := mailid.CleanMsgID(rawMid)
 		if cleanID == "" {
 			continue
 		}
@@ -231,230 +220,6 @@ func reconcileCrossFolderTags(db *sql.DB) error {
 	return tx.Commit()
 }
 
-func reconcileBaseCommitPatches(db *sql.DB) error {
-	rows, err := db.Query(`
-		SELECT m.id, m.body_plain
-		FROM messages m
-		JOIN folders f ON m.folder_id = f.id
-		WHERE m.is_patch = 0
-		  AND f.name != ?
-		  AND m.body_plain IS NOT NULL
-		  AND (m.body_plain LIKE '%base-commit:%' OR m.body_plain LIKE '%prerequisite-patch-id:%' OR m.body_plain LIKE '%change-id:%')
-		  AND (m.body_plain LIKE '%diff --git %' OR m.body_plain LIKE '%--- a/%');
-	`, constants.FolderAIReviews)
-	if err != nil {
-		return err
-	}
-	var patchIDs []int64
-	for rows.Next() {
-		var id int64
-		var bodyPlain string
-		if err := rows.Scan(&id, &bodyPlain); err != nil {
-			continue
-		}
-		if parser.DetectPatch(bodyPlain) {
-			patchIDs = append(patchIDs, id)
-		}
-	}
-	if err := rows.Err(); err != nil {
-		_ = rows.Close() // Safe to ignore close error when returning prior iteration error.
-		return err
-	}
-	if err := rows.Close(); err != nil {
-		return err
-	}
-	if len(patchIDs) == 0 {
-		return nil
-	}
-
-	tx, err := db.Begin()
-	if err != nil {
-		return err
-	}
-	defer tx.Rollback()
-
-	stmt, err := tx.Prepare("UPDATE messages SET is_patch = 1 WHERE id = ?;")
-	if err != nil {
-		return err
-	}
-	defer stmt.Close()
-
-	for _, id := range patchIDs {
-		if _, err := stmt.Exec(id); err != nil {
-			return err
-		}
-	}
-	return tx.Commit()
-}
-
-func reconcileSentReplies(db *sql.DB) error {
-	sentRows, err := db.Query(`
-		SELECT m.in_reply_to
-		FROM messages m
-		JOIN folders f ON m.folder_id = f.id
-		WHERE f.name = ? AND m.in_reply_to IS NOT NULL AND m.in_reply_to != '';
-	`, constants.FolderSent)
-	if err != nil {
-		return err
-	}
-
-	repliedMsgIDs := make(map[string]bool)
-	for sentRows.Next() {
-		var inReplyTo sql.NullString
-		if err := sentRows.Scan(&inReplyTo); err == nil && inReplyTo.String != "" {
-			for _, id := range parser.ExtractMsgIDs(inReplyTo.String) {
-				if id != "" {
-					repliedMsgIDs[id] = true
-				}
-			}
-		}
-	}
-	if err := sentRows.Err(); err != nil {
-		_ = sentRows.Close()
-		return err
-	}
-	if err := sentRows.Close(); err != nil {
-		return err
-	}
-
-	if len(repliedMsgIDs) == 0 {
-		return nil
-	}
-
-	msgRows, err := db.Query(`
-		SELECT m.id, m.message_id, m.imap_uid, m.file_path, m.is_replied, m.flags
-		FROM messages m
-		JOIN folders f ON m.folder_id = f.id
-		WHERE f.name NOT IN (?, ?);
-	`, constants.FolderDrafts, constants.FolderSent)
-	if err != nil {
-		return err
-	}
-
-	type replyUpdate struct {
-		id       int64
-		filePath string
-		flags    string
-	}
-	var updates []replyUpdate
-	mdStore := maildir.NewMaildirStore("")
-
-	for msgRows.Next() {
-		var id int64
-		var msgID string
-		var uid sql.NullInt64
-		var filePath, flags sql.NullString
-		var isRepliedRaw any
-		if err := msgRows.Scan(&id, &msgID, &uid, &filePath, &isRepliedRaw, &flags); err != nil {
-			continue
-		}
-
-		cleanID := parser.CleanMsgID(msgID)
-		if cleanID == "" || !repliedMsgIDs[cleanID] {
-			continue
-		}
-
-		curReplied := toBool(isRepliedRaw)
-		curPath := filePath.String
-		newPath := curPath
-		if curPath != "" && isMaildirFilePath(curPath) && !maildir.IsReplied(curPath) {
-			if updatedPath, flagErr := mdStore.AddFlag(curPath, constants.FlagReplied); flagErr == nil && updatedPath != "" {
-				newPath = updatedPath
-			}
-		}
-
-		newFlags := ensureRepliedFlagToken(flags.String, uid.Valid)
-		if !curReplied || newPath != curPath || newFlags != flags.String {
-			updates = append(updates, replyUpdate{
-				id:       id,
-				filePath: newPath,
-				flags:    newFlags,
-			})
-		}
-	}
-	if err := msgRows.Err(); err != nil {
-		_ = msgRows.Close()
-		return err
-	}
-	if err := msgRows.Close(); err != nil {
-		return err
-	}
-
-	if len(updates) == 0 {
-		return nil
-	}
-
-	tx, err := db.Begin()
-	if err != nil {
-		return err
-	}
-	defer tx.Rollback()
-
-	stmt, err := tx.Prepare("UPDATE messages SET is_replied = 1, file_path = ?, flags = ? WHERE id = ?;")
-	if err != nil {
-		return err
-	}
-	defer stmt.Close()
-
-	for _, u := range updates {
-		if _, err := stmt.Exec(u.filePath, u.flags, u.id); err != nil {
-			return err
-		}
-	}
-
-	if err := tx.Commit(); err != nil {
-		return err
-	}
-	log.Printf("[database] reconciled replied state on %d message(s) from Sent history", len(updates))
-	return nil
-}
-
-// HasRepliedFlagToken reports whether flags contains an IMAP or Maildir replied flag.
-func HasRepliedFlagToken(flags string) bool {
-	return hasRepliedFlagToken(flags)
-}
-
-func hasRepliedFlagToken(flags string) bool {
-	for _, tok := range strings.Fields(flags) {
-		if tok == `\Answered` || tok == "Answered" {
-			return true
-		}
-		if !strings.HasPrefix(tok, `\`) && !strings.HasPrefix(tok, "$") && !strings.EqualFold(tok, "recent") && strings.Contains(tok, "R") {
-			return true
-		}
-	}
-	return false
-}
-
-// EnsureRepliedFlagToken appends the appropriate replied flag token if missing.
-func EnsureRepliedFlagToken(flags string, isIMAP bool) string {
-	return ensureRepliedFlagToken(flags, isIMAP)
-}
-
-func ensureRepliedFlagToken(flags string, isIMAP bool) string {
-	if hasRepliedFlagToken(flags) {
-		return flags
-	}
-	tokens := strings.Fields(flags)
-	if isIMAP {
-		tokens = append(tokens, `\Answered`)
-	} else {
-		tokens = append(tokens, constants.FlagReplied)
-	}
-	return strings.Join(tokens, " ")
-}
-
-// IsMaildirFilePath reports whether filePath looks like a Maildir cur/new file path.
-func IsMaildirFilePath(filePath string) bool {
-	return isMaildirFilePath(filePath)
-}
-
-func isMaildirFilePath(filePath string) bool {
-	return strings.Contains(filePath, ":2,") ||
-		strings.Contains(filePath, "/cur/") ||
-		strings.Contains(filePath, "/new/")
-}
-
 // IsStandardSystemFlagToken reports whether tok is a standard IMAP or Maildir
 // system flag token (e.g. \Seen, Seen, S, R, D, F, P, T, or combinations thereof).
 func IsStandardSystemFlagToken(tok string) bool {
@@ -480,20 +245,6 @@ func isStandardSystemFlagToken(tok string) bool {
 	return true
 }
 
-func sanitizeLocalMessageFlags(currentFlags, filePath string) string {
-	mdFlags := maildir.ExtractFlags(filePath)
-	var out []string
-	if mdFlags != "" {
-		out = append(out, mdFlags)
-	}
-	for _, tok := range strings.Fields(currentFlags) {
-		if !isStandardSystemFlagToken(tok) {
-			out = append(out, tok)
-		}
-	}
-	return strings.Join(out, " ")
-}
-
 func cleanupCompletedPatchSeriesDrafts(db *sql.DB) error {
 	_, err := db.Exec(`
 		DELETE FROM patch_series_drafts
@@ -511,156 +262,6 @@ func cleanupCompletedPatchSeriesDrafts(db *sql.DB) error {
 		   );
 	`, SeriesStatusSent, SeriesItemStatusSent)
 	return err
-}
-
-func sanitizeLocalFolderMessages(db *sql.DB) error {
-	rows, err := db.Query(`
-		SELECT m.id, m.imap_uid, m.file_path, m.is_read, m.is_replied, m.flags
-		FROM messages m
-		JOIN folders f ON m.folder_id = f.id
-		WHERE f.name IN (?, ?, ?, ?, ?, ?, ?);
-	`,
-		constants.FolderB4Imports,
-		constants.FolderDrafts,
-		constants.FolderTODO,
-		constants.FolderSent,
-		constants.FolderAIReviews,
-		constants.FolderTrash,
-		constants.FolderOutbox,
-	)
-	if err != nil {
-		return err
-	}
-
-	type msgSanitizeUpdate struct {
-		id        int64
-		isRead    int
-		isReplied int
-		flags     string
-	}
-	var updates []msgSanitizeUpdate
-
-	for rows.Next() {
-		var id int64
-		var uid sql.NullInt64
-		var filePath, flags sql.NullString
-		var isReadRaw, isRepliedRaw any
-		if err := rows.Scan(&id, &uid, &filePath, &isReadRaw, &isRepliedRaw, &flags); err != nil {
-			continue
-		}
-
-		curRead := toBool(isReadRaw)
-		curReplied := toBool(isRepliedRaw)
-		curFlags := flags.String
-		hadIMAPUID := uid.Valid
-
-		expectedRead := curRead
-		expectedReplied := curReplied
-		expectedFlags := curFlags
-
-		if filePath.String != "" && (hadIMAPUID || isMaildirFilePath(filePath.String)) {
-			expectedRead = maildir.IsRead(filePath.String)
-			expectedReplied = maildir.IsReplied(filePath.String)
-			expectedFlags = sanitizeLocalMessageFlags(curFlags, filePath.String)
-		}
-
-		if hadIMAPUID || expectedRead != curRead || expectedReplied != curReplied || expectedFlags != curFlags {
-			readInt := 0
-			if expectedRead {
-				readInt = 1
-			}
-			repliedInt := 0
-			if expectedReplied {
-				repliedInt = 1
-			}
-			updates = append(updates, msgSanitizeUpdate{
-				id:        id,
-				isRead:    readInt,
-				isReplied: repliedInt,
-				flags:     expectedFlags,
-			})
-		}
-	}
-	if err := rows.Err(); err != nil {
-		_ = rows.Close() // Safe to ignore close error when returning prior iteration error.
-		return err
-	}
-	if err := rows.Close(); err != nil {
-		return err
-	}
-
-	// Check IMAP folders for stale cross-folder local Maildir paths that no longer exist on disk
-	imapRows, err := db.Query(`
-		SELECT m.id, m.file_path
-		FROM messages m
-		JOIN folders f ON m.folder_id = f.id
-		WHERE f.name NOT IN (?, ?, ?, ?, ?, ?, ?)
-		  AND m.imap_uid IS NOT NULL
-		  AND m.file_path != '';
-	`,
-		constants.FolderB4Imports,
-		constants.FolderDrafts,
-		constants.FolderTODO,
-		constants.FolderSent,
-		constants.FolderAIReviews,
-		constants.FolderTrash,
-		constants.FolderOutbox,
-	)
-	if err != nil {
-		return err
-	}
-	var staleFileIDs []int64
-	for imapRows.Next() {
-		var id int64
-		var fp string
-		if err := imapRows.Scan(&id, &fp); err == nil && fp != "" {
-			if _, statErr := os.Stat(fp); os.IsNotExist(statErr) {
-				staleFileIDs = append(staleFileIDs, id)
-			}
-		}
-	}
-	if err := imapRows.Err(); err != nil {
-		_ = imapRows.Close()
-		return err
-	}
-	if err := imapRows.Close(); err != nil {
-		return err
-	}
-
-	if len(updates) == 0 && len(staleFileIDs) == 0 {
-		return nil
-	}
-
-	tx, err := db.Begin()
-	if err != nil {
-		return err
-	}
-	defer tx.Rollback()
-
-	if len(updates) > 0 {
-		stmt, err := tx.Prepare("UPDATE messages SET imap_uid = NULL, is_read = ?, is_replied = ?, flags = ? WHERE id = ?;")
-		if err != nil {
-			return err
-		}
-		defer stmt.Close()
-		for _, u := range updates {
-			if _, err := stmt.Exec(u.isRead, u.isReplied, u.flags, u.id); err != nil {
-				return err
-			}
-		}
-	}
-
-	for _, id := range staleFileIDs {
-		if _, err := tx.Exec("UPDATE messages SET file_path = '' WHERE id = ?;", id); err != nil {
-			return err
-		}
-	}
-
-	if err := tx.Commit(); err != nil {
-		return err
-	}
-	log.Printf("[database] sanitized %d local folder message(s) and %d stale IMAP file path(s)", len(updates), len(staleFileIDs))
-	return nil
 }
 
 func seedKnownAddresses(db *sql.DB) error {
@@ -694,7 +295,7 @@ func seedKnownAddresses(db *sql.DB) error {
 		if err := rows.Scan(&toAddr, &ccAddr); err != nil {
 			continue
 		}
-		addrs := parser.ExtractAddresses(toAddr.String, ccAddr.String)
+		addrs := mailid.ExtractAddresses(toAddr.String, ccAddr.String)
 		for _, a := range addrs {
 			_, _ = stmt.Exec(a.Name, a.Address)
 		}

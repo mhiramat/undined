@@ -10,6 +10,7 @@ import (
 	"testing"
 
 	"undined-go/internal/mcp"
+	"undined-go/internal/storage/mailstore"
 	"undined-go/test/e2e/mocks"
 )
 
@@ -305,11 +306,11 @@ func TestE2E_ReviewQuotingAndSMTPSending(t *testing.T) {
 
 	// 2. Dispatch review response: POST /api/smtp/send
 	sendPayload := map[string]any{
-		"to":           "linux-trace@vger.kernel.org",
-		"subject":      "Re: [PATCH v2 1/2] trace/kprobes: Add support for custom event probes",
-		"body":         "Looks good to me.\n\nAcked-by: Kernel Developer <dev@example.com>\n",
-		"in_reply_to":  "<patch-e2e-1@kernel.org>",
-		"references":   "<patch-e2e-1@kernel.org>",
+		"to":          "linux-trace@vger.kernel.org",
+		"subject":     "Re: [PATCH v2 1/2] trace/kprobes: Add support for custom event probes",
+		"body":        "Looks good to me.\n\nAcked-by: Kernel Developer <dev@example.com>\n",
+		"in_reply_to": "<patch-e2e-1@kernel.org>",
+		"references":  "<patch-e2e-1@kernel.org>",
 	}
 	sendBytes, _ := json.Marshal(sendPayload)
 
@@ -470,11 +471,11 @@ func TestE2E_B4SeriesApply(t *testing.T) {
 	inbox, _ := env.DB.GetOrCreateFolder("INBOX", true)
 	patch1Header := []byte("Message-ID: <series-multi-1@kernel.org>\nSubject: [PATCH 1/2] trace/kprobes: Add support for custom event probes\nFrom: Kernel Developer <dev@example.com>\nDate: Sat, 24 Oct 2026 12:00:00 +0000\n\n")
 	patch2Header := []byte("Message-ID: <series-multi-2@kernel.org>\nSubject: [PATCH 2/2] trace/kprobes: Add self-test for custom event probes\nFrom: Kernel Developer <dev@example.com>\nDate: Sat, 24 Oct 2026 12:00:01 +0000\nIn-Reply-To: <series-multi-1@kernel.org>\nReferences: <series-multi-1@kernel.org>\n\n")
-	_, err := env.DB.InsertHeaderSummary(inbox.ID, 101, patch1Header, false, "")
+	_, err := mailstore.New(env.DB, nil).InsertHeaderSummary(inbox.ID, 101, patch1Header, false, "")
 	if err != nil {
 		t.Fatalf("failed to insert patch 1: %v", err)
 	}
-	id2, err := env.DB.InsertHeaderSummary(inbox.ID, 102, patch2Header, false, "")
+	id2, err := mailstore.New(env.DB, nil).InsertHeaderSummary(inbox.ID, 102, patch2Header, false, "")
 	if err != nil {
 		t.Fatalf("failed to insert patch 2: %v", err)
 	}

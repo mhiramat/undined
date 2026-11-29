@@ -127,6 +127,9 @@ func TestMailStoreNilAndUninitializedGuards(t *testing.T) {
 	if _, _, err := nilStore.StoreAndIndex("INBOX", true, []byte("raw"), ""); err == nil {
 		t.Error("(*Store)(nil).StoreAndIndex() = nil error, want error")
 	}
+	if err := nilStore.ReconcileOnStartup(); err != nil {
+		t.Errorf("(*Store)(nil).ReconcileOnStartup() = %v, want nil", err)
+	}
 
 	uninit := New(&database.Database{}, maildir.NewMaildirStore(t.TempDir()))
 	if _, err := uninit.IndexEmailFile(1, "missing.eml"); err == nil {
@@ -137,5 +140,11 @@ func TestMailStoreNilAndUninitializedGuards(t *testing.T) {
 	}
 	if _, _, err := uninit.StoreAndIndex("INBOX", true, []byte("raw"), ""); err == nil {
 		t.Error("uninit.StoreAndIndex() = nil error, want error")
+	}
+	if err := uninit.ReconcileOnStartup(); err != nil {
+		t.Errorf("uninit.ReconcileOnStartup() = %v, want nil", err)
+	}
+	if hasRepliedFlagToken("Reviewed") {
+		t.Error("hasRepliedFlagToken(\"Reviewed\") = true, want false for non-system tag")
 	}
 }

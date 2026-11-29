@@ -15,6 +15,7 @@ import (
 	"undined-go/internal/constants"
 	"undined-go/internal/events"
 	"undined-go/internal/storage/database"
+	"undined-go/internal/storage/mailstore"
 )
 
 // startSMTPTrap starts a local TCP listener that counts any incoming connection attempts.
@@ -425,7 +426,7 @@ Acked-by: Maintainer <maintainer@kernel.org>
 		if err != nil {
 			t.Fatalf("AddMessage failed: %v", err)
 		}
-		if _, err := db.IndexEmailFile(b4Folder.ID, p); err != nil {
+		if _, err := mailstore.New(db, nil).IndexEmailFile(b4Folder.ID, p); err != nil {
 			t.Fatalf("IndexEmailFile failed: %v", err)
 		}
 	}
@@ -569,7 +570,7 @@ func TestExportThreadMboxStripsLeadingEnvelopeFromForGitAm(t *testing.T) {
 		if addErr != nil {
 			t.Fatalf("AddMessage failed: %v", addErr)
 		}
-		if _, idxErr := db.IndexEmailFile(todoFolder.ID, p); idxErr != nil {
+		if _, idxErr := mailstore.New(db, nil).IndexEmailFile(todoFolder.ID, p); idxErr != nil {
 			t.Fatalf("IndexEmailFile failed: %v", idxErr)
 		}
 	}

@@ -25,6 +25,7 @@ import (
 	"undined-go/internal/smtp"
 	"undined-go/internal/storage/database"
 	"undined-go/internal/storage/maildir"
+	"undined-go/internal/storage/mailstore"
 )
 
 func setupTestAPIServer(t *testing.T) (*Server, *database.Database, string, string) {
@@ -410,7 +411,7 @@ func TestFolderAndMessageEndpoints(t *testing.T) {
 
 	emlPath := filepath.Join(tmpDir, "msg.eml")
 	_ = os.WriteFile(emlPath, testEml, 0644)
-	msgID, err := db.IndexEmailFile(folder.ID, emlPath)
+	msgID, err := mailstore.New(db, nil).IndexEmailFile(folder.ID, emlPath)
 	if err != nil {
 		t.Fatalf("Failed to index message: %v", err)
 	}
@@ -611,8 +612,8 @@ func TestFolderSyncAndThreadedMessagesEndpoints(t *testing.T) {
 	}
 
 	// 4. Test GET /api/messages with threading and tag resolution
-	m1ID, _ := db.InsertHeaderSummary(folder.ID, 1, []byte("Message-ID: <root-msg@kernel.org>\r\nSubject: Test Subject\r\nDate: Mon, 12 Oct 2026 10:00:00 +0000\r\n\r\n"), true, "$cl_1")
-	m2ID, _ := db.InsertHeaderSummary(folder.ID, 2, []byte("Message-ID: <reply-msg@kernel.org>\r\nIn-Reply-To: <root-msg@kernel.org>\r\nSubject: Re: Test Subject\r\nDate: Mon, 12 Oct 2026 11:00:00 +0000\r\n\r\n"), false, "")
+	m1ID, _ := mailstore.New(db, nil).InsertHeaderSummary(folder.ID, 1, []byte("Message-ID: <root-msg@kernel.org>\r\nSubject: Test Subject\r\nDate: Mon, 12 Oct 2026 10:00:00 +0000\r\n\r\n"), true, "$cl_1")
+	m2ID, _ := mailstore.New(db, nil).InsertHeaderSummary(folder.ID, 2, []byte("Message-ID: <reply-msg@kernel.org>\r\nIn-Reply-To: <root-msg@kernel.org>\r\nSubject: Re: Test Subject\r\nDate: Mon, 12 Oct 2026 11:00:00 +0000\r\n\r\n"), false, "")
 
 	if m1ID == 0 || m2ID == 0 {
 		t.Fatalf("failed inserting test headers")
@@ -730,7 +731,7 @@ func TestAPIConsistencyAndReturnValues(t *testing.T) {
 	// 3. Setup a message in inbox
 	f, _ := db.GetOrCreateFolder("INBOX", true)
 	msgFile, _ := store.AddMessage("INBOX", []byte("Subject: Test Patch\r\nMessage-ID: <patch-1@kernel.org>\r\nFrom: Alice <alice@example.com>\r\nDate: Mon, 12 Oct 2026 10:00:00 +0000\r\n\r\n--- a/file.c\n+++ b/file.c\n@@ -1,1 +1,1 @@\n-old\n+new\n"), "")
-	msgID, _ := db.IndexEmailFile(f.ID, msgFile)
+	msgID, _ := mailstore.New(db, nil).IndexEmailFile(f.ID, msgFile)
 
 	// Test POST /api/messages/{id}/read with {"is_read": true}
 	req, _ = http.NewRequest("POST", fmt.Sprintf("%s/api/messages/%d/read", ts.URL, msgID), strings.NewReader(`{"is_read": true}`))
@@ -806,7 +807,7 @@ func TestAIReviewMessageDetailAndLinks(t *testing.T) {
 		t.Fatalf("failed creating b4 folder: %v", err)
 	}
 
-	origID, err := db.InsertHeaderSummary(
+	origID, err := mailstore.New(db, nil).InsertHeaderSummary(
 		b4Folder.ID,
 		501,
 		[]byte("Message-ID: <reviewed-patch@kernel.org>\r\nSubject: [PATCH] mm: fix slab memory leak\r\nFrom: Dev <dev@kernel.org>\r\nDate: Sat, 17 Oct 2026 10:00:00 +0000\r\n\r\n"),
@@ -823,7 +824,7 @@ func TestAIReviewMessageDetailAndLinks(t *testing.T) {
 		t.Fatalf("failed creating AI-reviews folder: %v", err)
 	}
 
-	aiReviewID, err := db.InsertHeaderSummary(
+	aiReviewID, err := mailstore.New(db, nil).InsertHeaderSummary(
 		aiFolder.ID,
 		0,
 		[]byte("From: AI review\r\nSubject: AI review: [PATCH] mm: fix slab memory leak\r\nDate: Sat, 17 Oct 2026 10:05:00 +0000\r\nIn-Reply-To: <reviewed-patch@kernel.org>\r\nReferences: <reviewed-patch@kernel.org>\r\n\r\n"),
@@ -1159,7 +1160,7 @@ func TestAPIIMAPFlagAndTagSync(t *testing.T) {
 		"From: Kernel Developer <dev@example.com>\r\n" +
 		"Subject: [PATCH] test imap flag sync\r\n\r\n")
 
-	msgID, err := db.InsertHeaderSummary(folder.ID, 777, headers, false, "")
+	msgID, err := mailstore.New(db, nil).InsertHeaderSummary(folder.ID, 777, headers, false, "")
 	if err != nil {
 		t.Fatalf("failed to insert header summary: %v", err)
 	}
@@ -1318,7 +1319,7 @@ func TestGetMessageRawHeader(t *testing.T) {
 
 	emlPath := filepath.Join(tmpDir, "msg_headers.eml")
 	_ = os.WriteFile(emlPath, testEml, 0644)
-	msgID, err := db.IndexEmailFile(folder.ID, emlPath)
+	msgID, err := mailstore.New(db, nil).IndexEmailFile(folder.ID, emlPath)
 	if err != nil {
 		t.Fatalf("Failed to index message: %v", err)
 	}
@@ -1550,7 +1551,7 @@ Test log content output=0A
 		t.Fatalf("Failed to save message: %v", err)
 	}
 
-	msgID, err := db.IndexEmailFile(folder.ID, filePath)
+	msgID, err := mailstore.New(db, nil).IndexEmailFile(folder.ID, filePath)
 	if err != nil {
 		t.Fatalf("Failed to index message: %v", err)
 	}
@@ -1820,7 +1821,7 @@ func TestComposerDraftSaveAndCommentDeleteErrorPropagation(t *testing.T) {
 	if err != nil {
 		t.Fatalf("failed creating folder: %v", err)
 	}
-	msgID, err := db.InsertHeaderSummary(inbox.ID, 999, []byte("Message-ID: <cmt-test@kernel.org>\r\nSubject: Test\r\n\r\n"), true, "")
+	msgID, err := mailstore.New(db, nil).InsertHeaderSummary(inbox.ID, 999, []byte("Message-ID: <cmt-test@kernel.org>\r\nSubject: Test\r\n\r\n"), true, "")
 	if err != nil {
 		t.Fatalf("failed creating test message: %v", err)
 	}
@@ -1919,7 +1920,7 @@ func TestAPIEventsStream(t *testing.T) {
 		t.Fatalf("failed to get INBOX: %v", err)
 	}
 	rawMsg := []byte("From: dev@example.com\nTo: dev@example.com\nSubject: SSE Test\nMessage-ID: <sse-test@kernel.org>\nDate: Thu, 29 Oct 2026 12:00:00 +0000\n\nBody")
-	msgID, err := db.InsertHeaderSummary(folder.ID, 501, rawMsg[:100], false, "")
+	msgID, err := mailstore.New(db, nil).InsertHeaderSummary(folder.ID, 501, rawMsg[:100], false, "")
 	if err != nil {
 		t.Fatalf("failed inserting header summary: %v", err)
 	}
@@ -2032,7 +2033,7 @@ func TestTranslateMessageAPI_SuccessAndServerOffline(t *testing.T) {
 	if err != nil {
 		t.Fatalf("AddMessage failed: %v", err)
 	}
-	msgID, err := db.IndexEmailFile(f.ID, msgFile)
+	msgID, err := mailstore.New(db, nil).IndexEmailFile(f.ID, msgFile)
 	if err != nil {
 		t.Fatalf("IndexEmailFile failed: %v", err)
 	}
@@ -2198,7 +2199,7 @@ func TestSMTPSendMarksAllFolderCopiesReplied(t *testing.T) {
 	if err != nil {
 		t.Fatalf("AddMessage(INBOX) failed: %v", err)
 	}
-	inboxMsgID, err := db.IndexEmailFile(inboxFolder.ID, inboxPath)
+	inboxMsgID, err := mailstore.New(db, nil).IndexEmailFile(inboxFolder.ID, inboxPath)
 	if err != nil {
 		t.Fatalf("IndexEmailFile(INBOX) failed: %v", err)
 	}
@@ -2207,7 +2208,7 @@ func TestSMTPSendMarksAllFolderCopiesReplied(t *testing.T) {
 	if err != nil {
 		t.Fatalf("AddMessage(b4-imports) failed: %v", err)
 	}
-	b4MsgID, err := db.IndexEmailFile(b4Folder.ID, b4Path)
+	b4MsgID, err := mailstore.New(db, nil).IndexEmailFile(b4Folder.ID, b4Path)
 	if err != nil {
 		t.Fatalf("IndexEmailFile(b4-imports) failed: %v", err)
 	}
@@ -2224,7 +2225,7 @@ func TestSMTPSendMarksAllFolderCopiesReplied(t *testing.T) {
 	if err != nil {
 		t.Fatalf("AddMessage(Drafts) failed: %v", err)
 	}
-	draftDBID, err := db.IndexEmailFile(draftsFolder.ID, draftPath)
+	draftDBID, err := mailstore.New(db, nil).IndexEmailFile(draftsFolder.ID, draftPath)
 	if err != nil {
 		t.Fatalf("IndexEmailFile(Drafts) failed: %v", err)
 	}
@@ -2303,7 +2304,7 @@ func TestMultiTagToggleCrossFolderSyncAndPrioritySort(t *testing.T) {
 	if err != nil {
 		t.Fatalf("AddMessage(INBOX) failed: %v", err)
 	}
-	inboxID1, err := db.IndexEmailFile(inboxFolder.ID, inboxFile1)
+	inboxID1, err := mailstore.New(db, nil).IndexEmailFile(inboxFolder.ID, inboxFile1)
 	if err != nil {
 		t.Fatalf("IndexEmailFile(INBOX) failed: %v", err)
 	}
@@ -2312,7 +2313,7 @@ func TestMultiTagToggleCrossFolderSyncAndPrioritySort(t *testing.T) {
 	if err != nil {
 		t.Fatalf("AddMessage(TODO 1) failed: %v", err)
 	}
-	todoID1, err := db.IndexEmailFile(todoFolder.ID, todoFile1)
+	todoID1, err := mailstore.New(db, nil).IndexEmailFile(todoFolder.ID, todoFile1)
 	if err != nil {
 		t.Fatalf("IndexEmailFile(TODO 1) failed: %v", err)
 	}
@@ -2321,7 +2322,7 @@ func TestMultiTagToggleCrossFolderSyncAndPrioritySort(t *testing.T) {
 	if err != nil {
 		t.Fatalf("AddMessage(TODO 2) failed: %v", err)
 	}
-	todoID2, err := db.IndexEmailFile(todoFolder.ID, todoFile2)
+	todoID2, err := mailstore.New(db, nil).IndexEmailFile(todoFolder.ID, todoFile2)
 	if err != nil {
 		t.Fatalf("IndexEmailFile(TODO 2) failed: %v", err)
 	}
@@ -2330,7 +2331,7 @@ func TestMultiTagToggleCrossFolderSyncAndPrioritySort(t *testing.T) {
 	if err != nil {
 		t.Fatalf("AddMessage(TODO 3) failed: %v", err)
 	}
-	todoID3, err := db.IndexEmailFile(todoFolder.ID, todoFile3)
+	todoID3, err := mailstore.New(db, nil).IndexEmailFile(todoFolder.ID, todoFile3)
 	if err != nil {
 		t.Fatalf("IndexEmailFile(TODO 3) failed: %v", err)
 	}

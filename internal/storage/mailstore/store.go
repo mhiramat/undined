@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log"
 	"os"
+	"strings"
 
 	"undined-go/internal/constants"
 	"undined-go/internal/mailid"
@@ -13,6 +14,37 @@ import (
 	"undined-go/internal/storage/maildir"
 	"undined-go/internal/storage/parser"
 )
+
+func hasRepliedFlagToken(flags string) bool {
+	for _, tok := range strings.Fields(flags) {
+		if tok == `\Answered` || tok == "Answered" {
+			return true
+		}
+		if !strings.EqualFold(tok, "recent") && database.IsStandardSystemFlagToken(tok) && strings.Contains(tok, "R") {
+			return true
+		}
+	}
+	return false
+}
+
+func ensureRepliedFlagToken(flags string, isIMAP bool) string {
+	if hasRepliedFlagToken(flags) {
+		return flags
+	}
+	tokens := strings.Fields(flags)
+	if isIMAP {
+		tokens = append(tokens, `\Answered`)
+	} else {
+		tokens = append(tokens, constants.FlagReplied)
+	}
+	return strings.Join(tokens, " ")
+}
+
+func isMaildirFilePath(filePath string) bool {
+	return strings.Contains(filePath, ":2,") ||
+		strings.Contains(filePath, "/cur/") ||
+		strings.Contains(filePath, "/new/")
+}
 
 // Store coordinates Maildir storage, email parsing, and SQLite indexing.
 type Store struct {
@@ -59,7 +91,7 @@ func (s *Store) indexEmailFile(folderID int64, filePath string, imapUID ...uint3
 	}
 	if !isReplied && s.DB.HasRepliedEvidence(msgID) {
 		isReplied = true
-		if database.IsMaildirFilePath(filePath) {
+		if isMaildirFilePath(filePath) {
 			mdStore := s.Maildir
 			if mdStore == nil {
 				mdStore = maildir.NewMaildirStore("")
@@ -123,10 +155,10 @@ func (s *Store) InsertHeaderSummary(folderID int64, imapUID uint32, headersBytes
 		msgID = fmt.Sprintf("gen-imap-%d-%d", folderID, imapUID)
 	}
 
-	isReplied := database.HasRepliedFlagToken(flags)
+	isReplied := hasRepliedFlagToken(flags)
 	if !isReplied && s.DB.HasRepliedEvidence(msgID) {
 		isReplied = true
-		flags = database.EnsureRepliedFlagToken(flags, imapUID > 0)
+		flags = ensureRepliedFlagToken(flags, imapUID > 0)
 	}
 	flags = s.DB.InheritCustomTags(msgID, flags)
 
