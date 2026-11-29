@@ -248,6 +248,27 @@ test("SeriesWorkspace shows spinning hourglass and disables controls while sendi
     store.selectFolder(2);
     store.selectSeries("ser_send_001");
 
+    const summarySlots = new Map();
+    const summaryContainer = {
+      innerHTML: "",
+      querySelector(sel) {
+        if (!summarySlots.has(sel)) {
+          summarySlots.set(sel, {
+            innerHTML: "",
+            addEventListener() {},
+            querySelector() {
+              return null;
+            },
+            querySelectorAll() {
+              return [];
+            },
+          });
+        }
+        return summarySlots.get(sel);
+      },
+    };
+    renderSummaryPane(summaryContainer);
+
     const container = createWorkspaceContainer();
     const stateRef = {};
     await renderSeriesWorkspace(container, "ser_send_001", stateRef);
@@ -301,15 +322,31 @@ test("SeriesWorkspace shows spinning hourglass and disables controls while sendi
     assert.equal(isButtonDisabledInHtml(container.innerHTML, "btn-series-pause"), true);
     assert.equal(container.innerHTML.includes("Pausing…"), true);
 
-    // Final series-level sent event clears busy state
+    // Final series-level sent event removes completed series from Drafts and clears busy/selection state
     store.updateSeriesProgress({
       series_id: "ser_send_001",
       status: "sent",
       sent_count: 2,
       total_count: 2,
     });
-    assert.equal(store.getState().seriesList[0].status, "sent");
+    assert.equal(store.getState().seriesList.length, 0);
+    assert.equal(store.getState().selectedSeriesId, null);
     assert.equal(store.isAnySeriesSending(), false);
+    assert.equal(summaryContainer.querySelector(".summary-table-container").innerHTML.includes("ser_send_001"), false);
+
+    // Defensive: setSeriesList must exclude any sent series from Drafts
+    store.setSeriesList([
+      {
+        series_id: "ser_sent_hidden",
+        series_key: "topic/done:v1",
+        version: 1,
+        to_addrs: ["dev@example.com"],
+        status: "sent",
+        items: [{ seq_index: 0, draft_msg_id: "999", subject: "[PATCH 0/1] done", status: "sent" }],
+      },
+    ]);
+    assert.equal(store.getState().seriesList.length, 0);
+    assert.equal(summaryContainer.querySelector(".summary-table-container").innerHTML.includes("ser_sent_hidden"), false);
   } finally {
     globalThis.fetch = origFetch;
     store.setSeriesBusy("ser_send_001", false);

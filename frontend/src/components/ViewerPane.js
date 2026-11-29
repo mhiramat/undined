@@ -1755,6 +1755,9 @@ export function renderViewerPane(container) {
       return;
     }
     if (event === EVENT_SERIES_PROGRESS_UPDATED) {
+      if (payload?.seq_index == null && payload?.status === "sent") {
+        return;
+      }
       const activeSid = store.getState().selectedSeriesId;
       if (activeSid && payload?.series_id === activeSid) {
         renderSeriesWorkspace(container, activeSid, seriesWorkspaceState);

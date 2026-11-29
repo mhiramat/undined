@@ -1144,7 +1144,9 @@ class UndineDStore {
   }
 
   setSeriesList(list) {
-    this.state.seriesList = Array.isArray(list) ? list : [];
+    this.state.seriesList = Array.isArray(list)
+      ? list.filter((s) => s && s.status !== "sent")
+      : [];
     this.notify(EVENT_SERIES_LIST_UPDATED, this.state.seriesList);
   }
 
@@ -1188,14 +1190,27 @@ class UndineDStore {
   updateSeriesProgress(progress) {
     if (!progress || !progress.series_id) return;
     this.state.seriesProgress[progress.series_id] = progress;
+    const isSeriesCompleted = progress.seq_index == null && progress.status === "sent";
     const isTerminal =
       progress.status === "failed" ||
       progress.status === "paused" ||
-      (progress.seq_index == null && progress.status === "sent");
+      isSeriesCompleted;
     if (isTerminal) {
       this.state.seriesBusyIds.delete(progress.series_id);
     } else if (progress.status === "sending" || progress.seq_index != null) {
       this.state.seriesBusyIds.add(progress.series_id);
+    }
+    if (isSeriesCompleted) {
+      const prevLen = this.state.seriesList.length;
+      this.state.seriesList = this.state.seriesList.filter((s) => s && s.series_id !== progress.series_id);
+      if (this.state.seriesList.length !== prevLen) {
+        this.notify(EVENT_SERIES_LIST_UPDATED, this.state.seriesList);
+      }
+      if (this.state.selectedSeriesId === progress.series_id) {
+        this.selectSeries(null);
+      }
+      this.notify(EVENT_SERIES_PROGRESS_UPDATED, progress);
+      return;
     }
     const item = this.state.seriesList.find((s) => s.series_id === progress.series_id);
     if (item && progress.status) {

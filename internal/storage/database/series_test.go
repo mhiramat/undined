@@ -159,3 +159,158 @@ func TestPatchSeriesDraftCRUD(t *testing.T) {
 		t.Errorf("expected ON DELETE CASCADE to remove items, found %d", remainingItems)
 	}
 }
+
+func TestCompletedPatchSeriesDraftsExcludedAndPurgedOnStartup(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "series_cleanup.db")
+	db, err := NewDatabase(dbPath)
+	if err != nil {
+		t.Fatalf("NewDatabase failed: %v", err)
+	}
+	t.Cleanup(func() {
+		// Safe to ignore on double-close after explicit Close below.
+		_ = db.Close()
+	})
+
+	sentSeries := &PatchSeriesDraft{
+		SeriesID:  "ser_sent_legacy",
+		SeriesKey: "topic/sent:v1",
+		ToAddrs:   []string{"dev@example.com"},
+		CcAddrs:   []string{},
+		Status:    SeriesStatusSent,
+	}
+	sentItems := []*PatchSeriesItem{
+		{
+			SeriesID:     sentSeries.SeriesID,
+			SeqIndex:     0,
+			DraftMsgID:   "901",
+			RFCMessageID: "<sent0@example.com>",
+			Subject:      "[PATCH 0/1] sent cover",
+			Status:       SeriesItemStatusSent,
+		},
+	}
+	if err := db.CreatePatchSeriesDraft(sentSeries, sentItems); err != nil {
+		t.Fatalf("CreatePatchSeriesDraft(sent) failed: %v", err)
+	}
+
+	// Simulate a crash after sending all items before updating the series row status.
+	sendingAllSentSeries := &PatchSeriesDraft{
+		SeriesID:  "ser_sending_all_sent",
+		SeriesKey: "topic/crashed:v1",
+		ToAddrs:   []string{"dev@example.com"},
+		CcAddrs:   []string{},
+		Status:    SeriesStatusSending,
+	}
+	sendingAllSentItems := []*PatchSeriesItem{
+		{
+			SeriesID:     sendingAllSentSeries.SeriesID,
+			SeqIndex:     0,
+			DraftMsgID:   "902",
+			RFCMessageID: "<crash0@example.com>",
+			Subject:      "[PATCH 0/1] crashed cover",
+			Status:       SeriesItemStatusSent,
+		},
+	}
+	if err := db.CreatePatchSeriesDraft(sendingAllSentSeries, sendingAllSentItems); err != nil {
+		t.Fatalf("CreatePatchSeriesDraft(sendingAllSent) failed: %v", err)
+	}
+
+	// Partially sent series (mix of sent and draft items) must be preserved for Resume.
+	partialSeries := &PatchSeriesDraft{
+		SeriesID:  "ser_partial_paused",
+		SeriesKey: "topic/partial:v1",
+		ToAddrs:   []string{"dev@example.com"},
+		CcAddrs:   []string{},
+		Status:    SeriesStatusPaused,
+	}
+	partialItems := []*PatchSeriesItem{
+		{
+			SeriesID:     partialSeries.SeriesID,
+			SeqIndex:     0,
+			DraftMsgID:   "903",
+			RFCMessageID: "<partial0@example.com>",
+			Subject:      "[PATCH 0/1] partial cover",
+			Status:       SeriesItemStatusSent,
+		},
+		{
+			SeriesID:     partialSeries.SeriesID,
+			SeqIndex:     1,
+			DraftMsgID:   "904",
+			RFCMessageID: "<partial1@example.com>",
+			Subject:      "[PATCH 1/1] partial patch",
+			Status:       SeriesItemStatusDraft,
+		},
+	}
+	if err := db.CreatePatchSeriesDraft(partialSeries, partialItems); err != nil {
+		t.Fatalf("CreatePatchSeriesDraft(partial) failed: %v", err)
+	}
+
+	draftSeries := &PatchSeriesDraft{
+		SeriesID:  "ser_active_draft",
+		SeriesKey: "topic/active:v1",
+		ToAddrs:   []string{"dev@example.com"},
+		CcAddrs:   []string{},
+		Status:    SeriesStatusDraft,
+	}
+	draftItems := []*PatchSeriesItem{
+		{
+			SeriesID:     draftSeries.SeriesID,
+			SeqIndex:     0,
+			DraftMsgID:   "905",
+			RFCMessageID: "<draft0@example.com>",
+			Subject:      "[PATCH 0/1] active cover",
+			Status:       SeriesItemStatusDraft,
+		},
+	}
+	if err := db.CreatePatchSeriesDraft(draftSeries, draftItems); err != nil {
+		t.Fatalf("CreatePatchSeriesDraft(draft) failed: %v", err)
+	}
+
+	// ListPatchSeriesDrafts must exclude status='sent' entries immediately.
+	listed, err := db.ListPatchSeriesDrafts()
+	if err != nil {
+		t.Fatalf("ListPatchSeriesDrafts failed: %v", err)
+	}
+	for _, s := range listed {
+		if s.SeriesID == sentSeries.SeriesID {
+			t.Errorf("ListPatchSeriesDrafts() included completed series %q, want excluded", sentSeries.SeriesID)
+		}
+	}
+	if len(listed) != 3 {
+		t.Fatalf("len(ListPatchSeriesDrafts()) = %d, want 3", len(listed))
+	}
+
+	if err := db.Close(); err != nil {
+		t.Fatalf("db.Close failed: %v", err)
+	}
+
+	// Reopening the database runs startup cleanup and purges both status='sent' and all-items-sent series.
+	db2, err := NewDatabase(dbPath)
+	if err != nil {
+		t.Fatalf("reopen NewDatabase failed: %v", err)
+	}
+	defer db2.Close()
+
+	for _, purgedID := range []string{sentSeries.SeriesID, sendingAllSentSeries.SeriesID} {
+		got, err := db2.GetPatchSeriesDraft(purgedID)
+		if err != nil {
+			t.Fatalf("GetPatchSeriesDraft(%q) after reopen failed: %v", purgedID, err)
+		}
+		if got != nil {
+			t.Errorf("GetPatchSeriesDraft(%q) = %+v, want nil", purgedID, got)
+		}
+		var itemCount int
+		if err := db2.DB.QueryRow("SELECT COUNT(*) FROM patch_series_items WHERE series_id = ?;", purgedID).Scan(&itemCount); err != nil {
+			t.Fatalf("count patch_series_items(%q) failed: %v", purgedID, err)
+		}
+		if itemCount != 0 {
+			t.Errorf("patch_series_items count for %q = %d, want 0", purgedID, itemCount)
+		}
+	}
+
+	for _, keptID := range []string{partialSeries.SeriesID, draftSeries.SeriesID} {
+		got, err := db2.GetPatchSeriesDraft(keptID)
+		if err != nil || got == nil {
+			t.Fatalf("GetPatchSeriesDraft(%q) = (%+v, %v), want non-nil draft and nil error", keptID, got, err)
+		}
+	}
+}

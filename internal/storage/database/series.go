@@ -298,15 +298,16 @@ func (d *Database) GetPatchSeriesDraftByKey(seriesKey string) (*PatchSeriesDraft
 	return series, nil
 }
 
-// ListPatchSeriesDrafts returns all patch series drafts ordered by updated_at descending.
+// ListPatchSeriesDrafts returns all unsent/in-progress patch series drafts ordered by updated_at descending.
 func (d *Database) ListPatchSeriesDrafts() ([]*PatchSeriesDraft, error) {
 	rows, err := d.DB.Query(`
 		SELECT series_id, series_key, branch, version, base_commit,
 		       to_addrs, cc_addrs, in_reply_to, status, send_delay_sec,
 		       created_at, updated_at
 		FROM patch_series_drafts
+		WHERE status != ?
 		ORDER BY updated_at DESC;
-	`)
+	`, SeriesStatusSent)
 	if err != nil {
 		return nil, fmt.Errorf("list patch_series_drafts: %w", err)
 	}

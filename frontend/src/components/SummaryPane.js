@@ -478,7 +478,7 @@ export function renderSummaryPane(container) {
     const activeSeriesRows = [];
     if (isDraft && Array.isArray(seriesList) && seriesList.length > 0) {
       for (const ser of seriesList) {
-        if (!ser) continue;
+        if (!ser || ser.status === "sent") continue;
         const items = Array.isArray(ser.items) ? ser.items : [];
         for (const it of items) {
           if (it?.draft_msg_id != null) {

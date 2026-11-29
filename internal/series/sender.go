@@ -346,21 +346,43 @@ func extractBodyFromRawEmail(raw string) string {
 	return normalized
 }
 
+func readMessageBody(msg *database.Message) string {
+	if msg.FilePath != "" {
+		if rawBytes, err := os.ReadFile(msg.FilePath); err == nil {
+			return extractBodyFromRawEmail(string(rawBytes))
+		}
+	}
+	return msg.BodyPlain
+}
+
 func (m *Manager) loadDraftMessage(item *database.PatchSeriesItem) (*database.Message, string) {
 	if item == nil || m.DB == nil {
 		return nil, ""
 	}
-	if idVal, err := strconv.ParseInt(item.DraftMsgID, 10, 64); err == nil {
-		if msg, err := m.DB.GetMessageByID(idVal); err == nil && msg != nil {
-			if msg.FilePath != "" {
-				if rawBytes, readErr := os.ReadFile(msg.FilePath); readErr == nil {
-					return msg, extractBodyFromRawEmail(string(rawBytes))
-				}
-			}
-			return msg, msg.BodyPlain
-		}
+	idVal, err := strconv.ParseInt(item.DraftMsgID, 10, 64)
+	if err != nil {
+		return nil, ""
 	}
-	return nil, ""
+	msg, err := m.DB.GetMessageByID(idVal)
+	if err != nil || msg == nil {
+		return nil, ""
+	}
+	return msg, readMessageBody(msg)
+}
+
+func (m *Manager) loadItemMessageForDisplay(item *database.PatchSeriesItem) (*database.Message, string) {
+	msg, body := m.loadDraftMessage(item)
+	if msg != nil || item == nil || m.DB == nil {
+		return msg, body
+	}
+	if item.Status != database.SeriesItemStatusSent || item.RFCMessageID == "" {
+		return nil, ""
+	}
+	sentMsg, err := m.DB.GetMessageByMsgID(item.RFCMessageID)
+	if err != nil || sentMsg == nil {
+		return nil, ""
+	}
+	return sentMsg, readMessageBody(sentMsg)
 }
 
 // LoadDetail loads full series metadata, item bodies, recipients, and validation warnings.
@@ -386,7 +408,7 @@ func (m *Manager) LoadDetail(seriesID string) (*Detail, error) {
 		allTo = mergeUniqueAddrs(allTo, item.ExtraTo)
 		allCc = mergeUniqueAddrs(allCc, item.ExtraCc)
 
-		msg, body := m.loadDraftMessage(item)
+		msg, body := m.loadItemMessageForDisplay(item)
 		fp := ""
 		if msg != nil {
 			fp = msg.FilePath
@@ -952,13 +974,24 @@ func (m *Manager) runSequentialSend(ctx context.Context, seriesID string) {
 		}
 	}
 
-	if err := m.DB.UpdatePatchSeriesStatus(seriesID, database.SeriesStatusSent); err != nil {
-		log.Printf("[series] failed to mark series %s sent: %v", seriesID, err)
+	removedFromDrafts := true
+	if err := m.DB.DeletePatchSeriesDraft(seriesID); err != nil {
+		log.Printf("[series] failed to remove completed series draft %s from Drafts: %v", seriesID, err)
+		if stErr := m.DB.UpdatePatchSeriesStatus(seriesID, database.SeriesStatusSent); stErr != nil {
+			log.Printf("[series] failed to mark series %s sent: %v", seriesID, stErr)
+			removedFromDrafts = false
+		}
 	}
 	m.publishEvent("series_send_progress", map[string]any{
 		"series_id":   seriesID,
 		"status":      database.SeriesStatusSent,
 		"sent_count":  sentCount,
 		"total_count": totalCount,
+	})
+	m.publishEvent("series_draft_updated", map[string]any{
+		"series_id":  seriesID,
+		"series_key": series.SeriesKey,
+		"status":     database.SeriesStatusSent,
+		"deleted":    removedFromDrafts,
 	})
 }

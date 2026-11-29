@@ -384,6 +384,9 @@ export class NotificationChannel {
         }
         if (data?.deleted && this.store.getState().selectedSeriesId === data.series_id) {
           this.store.selectSeries(null);
+          if (typeof window !== "undefined" && window.location?.hash?.startsWith("#series/")) {
+            window.history?.replaceState?.(null, "", window.location.pathname + window.location.search);
+          }
         }
       } catch (_) {}
       fetchSeriesList()
@@ -399,8 +402,11 @@ export class NotificationChannel {
         this.store.updateSeriesProgress(data);
         if (data.seq_index === undefined && data.status === "sent") {
           showToast(`Series sent (${data.sent_count}/${data.total_count})!`, "success");
+          if (typeof window !== "undefined" && window.location?.hash === `#series/${encodeURIComponent(data.series_id)}`) {
+            window.history?.replaceState?.(null, "", window.location.pathname + window.location.search);
+          }
           fetchSeriesList().then((list) => this.store.setSeriesList(list)).catch(() => {});
-          this.debouncedSyncFolders("Drafts");
+          this.debouncedSyncFolders();
         } else if (data.status === "failed") {
           showToast(`Series send failed at item ${data.seq_index}: ${data.error_message || "SMTP error"}`, "error");
           fetchSeriesList().then((list) => this.store.setSeriesList(list)).catch(() => {});

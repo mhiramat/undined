@@ -267,6 +267,18 @@ func TestSequentialSendFailureAndDuplicateFreeResume(t *testing.T) {
 		t.Fatalf("sent count after failure = %d, want 2", len(mockSMTP.getMessages()))
 	}
 
+	// While partially sent/failed, LoadDetail must still load bodies of already-sent items from Sent.
+	partialDetail, err := mgr.LoadDetail(seriesID)
+	if err != nil || partialDetail == nil {
+		t.Fatalf("LoadDetail(%q) = (%+v, %v), want non-nil detail and nil error", seriesID, partialDetail, err)
+	}
+	if len(partialDetail.Items) < 2 {
+		t.Fatalf("len(LoadDetail(%q).Items) = %d, want >= 2", seriesID, len(partialDetail.Items))
+	}
+	if strings.TrimSpace(partialDetail.Items[0].Body) == "" || strings.TrimSpace(partialDetail.Items[1].Body) == "" {
+		t.Errorf("LoadDetail(%q) sent item bodies = (%q, %q), want non-empty", seriesID, partialDetail.Items[0].Body, partialDetail.Items[1].Body)
+	}
+
 	// Resume with mock SMTP healthy: only items 2 and 3 must be transmitted (total 4, zero duplicates).
 	mockSMTP.setFailOnNumber(0)
 	if err := mgr.StartSend(seriesID); err != nil {
@@ -274,17 +286,42 @@ func TestSequentialSendFailureAndDuplicateFreeResume(t *testing.T) {
 	}
 	mgr.Wait()
 
+	// Once all items are sent, the completed series draft must be removed from Drafts.
 	finalSeries, err := db.GetPatchSeriesDraft(seriesID)
-	if err != nil || finalSeries == nil {
-		t.Fatalf("GetPatchSeriesDraft after resume: %v", err)
+	if err != nil {
+		t.Fatalf("GetPatchSeriesDraft(%q) failed: %v", seriesID, err)
 	}
-	if finalSeries.Status != database.SeriesStatusSent {
-		t.Errorf("final series status = %q, want %q", finalSeries.Status, database.SeriesStatusSent)
+	if finalSeries != nil {
+		t.Errorf("GetPatchSeriesDraft(%q) = %+v, want nil", seriesID, finalSeries)
 	}
-	for i, it := range finalSeries.Items {
-		if it.Status != database.SeriesItemStatusSent {
-			t.Errorf("item[%d].Status = %q, want sent", i, it.Status)
-		}
+	remainingSeries, err := db.ListPatchSeriesDrafts()
+	if err != nil {
+		t.Fatalf("ListPatchSeriesDrafts after resume failed: %v", err)
+	}
+	if len(remainingSeries) != 0 {
+		t.Errorf("remaining series drafts = %d, want 0", len(remainingSeries))
+	}
+	draftFolder, err := db.GetOrCreateFolder(constants.FolderDrafts, false)
+	if err != nil {
+		t.Fatalf("GetOrCreateFolder(Drafts) failed: %v", err)
+	}
+	draftMsgs, err := db.ListMessages(&draftFolder.ID, 100, 0)
+	if err != nil {
+		t.Fatalf("ListMessages(Drafts) failed: %v", err)
+	}
+	if len(draftMsgs) != 0 {
+		t.Errorf("remaining Drafts messages = %d, want 0", len(draftMsgs))
+	}
+	sentFolder, err := db.GetOrCreateFolder(constants.FolderSent, false)
+	if err != nil {
+		t.Fatalf("GetOrCreateFolder(Sent) failed: %v", err)
+	}
+	sentFolderMsgs, err := db.ListMessages(&sentFolder.ID, 100, 0)
+	if err != nil {
+		t.Fatalf("ListMessages(Sent) failed: %v", err)
+	}
+	if len(sentFolderMsgs) != 4 {
+		t.Errorf("Sent folder messages = %d, want 4", len(sentFolderMsgs))
 	}
 
 	sentMsgs := mockSMTP.getMessages()

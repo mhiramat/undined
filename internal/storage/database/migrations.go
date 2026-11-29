@@ -110,6 +110,9 @@ func initDB(db *sql.DB) error {
 	if err := sanitizeLocalFolderMessages(db); err != nil {
 		log.Printf("[database] warning: failed to sanitize local folder messages: %v", err)
 	}
+	if err := cleanupCompletedPatchSeriesDrafts(db); err != nil {
+		log.Printf("[database] warning: failed to clean up completed patch series drafts: %v", err)
+	}
 	if err := reconcileBaseCommitPatches(db); err != nil {
 		log.Printf("[database] warning: failed to reconcile base-commit patches: %v", err)
 	}
@@ -474,6 +477,25 @@ func sanitizeLocalMessageFlags(currentFlags, filePath string) string {
 		}
 	}
 	return strings.Join(out, " ")
+}
+
+func cleanupCompletedPatchSeriesDrafts(db *sql.DB) error {
+	_, err := db.Exec(`
+		DELETE FROM patch_series_drafts
+		WHERE status = ?
+		   OR (
+				EXISTS (
+					SELECT 1 FROM patch_series_items i
+					WHERE i.series_id = patch_series_drafts.series_id
+				)
+				AND NOT EXISTS (
+					SELECT 1 FROM patch_series_items i
+					WHERE i.series_id = patch_series_drafts.series_id
+					  AND i.status != ?
+				)
+		   );
+	`, SeriesStatusSent, SeriesItemStatusSent)
+	return err
 }
 
 func sanitizeLocalFolderMessages(db *sql.DB) error {

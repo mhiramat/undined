@@ -190,7 +190,12 @@ export async function renderSeriesWorkspace(container, seriesId, stateRef = {}) 
   try {
     detail = await fetchSeriesDetail(seriesId);
   } catch (err) {
-    if (stateRef.loadSeq !== loadSeq) return;
+    if (stateRef.loadSeq !== loadSeq || store.getState().selectedSeriesId !== seriesId) return;
+    const progress = store.getState().seriesProgress?.[seriesId];
+    if (progress && progress.seq_index == null && progress.status === "sent") {
+      store.selectSeries(null);
+      return;
+    }
     container.innerHTML = `<div style="padding: 24px; color: var(--accent-red);">Failed to load patch series: ${escapeHtml(err.message)}</div>`;
     return;
   }
@@ -684,9 +689,24 @@ export async function renderSeriesWorkspace(container, seriesId, stateRef = {}) 
         renderWorkspace();
         try {
           await sendSeries(detail.series_id);
-          detail = await fetchSeriesDetail(detail.series_id);
           if (stateRef.startingSendSeriesId === detail.series_id) {
             stateRef.startingSendSeriesId = null;
+          }
+          try {
+            detail = await fetchSeriesDetail(detail.series_id);
+          } catch (refreshErr) {
+            const progress = store.getState().seriesProgress?.[detail.series_id];
+            if (
+              store.getState().selectedSeriesId !== detail.series_id ||
+              (progress && progress.seq_index == null && progress.status === "sent")
+            ) {
+              store.setSeriesBusy(detail.series_id, false);
+              if (store.getState().selectedSeriesId === detail.series_id) {
+                store.selectSeries(null);
+              }
+              return;
+            }
+            throw refreshErr;
           }
           store.setSeriesBusy(detail.series_id, Boolean(detail.is_sending_now || detail.status === "sending"));
           if (store.getState().selectedSeriesId === detail.series_id) {
