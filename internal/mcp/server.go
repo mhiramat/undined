@@ -26,6 +26,7 @@ import (
 	"undined-go/internal/lkml/b4"
 	"undined-go/internal/lkml/quote"
 	"undined-go/internal/patchwork"
+	"undined-go/internal/series"
 	"undined-go/internal/service"
 	"undined-go/internal/smtp"
 	"undined-go/internal/storage/database"
@@ -44,6 +45,7 @@ type Server struct {
 	Comments  *service.CommentService
 	Messages  *service.MessageService
 	Drafts    *service.DraftService
+	Series    *series.Manager
 
 	logMu     sync.Mutex
 	logWriter io.Writer
@@ -97,6 +99,7 @@ func NewServer(
 		Comments:  cmtSvc,
 		Messages:  msgSvc,
 		Drafts:    service.NewDraftService(cfg, db, store, ms, nil, msgSvc, cmtSvc, nil),
+		Series:    series.NewManager(cfg, db, store, nil, nil),
 	}
 }
 
@@ -120,6 +123,16 @@ func (s *Server) SetEventHub(hub *events.Hub) {
 	if s.Drafts != nil {
 		s.Drafts.SetEvents(pub)
 	}
+	if s.Series != nil {
+		s.Series.SetEvents(hub)
+	}
+}
+
+func (s *Server) seriesManager() *series.Manager {
+	if s.Series != nil {
+		return s.Series
+	}
+	return series.NewManager(s.Config, s.DB, s.Maildir, nil, s.Events)
 }
 
 func (s *Server) messageService() *service.MessageService {

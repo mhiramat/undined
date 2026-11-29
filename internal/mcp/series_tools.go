@@ -2,8 +2,6 @@ package mcp
 
 import (
 	"bytes"
-	"crypto/rand"
-	"encoding/hex"
 	"errors"
 	"fmt"
 	"os"
@@ -17,10 +15,10 @@ import (
 	"undined-go/internal/config"
 	"undined-go/internal/constants"
 	"undined-go/internal/lkml/patch"
+	"undined-go/internal/series"
 	"undined-go/internal/service"
 	"undined-go/internal/smtp"
 	"undined-go/internal/storage/database"
-	"undined-go/internal/storage/mailstore"
 	"undined-go/internal/storage/parser"
 )
 
@@ -30,13 +28,6 @@ var (
 	mboxFromEscapeRe         = regexp.MustCompile(`(?m)^(>*From )`)
 	reviewTrailerLineRe      = regexp.MustCompile(`^(Reviewed-by|Acked-by|Tested-by|Suggested-by|Reported-by|Fixes):\s+.+$`)
 )
-
-func generateID(prefix string) string {
-	b := make([]byte, 8)
-	// crypto/rand.Read never returns an error on supported platforms (Go 1.24+).
-	_, _ = rand.Read(b)
-	return fmt.Sprintf("%s%x%s", prefix, time.Now().UTC().UnixMilli(), hex.EncodeToString(b))
-}
 
 func (s *Server) buildWebURL(fragment string) string {
 	host := constants.DefaultHost
@@ -53,13 +44,6 @@ func (s *Server) buildWebURL(fragment string) string {
 		fragment = "/" + fragment
 	}
 	return fmt.Sprintf("http://%s:%d%s", host, port, fragment)
-}
-
-func (s *Server) fromEmailAddress() string {
-	if s.Config != nil && strings.TrimSpace(s.Config.SMTP.FromEmail) != "" {
-		return strings.TrimSpace(s.Config.SMTP.FromEmail)
-	}
-	return constants.DefaultFromEmail
 }
 
 func getStringSlice(args map[string]interface{}, keys ...string) []string {
@@ -188,104 +172,27 @@ func (s *Server) toolCreateMailDraft(args map[string]interface{}) (interface{}, 
 	}, nil
 }
 
-func mergeAddresses(base, extra []string) []string {
-	seen := make(map[string]struct{}, len(base)+len(extra))
-	merged := make([]string, 0, len(base)+len(extra))
-	for _, list := range [][]string{base, extra} {
-		for _, addr := range list {
-			trimmed := strings.TrimSpace(addr)
-			if trimmed == "" {
-				continue
-			}
-			key := strings.ToLower(trimmed)
-			if _, ok := seen[key]; !ok {
-				seen[key] = struct{}{}
-				merged = append(merged, trimmed)
-			}
-		}
+func parseStageMessageInputs(raw []interface{}) ([]series.StageMessageInput, error) {
+	if raw == nil {
+		return nil, nil
 	}
-	return merged
-}
-
-type seriesMessageInput struct {
-	Index         int
-	IsCoverLetter bool
-	Subject       string
-	Body          string
-	CommitSHA     string
-	ExtraTo       []string
-	ExtraCc       []string
-}
-
-func parseSeriesMessages(raw []interface{}) ([]seriesMessageInput, error) {
-	if len(raw) == 0 {
-		return nil, fmt.Errorf("messages is required and must contain at least one message")
-	}
-
-	parsed := make([]seriesMessageInput, 0, len(raw))
-	seenIdx := make(map[int]struct{}, len(raw))
-
+	parsed := make([]series.StageMessageInput, 0, len(raw))
 	for i, item := range raw {
 		m, ok := item.(map[string]interface{})
 		if !ok {
 			return nil, fmt.Errorf("messages[%d] must be an object", i)
 		}
-		idx := getInt(m, "index", -1)
-		if idx < 0 {
-			return nil, fmt.Errorf("messages[%d].index must be a non-negative integer", i)
-		}
-		if _, dup := seenIdx[idx]; dup {
-			return nil, fmt.Errorf("duplicate message index %d", idx)
-		}
-		seenIdx[idx] = struct{}{}
-
-		isCover := getBool(m, "is_cover_letter", false)
-		if isCover && idx != 0 {
-			return nil, fmt.Errorf("messages[%d]: is_cover_letter may only be true when index is 0", i)
-		}
-
-		subject := strings.TrimSpace(getString(m, "subject"))
-		if subject == "" {
-			return nil, fmt.Errorf("messages[%d].subject is required", i)
-		}
-		body := getString(m, "body")
-		if strings.TrimSpace(body) == "" {
-			return nil, fmt.Errorf("messages[%d].body is required", i)
-		}
-
-		parsed = append(parsed, seriesMessageInput{
-			Index:         idx,
-			IsCoverLetter: isCover,
-			Subject:       subject,
-			Body:          body,
-			CommitSHA:     strings.TrimSpace(getString(m, "commit_sha")),
+		parsed = append(parsed, series.StageMessageInput{
+			Index:         getInt(m, "index", -1),
+			IsCoverLetter: getBool(m, "is_cover_letter", false),
+			Subject:       getString(m, "subject"),
+			Body:          getString(m, "body"),
+			CommitSHA:     getString(m, "commit_sha"),
 			ExtraTo:       getStringSlice(m, "extra_to"),
 			ExtraCc:       getStringSlice(m, "extra_cc"),
 		})
 	}
-
-	sort.Slice(parsed, func(i, j int) bool {
-		return parsed[i].Index < parsed[j].Index
-	})
 	return parsed, nil
-}
-
-func (s *Server) deleteExistingSeriesDrafts(existing *database.PatchSeriesDraft) error {
-	for _, item := range existing.Items {
-		if idVal, err := strconv.ParseInt(item.DraftMsgID, 10, 64); err == nil {
-			if msg, getErr := s.DB.GetMessageByID(idVal); getErr == nil && msg != nil {
-				if msg.FilePath != "" {
-					if err := os.Remove(msg.FilePath); err != nil && !os.IsNotExist(err) {
-						return fmt.Errorf("remove draft file %s: %w", msg.FilePath, err)
-					}
-				}
-				if err := s.DB.DeleteMessage(msg.ID); err != nil {
-					return fmt.Errorf("delete draft message %d: %w", msg.ID, err)
-				}
-			}
-		}
-	}
-	return s.DB.DeletePatchSeriesDraft(existing.SeriesID)
 }
 
 func (s *Server) toolStagePatchSeries(args map[string]interface{}) (interface{}, error) {
@@ -299,9 +206,6 @@ func (s *Server) toolStagePatchSeries(args map[string]interface{}) (interface{},
 	seriesKey := strings.TrimSpace(getString(args, "series_key"))
 	branch := strings.TrimSpace(getString(args, "branch"))
 	version := getInt(args, "version", 1)
-	if version <= 0 {
-		version = 1
-	}
 	toAddrs := getStringSlice(args, "to")
 	ccAddrs := getStringSlice(args, "cc")
 	inReplyTo := strings.TrimSpace(getString(args, "in_reply_to"))
@@ -309,193 +213,55 @@ func (s *Server) toolStagePatchSeries(args map[string]interface{}) (interface{},
 	replaceExisting := getBool(args, "replace_existing", false)
 	rawMessages := getSlice(args, "messages")
 
-	if seriesKey == "" {
-		return nil, fmt.Errorf("series_key is required")
-	}
-	if len(toAddrs) == 0 {
-		return nil, fmt.Errorf("to is required and must contain at least one recipient")
-	}
-
-	parsedMsgs, err := parseSeriesMessages(rawMessages)
+	parsedMsgs, err := parseStageMessageInputs(rawMessages)
 	if err != nil {
 		durMs := time.Since(t0).Seconds() * 1000.0
 		s.writeAccessLog("WARNING", fmt.Sprintf("MCP access: stage_patch_series(series_key=%q) -> REJECTED (%v) (%.1fms)", seriesKey, err, durMs))
 		return nil, err
 	}
 
-	existing, err := s.DB.GetPatchSeriesDraftByKey(seriesKey)
+	res, err := s.seriesManager().StageSeries(series.StageSeriesRequest{
+		SeriesKey:       seriesKey,
+		Branch:          branch,
+		Version:         version,
+		To:              toAddrs,
+		Cc:              ccAddrs,
+		InReplyTo:       inReplyTo,
+		BaseCommit:      baseCommit,
+		ReplaceExisting: replaceExisting,
+		Messages:        parsedMsgs,
+	})
 	if err != nil {
-		return nil, fmt.Errorf("lookup existing series %q: %w", seriesKey, err)
-	}
-	if existing != nil {
-		if !replaceExisting {
-			return nil, fmt.Errorf("unsent series draft with series_key %q already exists (set replace_existing=true to replace)", seriesKey)
-		}
-		hasSent, err := s.DB.HasAnySentItem(existing.SeriesID)
-		if err != nil {
-			return nil, fmt.Errorf("check sent status for series %q: %w", seriesKey, err)
-		}
-		if hasSent || existing.Status == database.SeriesStatusSent || existing.Status == database.SeriesStatusSending {
+		var valErr *series.StageValidationError
+		if errors.As(err, &valErr) {
 			durMs := time.Since(t0).Seconds() * 1000.0
-			s.writeAccessLog("WARNING", fmt.Sprintf("MCP access: stage_patch_series(series_key=%q) -> REJECTED (already sent) (%.1fms)", seriesKey, durMs))
-			return nil, fmt.Errorf("cannot replace series %q: one or more messages have already been sent", seriesKey)
+			s.writeAccessLog("WARNING", fmt.Sprintf("MCP access: stage_patch_series(series_key=%q) -> REJECTED (%s) (%.1fms)", seriesKey, valErr.Reason, durMs))
+			return nil, errors.New(valErr.Message)
 		}
-		if err := s.deleteExistingSeriesDrafts(existing); err != nil {
-			return nil, fmt.Errorf("replace existing series %q: %w", seriesKey, err)
-		}
+		return nil, err
 	}
 
-	if err := s.Maildir.EnsureFolder(constants.FolderDrafts); err != nil {
-		return nil, fmt.Errorf("ensure Drafts folder: %w", err)
-	}
-	draftFolder, err := s.DB.GetOrCreateFolder(constants.FolderDrafts, false)
-	if err != nil {
-		return nil, fmt.Errorf("get Drafts folder: %w", err)
-	}
-
-	seriesID := generateID("ser_")
-	now := time.Now().UTC()
-	token := smtp.RandomSeriesToken()
-	fromEmail := s.fromEmailAddress()
-	totalCount := len(parsedMsgs)
-	cleanedParent := parser.CleanMsgID(inReplyTo)
-
-	type stagedFile struct {
-		dbID int64
-		path string
-	}
-	stagedFiles := make([]stagedFile, 0, totalCount)
-	cleanupStaged := func() {
-		for _, sf := range stagedFiles {
-			// Best-effort rollback cleanup on partial staging failure.
-			_ = os.Remove(sf.path)
-			_ = s.DB.DeleteMessage(sf.dbID)
-		}
-	}
-
-	dbItems := make([]*database.PatchSeriesItem, 0, totalCount)
-	respItems := make([]map[string]interface{}, 0, totalCount)
-	rootMsgID := ""
-
-	for i, msgInput := range parsedMsgs {
-		rfcMsgID := smtp.GenerateGitSendEmailMessageID(now, token, i+1, fromEmail)
-		if i == 0 {
-			rootMsgID = rfcMsgID
-		}
-
-		var itemInReplyTo, itemReferences string
-		if i == 0 {
-			if cleanedParent != "" {
-				itemInReplyTo = "<" + cleanedParent + ">"
-				itemReferences = "<" + cleanedParent + ">"
-			}
-		} else {
-			itemInReplyTo = rootMsgID
-			if cleanedParent != "" {
-				itemReferences = fmt.Sprintf("<%s> %s", cleanedParent, rootMsgID)
-			} else {
-				itemReferences = rootMsgID
-			}
-		}
-
-		effTo := mergeAddresses(toAddrs, msgInput.ExtraTo)
-		effCc := mergeAddresses(ccAddrs, msgInput.ExtraCc)
-
-		trackingHeaders := []smtp.HeaderField{
-			{Name: "X-Undine-Series-ID", Value: seriesID},
-			{Name: "X-Undine-Series-Index", Value: strconv.Itoa(msgInput.Index)},
-			{Name: "X-Undine-Series-Total", Value: strconv.Itoa(totalCount)},
-		}
-
-		rawMsg, builtMsgID := smtp.BuildPlainTextMessage(s.Config, smtp.PlainTextMessageOptions{
-			To:           strings.Join(effTo, ", "),
-			Cc:           strings.Join(effCc, ", "),
-			Subject:      msgInput.Subject,
-			Body:         msgInput.Body,
-			InReplyTo:    itemInReplyTo,
-			References:   itemReferences,
-			MessageID:    rfcMsgID,
-			Date:         now.Add(time.Duration(i) * time.Second),
-			ExtraHeaders: trackingHeaders,
-		})
-
-		savedPath, err := s.Maildir.AddMessage(constants.FolderDrafts, []byte(rawMsg), constants.FlagDraft)
-		if err != nil {
-			cleanupStaged()
-			return nil, fmt.Errorf("write series item %d to Maildir: %w", msgInput.Index, err)
-		}
-
-		dbID, err := mailstore.New(s.DB, s.Maildir).IndexEmailFile(draftFolder.ID, savedPath)
-		if err != nil {
-			// Best-effort cleanup of Maildir file when DB indexing fails.
-			_ = os.Remove(savedPath)
-			cleanupStaged()
-			return nil, fmt.Errorf("index series item %d: %w", msgInput.Index, err)
-		}
-		stagedFiles = append(stagedFiles, stagedFile{dbID: dbID, path: savedPath})
-
-		draftID := strconv.FormatInt(dbID, 10)
-		dbItems = append(dbItems, &database.PatchSeriesItem{
-			SeriesID:      seriesID,
-			SeqIndex:      msgInput.Index,
-			IsCoverLetter: msgInput.IsCoverLetter,
-			DraftMsgID:    draftID,
-			RFCMessageID:  builtMsgID,
-			Subject:       msgInput.Subject,
-			CommitSHA:     msgInput.CommitSHA,
-			ExtraTo:       msgInput.ExtraTo,
-			ExtraCc:       msgInput.ExtraCc,
-			Status:        database.SeriesItemStatusDraft,
-		})
+	respItems := make([]map[string]interface{}, 0, len(res.Items))
+	for _, it := range res.Items {
 		respItems = append(respItems, map[string]interface{}{
-			"index":      msgInput.Index,
-			"draft_id":   draftID,
-			"message_id": builtMsgID,
-			"status":     database.SeriesItemStatusDraft,
-		})
-	}
-
-	seriesRecord := &database.PatchSeriesDraft{
-		SeriesID:     seriesID,
-		SeriesKey:    seriesKey,
-		Branch:       branch,
-		Version:      version,
-		BaseCommit:   baseCommit,
-		ToAddrs:      toAddrs,
-		CcAddrs:      ccAddrs,
-		InReplyTo:    inReplyTo,
-		Status:       database.SeriesStatusDraft,
-		SendDelaySec: database.DefaultSeriesSendDelaySec,
-		CreatedAt:    now.Format(time.RFC3339),
-		UpdatedAt:    now.Format(time.RFC3339),
-	}
-
-	if err := s.DB.CreatePatchSeriesDraft(seriesRecord, dbItems); err != nil {
-		cleanupStaged()
-		return nil, fmt.Errorf("save series draft metadata: %w", err)
-	}
-
-	if s.Events != nil {
-		s.Events.Publish("series_draft_updated", map[string]any{
-			"series_id":       seriesID,
-			"series_key":      seriesKey,
-			"message_count":   len(dbItems),
-			"root_message_id": rootMsgID,
-			"status":          database.SeriesStatusDraft,
+			"index":      it.Index,
+			"draft_id":   it.DraftID,
+			"message_id": it.MessageID,
+			"status":     it.Status,
 		})
 	}
 
 	durMs := time.Since(t0).Seconds() * 1000.0
 	s.writeAccessLog("INFO", fmt.Sprintf("MCP access: stage_patch_series(series_key=%q, count=%d) -> SUCCESS (series_id=%s, root=%q) (%.1fms)",
-		seriesKey, len(dbItems), seriesID, rootMsgID, durMs))
+		res.SeriesKey, res.MessageCount, res.SeriesID, res.RootMessageID, durMs))
 
 	return map[string]interface{}{
-		"series_id":       seriesID,
-		"series_key":      seriesKey,
-		"message_count":   len(dbItems),
-		"root_message_id": rootMsgID,
+		"series_id":       res.SeriesID,
+		"series_key":      res.SeriesKey,
+		"message_count":   res.MessageCount,
+		"root_message_id": res.RootMessageID,
 		"items":           respItems,
-		"web_url":         s.buildWebURL("/#series/" + seriesID),
+		"web_url":         s.buildWebURL("/#series/" + res.SeriesID),
 	}, nil
 }
 

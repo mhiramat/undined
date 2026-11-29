@@ -4,6 +4,7 @@ package series
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
 	"log"
@@ -78,6 +79,7 @@ type Manager struct {
 	mu            sync.Mutex
 	activeCancels map[string]context.CancelFunc
 	mutating      map[string]bool
+	stagingKeys   map[string]bool
 	wg            sync.WaitGroup
 
 	// delayOverride is an optional hook for unit tests to accelerate pacing waits.
@@ -94,12 +96,16 @@ func NewManager(cfg *config.Config, db *database.Database, store *maildir.Maildi
 		Events:        hub,
 		activeCancels: make(map[string]context.CancelFunc),
 		mutating:      make(map[string]bool),
+		stagingKeys:   make(map[string]bool),
 	}
 }
 
 func (m *Manager) acquireMutation(seriesID string) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if m.mutating == nil {
+		m.mutating = make(map[string]bool)
+	}
 	if _, sending := m.activeCancels[seriesID]; sending || m.mutating[seriesID] {
 		return ErrAlreadySending
 	}
@@ -110,6 +116,25 @@ func (m *Manager) acquireMutation(seriesID string) error {
 func (m *Manager) releaseMutation(seriesID string) {
 	m.mu.Lock()
 	delete(m.mutating, seriesID)
+	m.mu.Unlock()
+}
+
+func (m *Manager) acquireStagingKey(seriesKey string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.stagingKeys == nil {
+		m.stagingKeys = make(map[string]bool)
+	}
+	if m.stagingKeys[seriesKey] {
+		return ErrAlreadySending
+	}
+	m.stagingKeys[seriesKey] = true
+	return nil
+}
+
+func (m *Manager) releaseStagingKey(seriesKey string) {
+	m.mu.Lock()
+	delete(m.stagingKeys, seriesKey)
 	m.mu.Unlock()
 }
 
@@ -424,12 +449,9 @@ func (m *Manager) LoadDetail(seriesID string) (*Detail, error) {
 		}
 	}
 
-	fromEmail := constants.DefaultFromEmail
+	fromEmail := m.fromEmailAddress()
 	smtpHost := ""
 	if m.Config != nil {
-		if m.Config.SMTP.FromEmail != "" {
-			fromEmail = m.Config.SMTP.FromEmail
-		}
 		smtpHost = m.Config.SMTP.Host
 	}
 
@@ -447,7 +469,7 @@ func (m *Manager) LoadDetail(seriesID string) (*Detail, error) {
 	}, nil
 }
 
-func (m *Manager) buildItemRawEmail(series *database.PatchSeriesDraft, item *database.PatchSeriesItem, rootMsgID string, totalCount int, body string, includeTrackingHeaders bool) string {
+func (m *Manager) buildItemRawEmailWithMeta(series *database.PatchSeriesDraft, item *database.PatchSeriesItem, rootMsgID string, totalCount int, body string, includeTrackingHeaders bool, date time.Time) (string, string) {
 	cleanedParent := parser.CleanMsgID(series.InReplyTo)
 	var inReplyTo, references string
 	if item.RFCMessageID == rootMsgID {
@@ -476,7 +498,7 @@ func (m *Manager) buildItemRawEmail(series *database.PatchSeriesDraft, item *dat
 		}
 	}
 
-	raw, _ := smtp.BuildPlainTextMessage(m.Config, smtp.PlainTextMessageOptions{
+	return smtp.BuildPlainTextMessage(m.Config, smtp.PlainTextMessageOptions{
 		To:           strings.Join(effTo, ", "),
 		Cc:           strings.Join(effCc, ", "),
 		Subject:      item.Subject,
@@ -484,8 +506,13 @@ func (m *Manager) buildItemRawEmail(series *database.PatchSeriesDraft, item *dat
 		InReplyTo:    inReplyTo,
 		References:   references,
 		MessageID:    item.RFCMessageID,
+		Date:         date,
 		ExtraHeaders: extraHeaders,
 	})
+}
+
+func (m *Manager) buildItemRawEmail(series *database.PatchSeriesDraft, item *database.PatchSeriesItem, rootMsgID string, totalCount int, body string, includeTrackingHeaders bool) string {
+	raw, _ := m.buildItemRawEmailWithMeta(series, item, rootMsgID, totalCount, body, includeTrackingHeaders, time.Time{})
 	return raw
 }
 
@@ -650,6 +677,37 @@ func (m *Manager) UpdateItem(seriesID string, seqIndex int, subject, body string
 	}, warnings, nil
 }
 
+func (m *Manager) deleteSeriesDraftItemsAndRecord(series *database.PatchSeriesDraft) error {
+	for _, item := range series.Items {
+		if item.Status == database.SeriesItemStatusSent {
+			continue
+		}
+		idVal, parseErr := strconv.ParseInt(item.DraftMsgID, 10, 64)
+		if parseErr != nil {
+			continue
+		}
+		msg, getErr := m.DB.GetMessageByID(idVal)
+		if getErr != nil {
+			if errors.Is(getErr, sql.ErrNoRows) {
+				continue
+			}
+			return fmt.Errorf("lookup draft message %d: %w", idVal, getErr)
+		}
+		if msg == nil {
+			continue
+		}
+		if msg.FilePath != "" {
+			if rmErr := os.Remove(msg.FilePath); rmErr != nil && !os.IsNotExist(rmErr) {
+				return fmt.Errorf("remove draft file %s: %w", msg.FilePath, rmErr)
+			}
+		}
+		if delErr := m.DB.DeleteMessage(msg.ID); delErr != nil {
+			return fmt.Errorf("delete draft message %d: %w", msg.ID, delErr)
+		}
+	}
+	return m.DB.DeletePatchSeriesDraft(series.SeriesID)
+}
+
 // DiscardSeries removes an unsent series queue and deletes its remaining Maildir Drafts files.
 func (m *Manager) DiscardSeries(seriesID string) error {
 	if err := m.acquireMutation(seriesID); err != nil {
@@ -665,25 +723,7 @@ func (m *Manager) DiscardSeries(seriesID string) error {
 		return ErrNotFound
 	}
 
-	for _, item := range series.Items {
-		if item.Status == database.SeriesItemStatusSent {
-			continue
-		}
-		if idVal, parseErr := strconv.ParseInt(item.DraftMsgID, 10, 64); parseErr == nil {
-			if msg, getErr := m.DB.GetMessageByID(idVal); getErr == nil && msg != nil {
-				if msg.FilePath != "" {
-					if rmErr := os.Remove(msg.FilePath); rmErr != nil && !os.IsNotExist(rmErr) {
-						return fmt.Errorf("remove draft file %s: %w", msg.FilePath, rmErr)
-					}
-				}
-				if delErr := m.DB.DeleteMessage(msg.ID); delErr != nil {
-					return fmt.Errorf("delete draft message %d: %w", msg.ID, delErr)
-				}
-			}
-		}
-	}
-
-	if err := m.DB.DeletePatchSeriesDraft(seriesID); err != nil {
+	if err := m.deleteSeriesDraftItemsAndRecord(series); err != nil {
 		return err
 	}
 
@@ -778,6 +818,9 @@ func (m *Manager) StartSend(seriesID string) error {
 	}
 
 	ctx, cancel := context.WithCancel(context.Background())
+	if m.activeCancels == nil {
+		m.activeCancels = make(map[string]context.CancelFunc)
+	}
 	m.activeCancels[seriesID] = cancel
 	m.wg.Add(1)
 	m.mu.Unlock()
