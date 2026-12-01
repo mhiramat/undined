@@ -9,6 +9,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"undined-go/internal/config"
 	"undined-go/internal/constants"
@@ -691,5 +692,98 @@ func TestStatelessMIMEBuilders(t *testing.T) {
 	}
 	if want := "From: " + constants.DefaultFromEmail; !strings.Contains(rawSimple, want) {
 		t.Errorf("BuildMessage(nil, ...) =\n%s\nwant substring %q", rawSimple, want)
+	}
+}
+
+func TestGenerateTestSeriesMessageID(t *testing.T) {
+	ts := time.Date(2026, 12, 1, 10, 20, 30, 0, time.UTC)
+	prodID := GenerateGitSendEmailMessageID(ts, 12345, 1, "dev@kernel.org")
+	testID := GenerateTestSeriesMessageID(ts, "a1b2c3d4", 1, "dev@kernel.org")
+
+	if testID == prodID {
+		t.Fatalf("GenerateTestSeriesMessageID() = %q, want distinct from production ID %q", testID, prodID)
+	}
+	if want := "<20261201102030.test.a1b2c3d4-1-dev@kernel.org>"; testID != want {
+		t.Errorf("GenerateTestSeriesMessageID() = %q, want %q", testID, want)
+	}
+
+	bracketed := GenerateTestSeriesMessageID(ts, "<t ag>", 2, "Kernel Developer <dev@kernel.org>")
+	if want := "<20261201102030.test.tag-2-dev@kernel.org>"; bracketed != want {
+		t.Errorf("GenerateTestSeriesMessageID(bracketed) = %q, want %q", bracketed, want)
+	}
+
+	auto1 := GenerateTestSeriesMessageID(ts, "", 0, "")
+	auto2 := GenerateTestSeriesMessageID(ts, "", 0, "")
+	if !strings.Contains(auto1, ".test.") || !strings.HasSuffix(auto1, "-1-dev@undined.local>") {
+		t.Errorf("GenerateTestSeriesMessageID(empty) = %q, want .test.*-1-dev@undined.local>", auto1)
+	}
+	if auto1 == auto2 {
+		t.Errorf("GenerateTestSeriesMessageID(auto1) = %q matched auto2 = %q, want distinct random tags", auto1, auto2)
+	}
+}
+
+func TestSendRawMessageNoSave(t *testing.T) {
+	listener, port, getCommands := startRecordingMockSMTPServer(t, false)
+	defer listener.Close()
+
+	tmpDir := t.TempDir()
+	db, err := database.NewDatabase(filepath.Join(tmpDir, "test.db"))
+	if err != nil {
+		t.Fatalf("NewDatabase failed: %v", err)
+	}
+	defer db.Close()
+
+	store := maildir.NewMaildirStore(filepath.Join(tmpDir, "Mail"))
+	cfg := config.NewDefaultConfig()
+	cfg.SMTP.Host = "127.0.0.1"
+	cfg.SMTP.Port = port
+	cfg.SMTP.UseSSL = false
+	cfg.SMTP.UseSTARTTLS = false
+	cfg.SMTP.FromEmail = "dev@example.com"
+
+	client := NewClient(cfg, store, db)
+	raw, _ := BuildPlainTextMessage(cfg, PlainTextMessageOptions{
+		To:        "dev@example.com",
+		Subject:   "[TEST] dry-run",
+		Body:      "Self-test preview body",
+		MessageID: GenerateTestSeriesMessageID(time.Now(), "deadbeef", 1, cfg.SMTP.FromEmail),
+	})
+
+	ok, _, err := client.SendRawMessageNoSave(raw, []string{"dev@example.com"})
+	if err != nil || !ok {
+		t.Fatalf("SendRawMessageNoSave() = (%v, %v), want (true, nil)", ok, err)
+	}
+
+	cmds := getCommands()
+	hasMailFrom := false
+	hasRcptTo := false
+	hasData := false
+	for _, cmd := range cmds {
+		upper := strings.ToUpper(cmd)
+		switch {
+		case strings.HasPrefix(upper, "MAIL FROM:<DEV@EXAMPLE.COM>"):
+			hasMailFrom = true
+		case strings.HasPrefix(upper, "RCPT TO:<DEV@EXAMPLE.COM>"):
+			hasRcptTo = true
+		case upper == "DATA":
+			hasData = true
+		}
+	}
+	if !hasMailFrom || !hasRcptTo || !hasData {
+		t.Errorf("recorded SMTP commands = %v, want MAIL FROM, RCPT TO, and DATA", cmds)
+	}
+
+	sentFolder, err := db.GetFolderByName(constants.FolderSent)
+	if err != nil {
+		t.Fatalf("GetFolderByName(Sent) failed: %v", err)
+	}
+	if sentFolder != nil {
+		sentMsgs, err := db.ListMessages(&sentFolder.ID, 10, 0)
+		if err != nil {
+			t.Fatalf("ListMessages(Sent) failed: %v", err)
+		}
+		if len(sentMsgs) != 0 {
+			t.Errorf("SendRawMessageNoSave() stored %d messages in Sent, want 0", len(sentMsgs))
+		}
 	}
 }

@@ -4,6 +4,8 @@ import (
 	"bufio"
 	"fmt"
 	"net"
+	"net/mail"
+	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -353,6 +355,314 @@ func TestValidatePatchDiffWarnings(t *testing.T) {
 	for _, want := range []string{"missing_signed_off_by", "diff_hunk_mismatch", "spaces_instead_of_tabs"} {
 		if !codes[want] {
 			t.Errorf("missing expected warning code %q in %+v", want, warnings)
+		}
+	}
+}
+
+func TestReplaceDateHeader(t *testing.T) {
+	ts := time.Date(2026, 12, 1, 12, 34, 56, 0, time.UTC)
+	wantDate := "Date: " + ts.Format("Mon, 02 Jan 2006 15:04:05 -0700")
+
+	t.Run("single_line", func(t *testing.T) {
+		raw := "From: Kernel Developer <dev@kernel.org>\r\nDate: Mon, 01 Jan 2024 00:00:00 +0000\r\nSubject: Test\r\n\r\n\tindented\nline2\n"
+		got := replaceDateHeader(raw, ts)
+		if !strings.Contains(got, wantDate+"\r\n") {
+			t.Errorf("replaceDateHeader() =\n%s\nwant substring %q", got, wantDate)
+		}
+		if strings.Contains(got, "2024") {
+			t.Errorf("replaceDateHeader() = %q, want old Date removed", got)
+		}
+		if wantSuffix := "\r\n\r\n\tindented\nline2\n"; !strings.HasSuffix(got, wantSuffix) {
+			t.Errorf("replaceDateHeader() = %q, want suffix %q", got, wantSuffix)
+		}
+	})
+
+	t.Run("folded_continuation", func(t *testing.T) {
+		raw := "From: Kernel Developer <dev@kernel.org>\r\nDate: Mon, 01 Jan 2024\r\n 00:00:00 +0000\r\nSubject: Folded\r\n\r\nbody\n"
+		got := replaceDateHeader(raw, ts)
+		if strings.Contains(got, "00:00:00 +0000") || strings.Contains(got, "2024") {
+			t.Errorf("replaceDateHeader() = %q, want folded Date lines removed", got)
+		}
+		if wantSub := wantDate + "\r\nSubject: Folded\r\n"; !strings.Contains(got, wantSub) {
+			t.Errorf("replaceDateHeader() =\n%s\nwant substring %q", got, wantSub)
+		}
+	})
+
+	t.Run("missing_header", func(t *testing.T) {
+		raw := "From: Kernel Developer <dev@kernel.org>\r\nSubject: NoDate\r\n\r\nbody\n"
+		got := replaceDateHeader(raw, ts)
+		if wantSub := "Subject: NoDate\r\n" + wantDate + "\r\n\r\nbody\n"; !strings.Contains(got, wantSub) {
+			t.Errorf("replaceDateHeader() = %q, want substring %q", got, wantSub)
+		}
+	})
+}
+
+func TestTestSendSelfIsolatesMessageIDsAndThread(t *testing.T) {
+	tmpDir := t.TempDir()
+	db, err := database.NewDatabase(filepath.Join(tmpDir, "test.db"))
+	if err != nil {
+		t.Fatalf("NewDatabase failed: %v", err)
+	}
+	defer db.Close()
+
+	store := maildir.NewMaildirStore(filepath.Join(tmpDir, "maildir"))
+	mockSMTP := newMockSMTPServer(t)
+	host, port := mockSMTP.addr()
+
+	cfg := config.NewDefaultConfig()
+	cfg.SMTP.Host = host
+	cfg.SMTP.Port = port
+	cfg.SMTP.UseSSL = false
+	cfg.SMTP.UseSTARTTLS = false
+	cfg.SMTP.FromName = "Kernel Developer"
+	cfg.SMTP.FromEmail = "dev@kernel.org"
+
+	smtpClient := smtp.NewClient(cfg, store, db)
+	mgr := NewManager(cfg, db, store, smtpClient, events.NewHub())
+	fastDelay := 10 * time.Millisecond
+	mgr.delayOverride = &fastDelay
+
+	stageRes, err := mgr.StageSeries(StageSeriesRequest{
+		SeriesKey: "topic/test-isolation:v1",
+		Branch:    "topic/test-isolation",
+		Version:   1,
+		To:        []string{"maintainer@kernel.org"},
+		Cc:        []string{"linux-kernel@vger.kernel.org"},
+		InReplyTo: "<external-parent@kernel.org>",
+		Messages: []StageMessageInput{
+			{
+				Index:         0,
+				IsCoverLetter: true,
+				Subject:       "[PATCH 0/2] tracing: wprobe test",
+				Body:          "Cover letter overview.\n",
+			},
+			{
+				Index:   1,
+				Subject: "[PATCH 1/2] tracing: part one",
+				Body:    "First patch.\n\nSigned-off-by: Kernel Developer <dev@kernel.org>\n---\ndiff --git a/a.c b/a.c\n--- a/a.c\n+++ b/a.c\n@@ -1,1 +1,1 @@\n-\told_1();\n+\tnew_1();\n",
+			},
+			{
+				Index:   2,
+				Subject: "[PATCH 2/2] tracing: part two",
+				Body:    "Second patch.\n\nSigned-off-by: Kernel Developer <dev@kernel.org>\n---\ndiff --git a/b.c b/b.c\n--- a/b.c\n+++ b/b.c\n@@ -1,1 +1,1 @@\n-\told_2();\n+\tnew_2();\n",
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("StageSeries failed: %v", err)
+	}
+	if len(stageRes.Items) != 3 {
+		t.Fatalf("staged items = %d, want 3", len(stageRes.Items))
+	}
+
+	// Simulate an older staged series by backdating Drafts files on disk by 48 hours.
+	stagedIDs := make([]string, 3)
+	stagedIDSet := make(map[string]bool, 3)
+	stagedDraftPaths := make([]string, 3)
+	staleTime := time.Now().Add(-48 * time.Hour)
+	for i, si := range stageRes.Items {
+		stagedIDs[i] = si.MessageID
+		stagedIDSet[si.MessageID] = true
+		dbID, parseErr := strconv.ParseInt(si.DraftID, 10, 64)
+		if parseErr != nil {
+			t.Fatalf("parse draft id %q: %v", si.DraftID, parseErr)
+		}
+		m, getErr := db.GetMessageByID(dbID)
+		if getErr != nil || m == nil {
+			t.Fatalf("GetMessageByID(%d): %v", dbID, getErr)
+		}
+		stagedDraftPaths[i] = m.FilePath
+		rawDisk, readErr := os.ReadFile(m.FilePath)
+		if readErr != nil {
+			t.Fatalf("read draft file %s: %v", m.FilePath, readErr)
+		}
+		backdated := replaceDateHeader(string(rawDisk), staleTime.Add(time.Duration(i)*time.Second))
+		if writeErr := os.WriteFile(m.FilePath, []byte(backdated), 0600); writeErr != nil {
+			t.Fatalf("rewrite backdated draft file %s: %v", m.FilePath, writeErr)
+		}
+	}
+
+	// 1. First TestSendSelf run.
+	sentCount, err := mgr.TestSendSelf(stageRes.SeriesID)
+	if err != nil || sentCount != 3 {
+		t.Fatalf("TestSendSelf run 1 = (%d, %v), want (3, nil)", sentCount, err)
+	}
+
+	msgs := mockSMTP.getMessages()
+	if len(msgs) != 3 {
+		t.Fatalf("SMTP count after run 1 = %d, want 3", len(msgs))
+	}
+
+	run1IDs := make([]string, 3)
+	run1IDSet := make(map[string]bool, 3)
+	var prevRun1Date time.Time
+	for i, sm := range msgs {
+		if strings.Contains(sm.Data, "X-Undine-Series-") {
+			t.Fatalf("test message %d leaked internal tracking headers", i)
+		}
+		parsed, parseErr := mail.ReadMessage(strings.NewReader(sm.Data))
+		if parseErr != nil {
+			t.Fatalf("mail.ReadMessage(run1[%d]) failed: %v", i, parseErr)
+		}
+		mid := parsed.Header.Get("Message-ID")
+		if !strings.Contains(mid, ".test.") {
+			t.Errorf("run1[%d] Message-ID = %q, want .test. marker", i, mid)
+		}
+		if stagedIDSet[mid] {
+			t.Errorf("run1[%d] Message-ID %q collided with staged production Message-ID", i, mid)
+		}
+		run1IDs[i] = mid
+		run1IDSet[mid] = true
+
+		if gotSubj := parsed.Header.Get("Subject"); !strings.HasPrefix(gotSubj, "[TEST] ") {
+			t.Errorf("run1[%d] Subject = %q, want [TEST] prefix", i, gotSubj)
+		}
+		if gotTo := parsed.Header.Get("To"); !strings.Contains(gotTo, cfg.SMTP.FromEmail) || strings.Contains(gotTo, "maintainer@kernel.org") {
+			t.Errorf("run1[%d] To = %q, want only %q", i, gotTo, cfg.SMTP.FromEmail)
+		}
+		if gotCc := parsed.Header.Get("Cc"); gotCc != "" {
+			t.Errorf("run1[%d] Cc = %q, want empty", i, gotCc)
+		}
+
+		inReply := parsed.Header.Get("In-Reply-To")
+		refs := parsed.Header.Get("References")
+		if i == 0 {
+			if inReply != "" || refs != "" {
+				t.Errorf("run1[0] attached to external thread: In-Reply-To=%q References=%q", inReply, refs)
+			}
+		} else {
+			if inReply != run1IDs[0] || refs != run1IDs[0] {
+				t.Errorf("run1[%d] In-Reply-To=%q References=%q, want both %q", i, inReply, refs, run1IDs[0])
+			}
+		}
+
+		d, dErr := parsed.Header.Date()
+		if dErr != nil {
+			t.Fatalf("run1[%d] invalid Date header: %v", i, dErr)
+		}
+		if i > 0 && !d.After(prevRun1Date) {
+			t.Errorf("run1[%d] Date = %v, want strictly after %v", i, d, prevRun1Date)
+		}
+		prevRun1Date = d
+	}
+
+	// 2. Second TestSendSelf run must use fresh IDs distinct from both run1 and staged drafts.
+	sentCount2, err := mgr.TestSendSelf(stageRes.SeriesID)
+	if err != nil || sentCount2 != 3 {
+		t.Fatalf("TestSendSelf run 2 = (%d, %v), want (3, nil)", sentCount2, err)
+	}
+	msgsAfterRun2 := mockSMTP.getMessages()
+	if len(msgsAfterRun2) != 6 {
+		t.Fatalf("SMTP count after run 2 = %d, want 6", len(msgsAfterRun2))
+	}
+	run2IDSet := make(map[string]bool, 3)
+	for i, sm := range msgsAfterRun2[3:] {
+		parsed, parseErr := mail.ReadMessage(strings.NewReader(sm.Data))
+		if parseErr != nil {
+			t.Fatalf("mail.ReadMessage(run2[%d]) failed: %v", i, parseErr)
+		}
+		mid := parsed.Header.Get("Message-ID")
+		if stagedIDSet[mid] || run1IDSet[mid] {
+			t.Errorf("run2[%d] Message-ID %q collided with prior run or staged draft", i, mid)
+		}
+		run2IDSet[mid] = true
+	}
+
+	// Test sends must not populate Sent or alter staged Drafts files.
+	sentFolder, err := db.GetFolderByName(constants.FolderSent)
+	if err != nil {
+		t.Fatalf("GetFolderByName(Sent) failed: %v", err)
+	}
+	if sentFolder != nil {
+		sentMsgs, err := db.ListMessages(&sentFolder.ID, 20, 0)
+		if err != nil {
+			t.Fatalf("ListMessages(Sent) failed: %v", err)
+		}
+		if len(sentMsgs) != 0 {
+			t.Errorf("Sent folder has %d messages after TestSendSelf, want 0", len(sentMsgs))
+		}
+	}
+	for i, p := range stagedDraftPaths {
+		if _, statErr := os.Stat(p); statErr != nil {
+			t.Errorf("staged draft[%d] missing after TestSendSelf: %v", i, statErr)
+		}
+	}
+
+	// 3. Production send must transmit original staged Message-IDs cleanly with refreshed monotonic Dates.
+	beforeProd := time.Now().Truncate(time.Second)
+	if err := mgr.StartSend(stageRes.SeriesID); err != nil {
+		t.Fatalf("StartSend failed: %v", err)
+	}
+	mgr.Wait()
+
+	allMsgs := mockSMTP.getMessages()
+	if len(allMsgs) != 9 {
+		t.Fatalf("total SMTP messages = %d, want 9", len(allMsgs))
+	}
+	prodMsgs := allMsgs[6:]
+	var prevProdDate time.Time
+	for i, sm := range prodMsgs {
+		if strings.Contains(sm.Data, "X-Undine-Series-") {
+			t.Errorf("prod[%d] leaked internal tracking header", i)
+		}
+		if i > 0 && !strings.Contains(sm.Data, fmt.Sprintf("\tnew_%d()", i)) {
+			t.Errorf("prod[%d] lost tab indentation in patch diff", i)
+		}
+		parsed, parseErr := mail.ReadMessage(strings.NewReader(sm.Data))
+		if parseErr != nil {
+			t.Fatalf("mail.ReadMessage(prod[%d]) failed: %v", i, parseErr)
+		}
+		mid := parsed.Header.Get("Message-ID")
+		if mid != stagedIDs[i] {
+			t.Errorf("prod[%d] Message-ID = %q, want staged %q", i, mid, stagedIDs[i])
+		}
+		if run1IDSet[mid] || run2IDSet[mid] {
+			t.Errorf("prod[%d] Message-ID %q collided with a test-send ID", i, mid)
+		}
+		if subj := parsed.Header.Get("Subject"); strings.HasPrefix(subj, "[TEST]") {
+			t.Errorf("prod[%d] Subject = %q unexpectedly has [TEST] prefix", i, subj)
+		}
+		inReply := parsed.Header.Get("In-Reply-To")
+		refs := parsed.Header.Get("References")
+		if i == 0 {
+			if inReply != "<external-parent@kernel.org>" || refs != "<external-parent@kernel.org>" {
+				t.Errorf("prod[0] In-Reply-To=%q References=%q, want <external-parent@kernel.org>", inReply, refs)
+			}
+		} else {
+			wantRefs := "<external-parent@kernel.org> " + stagedIDs[0]
+			if inReply != stagedIDs[0] || refs != wantRefs {
+				t.Errorf("prod[%d] In-Reply-To=%q References=%q, want %q / %q", i, inReply, refs, stagedIDs[0], wantRefs)
+			}
+		}
+
+		d, dErr := parsed.Header.Date()
+		if dErr != nil {
+			t.Fatalf("prod[%d] invalid Date header: %v", i, dErr)
+		}
+		if d.Before(beforeProd) {
+			t.Errorf("prod[%d] Date = %v, want refreshed >= %v (not stale 48h old timestamp)", i, d, beforeProd)
+		}
+		if i > 0 && !d.After(prevProdDate) {
+			t.Errorf("prod[%d] Date = %v, want strictly after %v", i, d, prevProdDate)
+		}
+		prevProdDate = d
+	}
+
+	// Sent folder must contain only the 3 production messages.
+	sentFolder, err = db.GetFolderByName(constants.FolderSent)
+	if err != nil || sentFolder == nil {
+		t.Fatalf("GetFolderByName(Sent) after prod send: %v", err)
+	}
+	sentMsgs, err := db.ListMessages(&sentFolder.ID, 20, 0)
+	if err != nil {
+		t.Fatalf("ListMessages(Sent) after prod send: %v", err)
+	}
+	if len(sentMsgs) != 3 {
+		t.Fatalf("Sent folder count = %d, want 3", len(sentMsgs))
+	}
+	for _, sm := range sentMsgs {
+		if strings.HasPrefix(sm.Subject, "[TEST]") {
+			t.Errorf("Sent folder contains unexpected [TEST] message: %q", sm.Subject)
 		}
 	}
 }

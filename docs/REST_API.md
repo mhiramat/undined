@@ -1122,7 +1122,7 @@ Saves human edits to a specific unsent cover letter or patch item, updating its 
 - **Error Responses**: `400 Bad Request`, `404 Not Found`, `409 Conflict` (item already sent or series currently sending).
 
 ### `POST /api/series/{id}/test-send-self`
-Dry-run transmission that sends the series **only** to `smtp.from_email` with a `[TEST]` subject prefix and internal `X-Undine-Series-*` headers stripped. Never marks any items as `sent` and never deletes `Drafts` files.
+Dry-run transmission that sends the series **only** to `smtp.from_email` with a `[TEST]` subject prefix and internal `X-Undine-Series-*` headers stripped. Generates fresh per-run `.test.` `Message-ID`s, clears external `In-Reply-To`, and assigns sequential send-time `Date:` headers so test messages form an isolated thread that never collides with production `Message-ID`s. Does not save copies to local `Sent`, never marks items as `sent`, and never deletes `Drafts` files.
 
 - **Response `200 OK`**:
   ```json

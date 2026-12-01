@@ -183,9 +183,7 @@ func (m *Manager) Wait() {
 	m.wg.Wait()
 }
 
-// StripSeriesHeaders removes internal X-Undine-Series-* tracking headers from a raw RFC 5322 email
-// while leaving all other headers and the body byte-for-byte intact.
-func StripSeriesHeaders(raw string) string {
+func transformRawEmailHeaders(raw string, transform func(headerLines []string) []string) string {
 	normalized := strings.ReplaceAll(raw, "\r\n", "\n")
 	sepIdx := strings.Index(normalized, "\n\n")
 	if sepIdx == -1 {
@@ -193,8 +191,11 @@ func StripSeriesHeaders(raw string) string {
 	}
 	headerPart := normalized[:sepIdx]
 	bodyPart := normalized[sepIdx+2:]
+	kept := transform(strings.Split(headerPart, "\n"))
+	return strings.Join(kept, "\r\n") + "\r\n\r\n" + bodyPart
+}
 
-	headerLines := strings.Split(headerPart, "\n")
+func filterHeaderFields(headerLines []string, handle func(lowerLine, origLine string) (replacement []string, drop bool)) []string {
 	kept := make([]string, 0, len(headerLines))
 	skippingContinuation := false
 	for _, line := range headerLines {
@@ -205,15 +206,54 @@ func StripSeriesHeaders(raw string) string {
 			kept = append(kept, line)
 			continue
 		}
-		lower := strings.ToLower(line)
-		if strings.HasPrefix(lower, "x-undine-series-") {
+		out, drop := handle(strings.ToLower(line), line)
+		if drop {
+			skippingContinuation = true
+			continue
+		}
+		if len(out) > 0 {
+			kept = append(kept, out...)
 			skippingContinuation = true
 			continue
 		}
 		skippingContinuation = false
 		kept = append(kept, line)
 	}
-	return strings.Join(kept, "\r\n") + "\r\n\r\n" + bodyPart
+	return kept
+}
+
+// StripSeriesHeaders removes internal X-Undine-Series-* tracking headers from a raw RFC 5322 email
+// while leaving all other headers and the body byte-for-byte intact.
+func StripSeriesHeaders(raw string) string {
+	return transformRawEmailHeaders(raw, func(headerLines []string) []string {
+		return filterHeaderFields(headerLines, func(lowerLine, _ string) ([]string, bool) {
+			return nil, strings.HasPrefix(lowerLine, "x-undine-series-")
+		})
+	})
+}
+
+func replaceDateHeader(raw string, ts time.Time) string {
+	if ts.IsZero() {
+		ts = time.Now()
+	}
+	dateLine := "Date: " + ts.Format("Mon, 02 Jan 2006 15:04:05 -0700")
+	return transformRawEmailHeaders(raw, func(headerLines []string) []string {
+		replaced := false
+		kept := filterHeaderFields(headerLines, func(lowerLine, _ string) ([]string, bool) {
+			if !strings.HasPrefix(lowerLine, "date:") {
+				return nil, false
+			}
+			if replaced {
+				return nil, true
+			}
+			replaced = true
+			return []string{dateLine}, false
+		})
+		if !replaced {
+			kept = append(kept, dateLine)
+		}
+		return kept
+	})
 }
 
 // ValidatePatchDiff performs lightweight, non-blocking sanity checks on a non-cover-letter patch body.
@@ -736,7 +776,7 @@ func (m *Manager) DiscardSeries(seriesID string) error {
 }
 
 // TestSendSelf transmits the series only to smtp.from_email with [TEST] subject prefix
-// without marking any items as sent or deleting Drafts files.
+// and isolated per-run Message-IDs without writing to Sent, marking items sent, or deleting Drafts files.
 func (m *Manager) TestSendSelf(seriesID string) (int, error) {
 	if m.SMTP == nil {
 		return 0, errors.New("SMTP client not configured")
@@ -749,6 +789,11 @@ func (m *Manager) TestSendSelf(seriesID string) (int, error) {
 		return 0, errors.New("smtp.from_email is not configured")
 	}
 
+	if err := m.acquireMutation(seriesID); err != nil {
+		return 0, err
+	}
+	defer m.releaseMutation(seriesID)
+
 	series, err := m.DB.GetPatchSeriesDraft(seriesID)
 	if err != nil {
 		return 0, err
@@ -757,26 +802,40 @@ func (m *Manager) TestSendSelf(seriesID string) (int, error) {
 		return 0, ErrNotFound
 	}
 
-	rootMsgID := ""
-	if len(series.Items) > 0 {
-		rootMsgID = series.Items[0].RFCMessageID
-	}
+	testNow := time.Now()
+	testTag := smtp.RandomTestSeriesTag()
+	testRootMsgID := ""
 
 	sentCount := 0
-	for _, item := range series.Items {
-		_, body := m.loadDraftMessage(item)
+	for i, item := range series.Items {
+		_, body := m.loadItemMessageForDisplay(item)
+		testMsgID := smtp.GenerateTestSeriesMessageID(testNow, testTag, i+1, fromEmail)
+		if i == 0 {
+			testRootMsgID = testMsgID
+		}
+
 		testItem := *item
+		testItem.RFCMessageID = testMsgID
 		if !strings.HasPrefix(testItem.Subject, "[TEST]") {
 			testItem.Subject = "[TEST] " + testItem.Subject
 		}
 		testSeries := *series
 		testSeries.ToAddrs = []string{fromEmail}
 		testSeries.CcAddrs = nil
+		testSeries.InReplyTo = ""
 		testItem.ExtraTo = nil
 		testItem.ExtraCc = nil
 
-		raw := m.buildItemRawEmail(&testSeries, &testItem, rootMsgID, len(series.Items), body, false)
-		if _, _, err := m.SMTP.SendRawMessage(raw, []string{fromEmail}); err != nil {
+		raw, _ := m.buildItemRawEmailWithMeta(
+			&testSeries,
+			&testItem,
+			testRootMsgID,
+			len(series.Items),
+			body,
+			false,
+			testNow.Add(time.Duration(i)*time.Second),
+		)
+		if _, _, err := m.SMTP.SendRawMessageNoSave(raw, []string{fromEmail}); err != nil {
 			return sentCount, fmt.Errorf("test send item %d failed: %w", item.SeqIndex, err)
 		}
 		sentCount++
@@ -899,8 +958,17 @@ func (m *Manager) runSequentialSend(ctx context.Context, seriesID string) {
 		})
 	}
 
+	var lastSentDate time.Time
+
 	for idx, item := range series.Items {
 		if item.Status == database.SeriesItemStatusSent {
+			if item.SentAt != nil && *item.SentAt != "" {
+				if parsed, parseErr := time.Parse(time.RFC3339Nano, *item.SentAt); parseErr == nil {
+					if sentTrunc := parsed.Truncate(time.Second); sentTrunc.After(lastSentDate) {
+						lastSentDate = sentTrunc
+					}
+				}
+			}
 			continue
 		}
 
@@ -920,15 +988,20 @@ func (m *Manager) runSequentialSend(ctx context.Context, seriesID string) {
 			"total_count": totalCount,
 		})
 
+		sendDate := time.Now().Truncate(time.Second)
+		if !lastSentDate.IsZero() && !sendDate.After(lastSentDate) {
+			sendDate = lastSentDate.Add(time.Second)
+		}
+
 		msg, body := m.loadDraftMessage(item)
 		var rawToSend string
 		if msg != nil && msg.FilePath != "" {
 			if diskBytes, readErr := os.ReadFile(msg.FilePath); readErr == nil && len(diskBytes) > 0 {
-				rawToSend = StripSeriesHeaders(string(diskBytes))
+				rawToSend = replaceDateHeader(StripSeriesHeaders(string(diskBytes)), sendDate)
 			}
 		}
 		if rawToSend == "" {
-			rawToSend = m.buildItemRawEmail(series, item, rootMsgID, totalCount, body, false)
+			rawToSend, _ = m.buildItemRawEmailWithMeta(series, item, rootMsgID, totalCount, body, false, sendDate)
 		}
 
 		effTo := mergeUniqueAddrs(series.ToAddrs, item.ExtraTo)
@@ -952,6 +1025,7 @@ func (m *Manager) runSequentialSend(ctx context.Context, seriesID string) {
 			})
 			return
 		}
+		lastSentDate = sendDate
 
 		// Remove the transmitted draft copy from Drafts (SendRawMessage stored the copy in Sent).
 		if msg != nil {
@@ -964,6 +1038,9 @@ func (m *Manager) runSequentialSend(ctx context.Context, seriesID string) {
 		}
 
 		sentAt := time.Now().UTC()
+		if sendDate.UTC().After(sentAt) {
+			sentAt = sendDate.UTC()
+		}
 		if dbErr := m.DB.UpdatePatchSeriesItemStatus(seriesID, item.SeqIndex, database.SeriesItemStatusSent, "", &sentAt); dbErr != nil {
 			// Critical: halt immediately if persisting sent status fails to avoid risking duplicate sends.
 			log.Printf("[series] CRITICAL: failed to persist sent status for %s[%d]: %v", seriesID, item.SeqIndex, dbErr)

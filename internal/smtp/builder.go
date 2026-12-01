@@ -160,23 +160,60 @@ func encodeAddressList(addrs string) string {
 	return strings.Join(encodedParts, ", ")
 }
 
-// GenerateGitSendEmailMessageID generates a deterministic git-send-email style Message-ID:
-// <YYYYMMDDHHMMSS.<token>-<seq>-<fromEmail>>.
-func GenerateGitSendEmailMessageID(ts time.Time, token int, seq int, fromEmail string) string {
+func sanitizeMessageIDAddr(fromEmail string) string {
+	cleaned := sanitizeHeaderValue(fromEmail)
+	if cleaned != "" {
+		if extracted := mailid.ExtractMsgIDs(cleaned); len(extracted) > 0 {
+			cleaned = extracted[0]
+		} else {
+			cleaned = mailid.CleanMsgID(cleaned)
+		}
+	}
+	if cleaned == "" || !strings.Contains(cleaned, "@") || strings.ContainsAny(cleaned, " \t<>") {
+		return "dev@undined.local"
+	}
+	return cleaned
+}
+
+func normalizeMessageIDParams(ts time.Time, seq int, fromEmail string) (time.Time, int, string) {
 	if ts.IsZero() {
 		ts = time.Now().UTC()
 	}
 	if seq <= 0 {
 		seq = 1
 	}
+	return ts.UTC(), seq, sanitizeMessageIDAddr(fromEmail)
+}
+
+// GenerateGitSendEmailMessageID generates a deterministic git-send-email style Message-ID:
+// <YYYYMMDDHHMMSS.<token>-<seq>-<fromEmail>>.
+func GenerateGitSendEmailMessageID(ts time.Time, token int, seq int, fromEmail string) string {
+	ts, seq, addr := normalizeMessageIDParams(ts, seq, fromEmail)
 	if token < 0 {
 		token = -token
 	}
-	addr := sanitizeHeaderValue(fromEmail)
-	if addr == "" || !strings.Contains(addr, "@") {
-		addr = "dev@undined.local"
+	return fmt.Sprintf("<%s.%05d-%d-%s>", ts.Format("20060102150405"), token%100000, seq, addr)
+}
+
+// RandomTestSeriesTag returns 8 lowercase hex characters identifying a single TestSendSelf run.
+func RandomTestSeriesTag() string {
+	return hex.EncodeToString(randomBytes(4))
+}
+
+// GenerateTestSeriesMessageID generates an isolated Message-ID for self-test dry-runs:
+// <YYYYMMDDHHMMSS.test.<runTag>-<seq>-<fromEmail>>.
+func GenerateTestSeriesMessageID(ts time.Time, runTag string, seq int, fromEmail string) string {
+	ts, seq, addr := normalizeMessageIDParams(ts, seq, fromEmail)
+	tag := strings.Map(func(r rune) rune {
+		if r == '<' || r == '>' || r == ' ' || r == '\t' || r == '\r' || r == '\n' {
+			return -1
+		}
+		return r
+	}, runTag)
+	if tag == "" {
+		tag = RandomTestSeriesTag()
 	}
-	return fmt.Sprintf("<%s.%05d-%d-%s>", ts.UTC().Format("20060102150405"), token%100000, seq, addr)
+	return fmt.Sprintf("<%s.test.%s-%d-%s>", ts.Format("20060102150405"), tag, seq, addr)
 }
 
 func randomBytes(n int) []byte {

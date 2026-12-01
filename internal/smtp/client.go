@@ -115,8 +115,7 @@ func (c *Client) mailFrom(smtpClient *smtp.Client, fromAddr string) error {
 	return err
 }
 
-// SendRawMessage sends raw RFC822 bytes to SMTP recipients and saves a copy into Sent.
-func (c *Client) SendRawMessage(rawEmail string, recipients []string) (bool, string, error) {
+func (c *Client) sendRawSMTP(rawEmail string, recipients []string) (string, error) {
 	cfg := c.Config.SMTP
 	addr := net.JoinHostPort(cfg.Host, strconv.Itoa(cfg.Port))
 	tlsConf := c.getTLSConfig()
@@ -129,33 +128,33 @@ func (c *Client) SendRawMessage(rawEmail string, recipients []string) (bool, str
 	if useSSL {
 		conn, dialErr := tls.Dial("tcp", addr, tlsConf)
 		if dialErr != nil {
-			return false, "", fmt.Errorf("TLS connection to %s failed: %w", addr, dialErr)
+			return "", fmt.Errorf("TLS connection to %s failed: %w", addr, dialErr)
 		}
 		smtpClient, err = smtp.NewClient(conn, cfg.Host)
 		if err != nil {
 			conn.Close()
-			return false, "", fmt.Errorf("SMTP handshake failed: %w", err)
+			return "", fmt.Errorf("SMTP handshake failed: %w", err)
 		}
 	} else {
 		conn, dialErr := net.DialTimeout("tcp", addr, 15*time.Second)
 		if dialErr != nil {
-			return false, "", fmt.Errorf("connection to %s failed: %w", addr, dialErr)
+			return "", fmt.Errorf("connection to %s failed: %w", addr, dialErr)
 		}
 		smtpClient, err = smtp.NewClient(conn, cfg.Host)
 		if err != nil {
 			conn.Close()
-			return false, "", fmt.Errorf("SMTP client initialization failed: %w", err)
+			return "", fmt.Errorf("SMTP client initialization failed: %w", err)
 		}
 
 		if cfg.UseSTARTTLS {
 			ok, _ := smtpClient.Extension("STARTTLS")
 			if !ok {
 				_ = smtpClient.Close() // best-effort close before refusing plaintext fallback
-				return false, "", fmt.Errorf("SMTP server %s does not advertise STARTTLS; refusing plaintext fallback", addr)
+				return "", fmt.Errorf("SMTP server %s does not advertise STARTTLS; refusing plaintext fallback", addr)
 			}
 			if err := smtpClient.StartTLS(tlsConf); err != nil {
 				_ = smtpClient.Close() // best-effort close on STARTTLS error
-				return false, "", fmt.Errorf("STARTTLS negotiation failed: %w", err)
+				return "", fmt.Errorf("STARTTLS negotiation failed: %w", err)
 			}
 		}
 	}
@@ -165,14 +164,14 @@ func (c *Client) SendRawMessage(rawEmail string, recipients []string) (bool, str
 	if cfg.Username != "" && password != "" {
 		auth := smtp.PlainAuth("", cfg.Username, password, cfg.Host)
 		if err := smtpClient.Auth(auth); err != nil {
-			return false, "", fmt.Errorf("SMTP authentication failed for user %s: %w", cfg.Username, err)
+			return "", fmt.Errorf("SMTP authentication failed for user %s: %w", cfg.Username, err)
 		}
 	}
 
 	// Set From
 	fromAddr := cfg.FromEmail
 	if err := c.mailFrom(smtpClient, fromAddr); err != nil {
-		return false, "", fmt.Errorf("SMTP MAIL FROM failed: %w", err)
+		return "", fmt.Errorf("SMTP MAIL FROM failed: %w", err)
 	}
 
 	// Set Recipients
@@ -181,7 +180,7 @@ func (c *Client) SendRawMessage(rawEmail string, recipients []string) (bool, str
 		cleanRcpt = strings.Trim(strings.TrimSpace(cleanRcpt), "<>")
 		if cleanRcpt != "" {
 			if err := smtpClient.Rcpt(cleanRcpt); err != nil {
-				return false, "", fmt.Errorf("SMTP RCPT TO failed for %s: %w", cleanRcpt, err)
+				return "", fmt.Errorf("SMTP RCPT TO failed for %s: %w", cleanRcpt, err)
 			}
 		}
 	}
@@ -189,7 +188,7 @@ func (c *Client) SendRawMessage(rawEmail string, recipients []string) (bool, str
 	// Send Data
 	w, err := smtpClient.Data()
 	if err != nil {
-		return false, "", fmt.Errorf("SMTP DATA command failed: %w", err)
+		return "", fmt.Errorf("SMTP DATA command failed: %w", err)
 	}
 
 	// Ensure CRLF endings for network wire transmission
@@ -197,14 +196,33 @@ func (c *Client) SendRawMessage(rawEmail string, recipients []string) (bool, str
 	crlfBody := strings.ReplaceAll(normalized, "\n", "\r\n")
 
 	if _, err := w.Write([]byte(crlfBody)); err != nil {
+		// Best-effort close on DATA write failure; outer defer closes the TCP connection.
 		_ = w.Close()
-		return false, "", fmt.Errorf("failed to write email body to SMTP: %w", err)
+		return "", fmt.Errorf("failed to write email body to SMTP: %w", err)
 	}
 	if err := w.Close(); err != nil {
-		return false, "", fmt.Errorf("failed to close SMTP data stream: %w", err)
+		return "", fmt.Errorf("failed to close SMTP data stream: %w", err)
 	}
 
+	// Best-effort QUIT after SMTP DATA succeeded; defer smtpClient.Close() ensures teardown.
 	_ = smtpClient.Quit()
+	return crlfBody, nil
+}
+
+// SendRawMessageNoSave sends raw RFC822 bytes to SMTP recipients without saving a copy into Sent.
+func (c *Client) SendRawMessageNoSave(rawEmail string, recipients []string) (bool, string, error) {
+	if _, err := c.sendRawSMTP(rawEmail, recipients); err != nil {
+		return false, "", err
+	}
+	return true, "Email sent successfully", nil
+}
+
+// SendRawMessage sends raw RFC822 bytes to SMTP recipients and saves a copy into Sent.
+func (c *Client) SendRawMessage(rawEmail string, recipients []string) (bool, string, error) {
+	crlfBody, err := c.sendRawSMTP(rawEmail, recipients)
+	if err != nil {
+		return false, "", err
+	}
 
 	// Save copy to Sent mailbox
 	if c.Maildir != nil && c.DB != nil {
