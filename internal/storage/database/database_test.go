@@ -991,3 +991,191 @@ func TestEnqueueIMAPTagSync(t *testing.T) {
 		t.Errorf("queued tags = add:%v remove:%v, want add:[$cl_1] remove:[$cl_2]", items[0].AddTags, items[0].RemoveTags)
 	}
 }
+
+func TestUpsertHeaderSummaryUIDOrderingAndCacheInvalidation(t *testing.T) {
+	tmpDir := t.TempDir()
+	db, err := NewDatabase(filepath.Join(tmpDir, "upsert_uid_guard.db"))
+	if err != nil {
+		t.Fatalf("NewDatabase failed: %v", err)
+	}
+	defer db.Close()
+
+	folder, err := db.GetOrCreateFolder("INBOX", true)
+	if err != nil || folder == nil {
+		t.Fatalf("GetOrCreateFolder(INBOX) failed: %v", err)
+	}
+
+	const sharedMsgID = "dup-uid-test@kernel.org"
+	uid100 := uint32(100)
+	uid200 := uint32(200)
+
+	// 1. Seed hydrated message at UID 100.
+	origID, err := db.UpsertMessage(MessageRecord{
+		MessageID:      sharedMsgID,
+		FolderID:       folder.ID,
+		IMAPUID:        &uid100,
+		FilePath:       "old.eml",
+		Subject:        "[TEST] old",
+		FromName:       "Kernel Developer",
+		FromAddr:       "dev@kernel.org",
+		Date:           "Mon, 30 Nov 2026 01:00:00 +0000",
+		EpochTimestamp: 1796000400,
+		BodyPlain:      "old body",
+		IsPatch:        true,
+		IsRead:         true,
+		Flags:          `\Seen $cl_1`,
+	})
+	if err != nil {
+		t.Fatalf("UpsertMessage(uid100) failed: %v", err)
+	}
+
+	// 2. Re-syncing the same UID 100 must preserve cached body fields.
+	sameUIDRowID, err := db.UpsertHeaderSummary(MessageRecord{
+		MessageID:      sharedMsgID,
+		FolderID:       folder.ID,
+		IMAPUID:        &uid100,
+		Subject:        "[TEST] old",
+		FromName:       "Kernel Developer",
+		FromAddr:       "dev@kernel.org",
+		Date:           "Mon, 30 Nov 2026 01:00:00 +0000",
+		EpochTimestamp: 1796000400,
+		IsRead:         true,
+		Flags:          `\Seen $cl_1`,
+	})
+	if err != nil {
+		t.Fatalf("UpsertHeaderSummary(same uid100) failed: %v", err)
+	}
+	if sameUIDRowID != origID {
+		t.Errorf("UpsertHeaderSummary(same uid100) id = %d, want %d", sameUIDRowID, origID)
+	}
+	afterSame, err := db.GetMessageByID(origID)
+	if err != nil {
+		t.Fatalf("GetMessageByID after same UID sync failed: %v", err)
+	}
+	if afterSame.FilePath != "old.eml" || afterSame.BodyPlain != "old body" || !afterSame.IsPatch {
+		t.Errorf("same-UID sync altered cached fields: file_path=%q body_plain=%q is_patch=%v, want old.eml / old body / true",
+			afterSame.FilePath, afterSame.BodyPlain, afterSame.IsPatch)
+	}
+
+	// 3. Syncing newer UID 200 with the same Message-ID must update metadata and clear stale cached body fields.
+	newerRowID, err := db.UpsertHeaderSummary(MessageRecord{
+		MessageID:      sharedMsgID,
+		FolderID:       folder.ID,
+		IMAPUID:        &uid200,
+		Subject:        "[PATCH] prod",
+		FromName:       "Kernel Developer",
+		FromAddr:       "dev@kernel.org",
+		Date:           "Tue, 01 Dec 2026 02:00:00 +0000",
+		EpochTimestamp: 1796090400,
+		IsRead:         true,
+		Flags:          `\Seen $cl_2`,
+	})
+	if err != nil {
+		t.Fatalf("UpsertHeaderSummary(uid200) failed: %v", err)
+	}
+	if newerRowID != origID {
+		t.Errorf("UpsertHeaderSummary(uid200) id = %d, want %d", newerRowID, origID)
+	}
+	afterNewer, err := db.GetMessageByID(origID)
+	if err != nil {
+		t.Fatalf("GetMessageByID after UID 200 sync failed: %v", err)
+	}
+	if afterNewer.IMAPUID == nil {
+		t.Fatalf("afterNewer.IMAPUID = nil, want %d", uid200)
+	}
+	if *afterNewer.IMAPUID != uid200 {
+		t.Errorf("imap_uid = %d, want %d", *afterNewer.IMAPUID, uid200)
+	}
+	if afterNewer.Subject != "[PATCH] prod" {
+		t.Errorf("subject = %q, want %q", afterNewer.Subject, "[PATCH] prod")
+	}
+	if afterNewer.FilePath != "" || afterNewer.BodyPlain != "" || afterNewer.IsPatch {
+		t.Errorf("stale cache not cleared: file_path=%q body_plain=%q is_patch=%v, want empty / empty / false",
+			afterNewer.FilePath, afterNewer.BodyPlain, afterNewer.IsPatch)
+	}
+
+	readTags := func() []string {
+		t.Helper()
+		var out []string
+		rows, qErr := db.DB.Query("SELECT tag FROM email_tags WHERE email_id = ? ORDER BY tag;", origID)
+		if qErr != nil {
+			t.Fatalf("query email_tags failed: %v", qErr)
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var tag string
+			if scanErr := rows.Scan(&tag); scanErr != nil {
+				t.Fatalf("scan email_tags failed: %v", scanErr)
+			}
+			out = append(out, tag)
+		}
+		if rowsErr := rows.Err(); rowsErr != nil {
+			t.Fatalf("iterate email_tags failed: %v", rowsErr)
+		}
+		return out
+	}
+
+	if tags := readTags(); len(tags) != 1 || tags[0] != "$cl_2" {
+		t.Errorf("email_tags after UID 200 sync = %v, want [$cl_2]", tags)
+	}
+
+	// 4. Hydrate UID 200 with full production body.
+	if _, err := db.UpsertMessage(MessageRecord{
+		MessageID:      sharedMsgID,
+		FolderID:       folder.ID,
+		IMAPUID:        &uid200,
+		FilePath:       "prod.eml",
+		Subject:        "[PATCH] prod",
+		FromName:       "Kernel Developer",
+		FromAddr:       "dev@kernel.org",
+		Date:           "Tue, 01 Dec 2026 02:00:00 +0000",
+		EpochTimestamp: 1796090400,
+		BodyPlain:      "prod body",
+		IsPatch:        true,
+		IsRead:         true,
+		Flags:          `\Seen $cl_2`,
+	}); err != nil {
+		t.Fatalf("UpsertMessage(uid200) failed: %v", err)
+	}
+
+	// 5. Re-syncing older UID 100 must be ignored without overwriting UID 200, cached body, or email_tags.
+	skippedID, err := db.UpsertHeaderSummary(MessageRecord{
+		MessageID:      sharedMsgID,
+		FolderID:       folder.ID,
+		IMAPUID:        &uid100,
+		Subject:        "[TEST] old",
+		FromName:       "Kernel Developer",
+		FromAddr:       "dev@kernel.org",
+		Date:           "Mon, 30 Nov 2026 01:00:00 +0000",
+		EpochTimestamp: 1796000400,
+		IsRead:         true,
+		Flags:          `\Seen $cl_1`,
+	})
+	if err != nil {
+		t.Fatalf("UpsertHeaderSummary(stale uid100) failed: %v", err)
+	}
+	if skippedID != origID {
+		t.Errorf("UpsertHeaderSummary(stale uid100) id = %d, want %d", skippedID, origID)
+	}
+	afterOlder, err := db.GetMessageByID(origID)
+	if err != nil {
+		t.Fatalf("GetMessageByID after stale UID 100 sync failed: %v", err)
+	}
+	if afterOlder.IMAPUID == nil {
+		t.Fatalf("afterOlder.IMAPUID = nil, want %d", uid200)
+	}
+	if *afterOlder.IMAPUID != uid200 {
+		t.Errorf("imap_uid = %d, want %d (older UID regressed newer UID)", *afterOlder.IMAPUID, uid200)
+	}
+	if afterOlder.Subject != "[PATCH] prod" || afterOlder.FilePath != "prod.eml" || afterOlder.BodyPlain != "prod body" || !afterOlder.IsPatch {
+		t.Errorf("older UID overwrote newer UID state: subject=%q file_path=%q body_plain=%q is_patch=%v, want [PATCH] prod / prod.eml / prod body / true",
+			afterOlder.Subject, afterOlder.FilePath, afterOlder.BodyPlain, afterOlder.IsPatch)
+	}
+	if afterOlder.Flags != `\Seen $cl_2` {
+		t.Errorf("flags after stale UID 100 sync = %q, want %q", afterOlder.Flags, `\Seen $cl_2`)
+	}
+
+	if tags := readTags(); len(tags) != 1 || tags[0] != "$cl_2" {
+		t.Errorf("email_tags after stale UID 100 sync = %v, want [$cl_2]", tags)
+	}
+}

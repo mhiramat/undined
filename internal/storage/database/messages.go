@@ -265,6 +265,21 @@ func (d *Database) UpsertHeaderSummary(rec MessageRecord) (int64, error) {
 	) VALUES (?, ?, ?, '', ?, ?, ?, ?, ?, ?, ?, ?, ?, '', 0, ?, ?, 0, ?, ?)
 	ON CONFLICT(folder_id, message_id) DO UPDATE SET
 		imap_uid = COALESCE(excluded.imap_uid, messages.imap_uid),
+		file_path = CASE
+			WHEN excluded.imap_uid IS NOT NULL AND messages.imap_uid IS NOT NULL AND excluded.imap_uid != messages.imap_uid
+			THEN ''
+			ELSE messages.file_path
+		END,
+		body_plain = CASE
+			WHEN excluded.imap_uid IS NOT NULL AND messages.imap_uid IS NOT NULL AND excluded.imap_uid != messages.imap_uid
+			THEN ''
+			ELSE messages.body_plain
+		END,
+		is_patch = CASE
+			WHEN excluded.imap_uid IS NOT NULL AND messages.imap_uid IS NOT NULL AND excluded.imap_uid != messages.imap_uid
+			THEN 0
+			ELSE messages.is_patch
+		END,
 		subject = excluded.subject,
 		from_name = excluded.from_name,
 		from_addr = excluded.from_addr,
@@ -277,10 +292,11 @@ func (d *Database) UpsertHeaderSummary(rec MessageRecord) (int64, error) {
 		is_read = excluded.is_read,
 		is_replied = CASE WHEN excluded.is_replied = 1 OR messages.is_replied = 1 THEN 1 ELSE 0 END,
 		flags = excluded.flags,
-		review_commit_id = COALESCE(excluded.review_commit_id, messages.review_commit_id);
+		review_commit_id = COALESCE(excluded.review_commit_id, messages.review_commit_id)
+	WHERE messages.imap_uid IS NULL OR excluded.imap_uid IS NULL OR excluded.imap_uid >= messages.imap_uid;
 	`
 
-	_, err := d.DB.Exec(
+	res, err := d.DB.Exec(
 		query,
 		rec.MessageID, rec.FolderID, rec.IMAPUID, rec.Subject, rec.FromName, rec.FromAddr,
 		rec.ToAddr, rec.CcAddr, rec.Date, rec.EpochTimestamp, rec.InReplyTo,
@@ -288,6 +304,20 @@ func (d *Database) UpsertHeaderSummary(rec MessageRecord) (int64, error) {
 	)
 	if err != nil {
 		return 0, fmt.Errorf("failed to insert header summary: %w", err)
+	}
+	rowsAffected, err := res.RowsAffected()
+	if err != nil {
+		return 0, fmt.Errorf("failed to inspect affected rows for header summary %q: %w", rec.MessageID, err)
+	}
+	if rowsAffected == 0 {
+		var existingID int64
+		if err := d.DB.QueryRow(
+			"SELECT id FROM messages WHERE folder_id = ? AND message_id = ?;",
+			rec.FolderID, rec.MessageID,
+		).Scan(&existingID); err != nil {
+			return 0, fmt.Errorf("failed to resolve skipped header summary id for %q: %w", rec.MessageID, err)
+		}
+		return existingID, nil
 	}
 	return d.finalizeUpsertMessage(rec.FolderID, rec.MessageID, rec.ToAddr, rec.CcAddr, rec.Flags, "header summary")
 }

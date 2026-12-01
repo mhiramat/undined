@@ -56,6 +56,13 @@ Guidelines and invariants for agentic development on the Undine Linux kernel mai
   summaries fail to download or return empty payloads. They must set
   `status = "error"`, record the error detail, and halt batch processing so
   subsequent automatic polling does not skip missing messages.
+- **Duplicate `Message-ID` UID Ordering & Cache Invalidation**:
+  `UpsertHeaderSummary` must never allow an older duplicate `imap_uid`
+  (`excluded.imap_uid < messages.imap_uid`) to overwrite a newer copy on the
+  same `(folder_id, message_id)` conflict (returning the existing row ID
+  unchanged when skipped), and whenever a newer `imap_uid` replaces an older
+  one it must clear stale cached `file_path`, `body_plain`, and `is_patch`
+  fields so on-demand hydration fetches the newer message body.
 
 ## 10. Active Configuration Presentation Invariant
 - **No Raw Config File Echoing**: Never display configuration files
