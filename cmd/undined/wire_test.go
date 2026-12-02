@@ -18,6 +18,8 @@ func newWireTestConfig(t *testing.T, tmpDir string) *config.Config {
 	cfg.General.DataDir = tmpDir
 	cfg.General.DBPath = filepath.Join(tmpDir, "wire.db")
 	cfg.General.MaildirPath = filepath.Join(tmpDir, "maildir")
+	cfg.General.LogFile = filepath.Join(tmpDir, "undined.log")
+	cfg.General.PIDFile = filepath.Join(tmpDir, "undined.pid")
 	cfg.SMTP.FromName = "Kernel Developer"
 	cfg.SMTP.FromEmail = "dev@kernel.org"
 	cfg.IMAP.Username = ""

@@ -55,6 +55,8 @@ func setupTestAPIServer(t *testing.T) (*Server, *database.Database, string, stri
 	cfg.General.DataDir = tmpDir
 	cfg.General.MaildirPath = mailPath
 	cfg.General.DBPath = dbPath
+	cfg.General.LogFile = filepath.Join(tmpDir, "undined.log")
+	cfg.General.PIDFile = filepath.Join(tmpDir, "undined.pid")
 
 	frontendDir := filepath.Join(tmpDir, "frontend")
 	_ = os.MkdirAll(filepath.Join(frontendDir, "src"), 0755)
@@ -893,6 +895,8 @@ func TestAPIConsistencyAndReturnValues(t *testing.T) {
 	cfg.General.MaildirPath = maildirPath
 	cfg.General.DBPath = dbPath
 	cfg.General.KernelGitDir = tempDir
+	cfg.General.LogFile = filepath.Join(tempDir, "undined.log")
+	cfg.General.PIDFile = filepath.Join(tempDir, "undined.pid")
 	cfg.SMTP.FromName = "Kernel Developer"
 	cfg.SMTP.FromEmail = "dev@example.com"
 	cfg.Patchwork.Enabled = true
@@ -2348,6 +2352,8 @@ func TestTranslateMessageAPI_SuccessAndServerOffline(t *testing.T) {
 	cfg.General.DataDir = tempDir
 	cfg.General.MaildirPath = maildirPath
 	cfg.General.DBPath = dbPath
+	cfg.General.LogFile = filepath.Join(tempDir, "undined.log")
+	cfg.General.PIDFile = filepath.Join(tempDir, "undined.pid")
 	cfg.Translate.URL = translateSrv.URL
 	cfg.Translate.TargetLang = "ja"
 

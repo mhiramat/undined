@@ -27,9 +27,11 @@ func setupTriageTestServer(t *testing.T) (*Server, *database.Database, *maildir.
 	logPath := filepath.Join(tmpDir, "undined.log")
 
 	cfg := config.NewDefaultConfig()
+	cfg.General.DataDir = tmpDir
 	cfg.General.DBPath = dbPath
 	cfg.General.MaildirPath = mdPath
 	cfg.General.LogFile = logPath
+	cfg.General.PIDFile = filepath.Join(tmpDir, "undined.pid")
 	cfg.SMTP.FromName = "Kernel Developer"
 	cfg.SMTP.FromEmail = "dev@kernel.org"
 	cfg.SMTP.Aliases = []string{"dev@example.com"}

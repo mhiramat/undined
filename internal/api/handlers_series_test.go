@@ -23,15 +23,21 @@ import (
 
 func TestSeriesRESTEndpoints(t *testing.T) {
 	tmpDir := t.TempDir()
-	db, err := database.NewDatabase(filepath.Join(tmpDir, "api-series.db"))
+	dbPath := filepath.Join(tmpDir, "api-series.db")
+	maildirPath := filepath.Join(tmpDir, "maildir")
+	db, err := database.NewDatabase(dbPath)
 	if err != nil {
 		t.Fatalf("NewDatabase failed: %v", err)
 	}
 	defer db.Close()
 
-	store := maildir.NewMaildirStore(filepath.Join(tmpDir, "maildir"))
+	store := maildir.NewMaildirStore(maildirPath)
 	cfg := config.NewDefaultConfig()
 	cfg.General.DataDir = tmpDir
+	cfg.General.DBPath = dbPath
+	cfg.General.MaildirPath = maildirPath
+	cfg.General.LogFile = filepath.Join(tmpDir, "undined.log")
+	cfg.General.PIDFile = filepath.Join(tmpDir, "undined.pid")
 	cfg.SMTP.FromName = "Kernel Developer"
 	cfg.SMTP.FromEmail = "dev@kernel.org"
 

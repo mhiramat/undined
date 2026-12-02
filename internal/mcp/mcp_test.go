@@ -46,9 +46,11 @@ func setupTestMCPEnv(t *testing.T) (*Server, *database.Database, *maildir.Maildi
 	maildirPath := filepath.Join(tmpDir, "maildir")
 
 	cfg := config.NewDefaultConfig()
+	cfg.General.DataDir = tmpDir
 	cfg.General.DBPath = dbPath
 	cfg.General.MaildirPath = maildirPath
 	cfg.General.LogFile = filepath.Join(tmpDir, "undined.log")
+	cfg.General.PIDFile = filepath.Join(tmpDir, "undined.pid")
 	cfg.SMTP.FromName = "Dev"
 	cfg.SMTP.FromEmail = "dev@kernel.org"
 
@@ -1025,6 +1027,11 @@ func TestMCPWriteDraftWithAttachments(t *testing.T) {
 	}
 
 	// Verify sensitive UndineD files (direct and via symlink) cannot be attached via MCP
+	cleanDataDir := filepath.Clean(server.Config.General.DataDir)
+	cleanTempRoot := filepath.Clean(os.TempDir())
+	if !isPathWithin(cleanDataDir, cleanTempRoot) || cleanDataDir == cleanTempRoot {
+		t.Fatalf("server.Config.General.DataDir = %q, want isolated directory inside %q", cleanDataDir, cleanTempRoot)
+	}
 	tokenPath := filepath.Join(server.Config.General.DataDir, "auth_token")
 	if err := os.WriteFile(tokenPath, []byte("secret-token-value"), 0600); err != nil {
 		t.Fatalf("os.WriteFile(auth_token) failed: %v", err)

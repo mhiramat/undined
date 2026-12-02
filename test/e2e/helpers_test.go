@@ -177,6 +177,8 @@ func setupE2EEnv(t *testing.T) *E2EEnv {
 	cfg.General.DataDir = workspaceDir
 	cfg.General.MaildirPath = maildirPath
 	cfg.General.DBPath = dbPath
+	cfg.General.LogFile = filepath.Join(workspaceDir, "undined.log")
+	cfg.General.PIDFile = filepath.Join(workspaceDir, "undined.pid")
 	cfg.General.KernelGitDir = kernelGitDir
 	cfg.General.Host = "127.0.0.1"
 

@@ -119,13 +119,19 @@ func TestRenewTokenAndNoServerFlags(t *testing.T) {
 	}
 
 	dataDir := filepath.Join(tmpDir, "data")
+	dbPath := filepath.Join(tmpDir, "test.db")
+	maildirPath := filepath.Join(tmpDir, "maildir")
+	pidPath := filepath.Join(tmpDir, "test.pid")
 	cfgPath := filepath.Join(tmpDir, "config.toml")
 	cfgContent := fmt.Sprintf(`[general]
-data_dir = "%s"
+data_dir = %q
+db_path = %q
+maildir_path = %q
+pid_file = %q
 host = "127.0.0.1"
 port = 18080
-log_file = "%s"
-`, dataDir, filepath.Join(tmpDir, "test.log"))
+log_file = %q
+`, dataDir, dbPath, maildirPath, pidPath, filepath.Join(tmpDir, "test.log"))
 	if err := os.WriteFile(cfgPath, []byte(cfgContent), 0644); err != nil {
 		t.Fatalf("failed to write config: %v", err)
 	}
@@ -203,18 +209,22 @@ func TestDaemonAndQuitFlags(t *testing.T) {
 	}
 
 	dataDir := filepath.Join(tmpDir, "data")
+	dbPath := filepath.Join(tmpDir, "daemon.db")
+	maildirPath := filepath.Join(tmpDir, "maildir")
 	pidPath := filepath.Join(tmpDir, "test.pid")
 	logPath := filepath.Join(tmpDir, "daemon.log")
 	cfgPath := filepath.Join(tmpDir, "config.toml")
 	port := 28080
 
 	cfgContent := fmt.Sprintf(`[general]
-data_dir = "%s"
+data_dir = %q
+db_path = %q
+maildir_path = %q
 host = "127.0.0.1"
 port = %d
-log_file = "%s"
-pid_file = "%s"
-`, dataDir, port, logPath, pidPath)
+log_file = %q
+pid_file = %q
+`, dataDir, dbPath, maildirPath, port, logPath, pidPath)
 	if err := os.WriteFile(cfgPath, []byte(cfgContent), 0644); err != nil {
 		t.Fatalf("failed to write config: %v", err)
 	}
@@ -349,18 +359,22 @@ func TestForegroundPIDFile(t *testing.T) {
 	}
 
 	dataDir := filepath.Join(tmpDir, "data")
+	dbPath := filepath.Join(tmpDir, "foreground.db")
+	maildirPath := filepath.Join(tmpDir, "maildir")
 	pidPath := filepath.Join(tmpDir, "foreground.pid")
 	logPath := filepath.Join(tmpDir, "foreground.log")
 	cfgPath := filepath.Join(tmpDir, "config.toml")
 	port := 28081
 
 	cfgContent := fmt.Sprintf(`[general]
-data_dir = "%s"
+data_dir = %q
+db_path = %q
+maildir_path = %q
 host = "127.0.0.1"
 port = %d
-log_file = "%s"
-pid_file = "%s"
-`, dataDir, port, logPath, pidPath)
+log_file = %q
+pid_file = %q
+`, dataDir, dbPath, maildirPath, port, logPath, pidPath)
 	if err := os.WriteFile(cfgPath, []byte(cfgContent), 0644); err != nil {
 		t.Fatalf("failed to write config: %v", err)
 	}
