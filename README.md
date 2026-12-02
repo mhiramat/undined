@@ -137,7 +137,7 @@ UndineD follows the **XDG Base Directory Specification**:
 UndineD provides a built-in `undined config` CLI tool to inspect, edit, and validate configuration safely without risking syntax errors or displaying obsolete settings.
 
 #### 1. Show Active Configuration (`undined config show`)
-Displays all active configuration settings grouped by section. Any setting that has not been explicitly configured is shown with its default value preceded by a `#` comment symbol:
+Displays all active configuration settings grouped by section. Any setting that has not been explicitly configured is shown with its default value preceded by a `#` comment symbol. Plaintext secrets (`imap.password`, `smtp.password`, `patchwork.token`) are automatically masked as `"[REDACTED]"`:
 
 ```bash
 undined config show
@@ -159,6 +159,11 @@ db_path = "~/.local/share/undined/undine.db"
 editor_cmd = "foot -e nvim +{line} {file}"
 reply_use_external_editor = false
 kernel_git_dir = "~/linux"
+# composer_window_mode = "modal"
+# allow_external_fonts = false
+# allowed_hosts = []
+# allowed_origins = []
+# browser_cmd = ""
 log_file = "~/.cache/undined/undined.log"
 log_level = "info"
 # pid_file = "~/.local/share/undined/undined.pid"
@@ -253,6 +258,12 @@ undined config set patchwork.delegate-users '["dev", "reviewer"]'
 
 # Set IMAP poll interval
 undined config set imap.poll_interval_seconds 120
+
+# Allow a ChromeOS Crostini VM hostname for automatic port forwarding
+undined config set general.allowed_hosts penguin.linux.test
+
+# Optional: opt in to loading JetBrains Mono from Google Fonts (default: false)
+undined config set general.allow_external_fonts true
 ```
 
 #### 5. Show Configuration File Path (`undined config path`)
@@ -286,6 +297,12 @@ maildir_path = "~/.local/share/undined/maildir"
 db_path = "~/.local/share/undined/undine.db"
 log_file = "~/.cache/undined/undined.log"
 log_level = "info"
+# Optional: load JetBrains Mono from Google Fonts instead of local monospace fonts (default: false)
+# allow_external_fonts = false
+# Optional: extra trusted Host headers for VM auto-forwarding (e.g. ChromeOS Crostini) or proxies
+# allowed_hosts = ["penguin.linux.test"]
+# Optional: extra trusted Origins (e.g. an HTTPS reverse proxy)
+# allowed_origins = ["https://undine.example.internal"]
 
 [imap]
 host = "imap.example.com"
@@ -420,6 +437,36 @@ make build && make install-desktop
 make uninstall-desktop
 ```
 Right-clicking the UndineD desktop launcher icon provides a **Quit UndineD Daemon** action (`undined --quit`).
+
+#### Remote Access via SSH & VM Port Forwarding
+UndineD enforces strict DNS-rebinding (`Host` header) and CSRF (`Origin` / `Referer` + `Sec-Fetch-Site` + JSON `Content-Type`) protections while supporting common remote tunneling workflows:
+
+- **SSH Local Port Forwarding (Zero Configuration)**:
+  Forward any local port to the remote UndineD loopback port:
+  ```bash
+  ssh -L 18080:127.0.0.1:8080 <remote-host>
+  ```
+  Then open `http://127.0.0.1:18080` (or `http://localhost:18080`) in your local browser. Because UndineD validates that `Origin`/`Referer` matches the validated `Host` header (`scheme://host:port`) together with `Sec-Fetch-Site: same-origin`, arbitrary forwarded local ports work out of the box while cross-port localhost CSRF (e.g., from another local app on `:3000`) remains blocked.
+- **ChromeOS VM (Crostini) Automatic Port Forwarding & Custom Hostnames**:
+  When accessing UndineD via an auto-forwarded VM hostname such as `penguin.linux.test`, explicitly trust that hostname in `[general] allowed_hosts` (and restart `undined`):
+  ```bash
+  undined config set general.allowed_hosts penguin.linux.test
+  ```
+  ```toml
+  [general]
+  allowed_hosts = ["penguin.linux.test"]
+  ```
+  Once registered, any automatically assigned port on `penguin.linux.test` is permitted for same-origin requests. Wildcard entries (such as `*` or `*.example.com`) are rejected.
+- **HTTPS Reverse Proxy**:
+  If terminating TLS in front of UndineD, add both the proxy hostname and external HTTPS origin:
+  ```toml
+  [general]
+  allowed_hosts = ["undine.example.internal"]
+  allowed_origins = ["https://undine.example.internal"]
+  ```
+- **API & Font Security Defaults**:
+  - REST API endpoints (`/api/*`) accept only `Authorization: Bearer <token>` or the `HttpOnly; SameSite=Strict` session cookie (`?token=` is restricted to the `/` login bootstrap redirect).
+  - External Google Fonts loading is disabled by default (`[general] allow_external_fonts = false`) so the Web UI runs with zero external network requests under a self-hosted Content Security Policy. To opt in to loading `JetBrains Mono` from Google Fonts, set `undined config set general.allow_external_fonts true`.
 
 #### Command-Line Flags
 | Flag | Shorthand | Description | Default |
