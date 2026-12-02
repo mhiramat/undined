@@ -389,6 +389,24 @@ Press `Ctrl+C` or send `SIGTERM` to stop gracefully.
 
 Open the Web UI URL in your browser to access the Sylpheed-style 3-pane review interface.
 
+#### Standalone Desktop App Mode (`--open-app`)
+To launch UndineD directly into a dedicated, chromeless desktop application window (no browser tabs or address bar) without manual token entry:
+```bash
+# Foreground server + standalone app window
+./bin/undined --open-app
+
+# Or background daemon + standalone app window
+./bin/undined --daemon --open-app
+
+# Override browser executable explicitly (or set [general] browser_cmd in config.toml)
+./bin/undined --open-app --browser chromium
+```
+
+**Security & Window Isolation**:
+- `--open-app` never places the persistent `auth_token` in `/proc/<pid>/cmdline`. Instead, UndineD mints an in-memory **256-bit single-use bootstrap token** (30s TTL) and opens `http://127.0.0.1:<port>/?bootstrap=<nonce>`. On first visit, the token is atomically consumed, exchanged for the `HttpOnly; SameSite=Strict` session cookie, and any replay returns `401 Unauthorized`.
+- Chromium-family browsers (`google-chrome`, `google-chrome-stable`, `chromium`, `chromium-browser`, `brave-browser`, `microsoft-edge`, `microsoft-edge-stable`) are launched with `--app=<url>` and `--class=UndineMail`; if none are found, UndineD falls back to `xdg-open`.
+- Desktop environments can associate a custom launcher entry (`~/.local/share/applications/undine-mail.desktop`) using `StartupWMClass=UndineMail` and `Icon=<repo>/frontend/icon.png`.
+
 #### Command-Line Flags
 | Flag | Shorthand | Description | Default |
 |---|---|---|---|
@@ -403,6 +421,8 @@ Open the Web UI URL in your browser to access the Sylpheed-style 3-pane review i
 | `--config-edit` | `--edit-config` | Open `config.toml` in `$EDITOR` with syntax validation | |
 | `--host <host>` | | Host interface to bind Web UI | `127.0.0.1` (or from config) |
 | `--port <port>` | `-p <port>` | Port number to bind Web UI | `8080` (or from config) |
+| `--open-app` | | Automatically open Web UI in a standalone Chromium `--app` window (uses a single-use bootstrap token) | `false` |
+| `--browser <cmd>` | | Browser executable or path for `--open-app` (overrides `[general] browser_cmd`) | `""` (auto-detect) |
 | `--mcp-stdio` | | Run in MCP JSON-RPC 2.0 STDIO mode | `false` |
 | `--log-level <lvl>` | | Log level (`debug`, `info`, `warning`, `error`) | `info` |
 | `--renew-token` | | Renew authentication token (generates a new token and overwrites auth_token file) | `false` |

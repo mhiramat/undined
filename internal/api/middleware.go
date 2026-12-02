@@ -7,8 +7,10 @@ import (
 	"mime"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"time"
 
@@ -65,7 +67,8 @@ func (s *Server) SecurityMiddleware(next http.Handler) http.Handler {
 		isExempt := path == "/" ||
 			path == "/login" ||
 			strings.HasPrefix(path, "/src/") ||
-			strings.HasPrefix(path, "/favicon")
+			strings.HasPrefix(path, "/favicon") ||
+			path == "/icon.png"
 
 		// 2. Origin Validation on state-changing requests (CSRF protection)
 		if r.Method == http.MethodPost || r.Method == http.MethodPut ||
@@ -122,7 +125,7 @@ func (s *Server) SecurityMiddleware(next http.Handler) http.Handler {
 func (s *Server) CacheControlMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		p := r.URL.Path
-		if p == "/" || p == "/login" || strings.HasPrefix(p, "/src/") || strings.HasPrefix(p, "/favicon") {
+		if p == "/" || p == "/login" || strings.HasPrefix(p, "/src/") || strings.HasPrefix(p, "/favicon") || p == "/icon.png" {
 			w.Header().Set("Cache-Control", "no-cache, no-store, must-revalidate")
 			w.Header().Set("Pragma", "no-cache")
 			w.Header().Set("Expires", "0")
@@ -207,22 +210,7 @@ func (s *Server) AccessLogMiddleware(next http.Handler) http.Handler {
 			clientIP = host
 		}
 
-		uri := r.URL.RequestURI()
-		if uri == "" {
-			uri = r.URL.String()
-			if uri == "" {
-				uri = path
-			}
-		}
-
-		// Redact token query parameter to prevent logging credentials
-		if r.URL.Query().Has("token") {
-			u := *r.URL
-			q := u.Query()
-			q.Set("token", "REDACTED")
-			u.RawQuery = q.Encode()
-			uri = u.RequestURI()
-		}
+		uri := redactRequestURI(r.URL)
 
 		statusText := http.StatusText(status)
 		if statusText == "" {
@@ -236,3 +224,42 @@ func (s *Server) AccessLogMiddleware(next http.Handler) http.Handler {
 	})
 }
 
+var querySecretParamRe = regexp.MustCompile(`(^|[&;])(token|bootstrap)=[^&;]*`)
+
+func redactRequestURI(u *url.URL) string {
+	if u == nil {
+		return ""
+	}
+	if u.RawQuery != "" {
+		q, err := url.ParseQuery(u.RawQuery)
+		if err == nil {
+			changed := false
+			for _, key := range []string{"token", "bootstrap"} {
+				if q.Has(key) {
+					q.Set(key, "REDACTED")
+					changed = true
+				}
+			}
+			if changed {
+				cloned := *u
+				cloned.RawQuery = q.Encode()
+				return cloned.RequestURI()
+			}
+		} else {
+			scrubbed := querySecretParamRe.ReplaceAllString(u.RawQuery, `${1}${2}=REDACTED`)
+			if scrubbed != u.RawQuery {
+				cloned := *u
+				cloned.RawQuery = scrubbed
+				return cloned.RequestURI()
+			}
+		}
+	}
+	uri := u.RequestURI()
+	if uri != "" {
+		return uri
+	}
+	if full := u.String(); full != "" {
+		return full
+	}
+	return u.Path
+}

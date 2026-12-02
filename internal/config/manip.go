@@ -130,6 +130,7 @@ func GetConfigValue(cfg *Config, keyPath string) (string, error) {
 				"terminal_cmd":              cfg.General.TerminalCmd,
 				"reply_use_external_editor": cfg.General.ReplyUseExternalEditor,
 				"kernel_git_dir":            cfg.General.KernelGitDir,
+				"browser_cmd":               cfg.General.BrowserCmd,
 				"pid_file":                  cfg.General.PIDFile,
 				"log_file":                  cfg.General.LogFile,
 				"log_level":                 cfg.General.LogLevel,
@@ -156,6 +157,8 @@ func GetConfigValue(cfg *Config, keyPath string) (string, error) {
 			return strconv.FormatBool(cfg.General.ReplyUseExternalEditor), nil
 		case "kernel_git_dir":
 			return cfg.General.KernelGitDir, nil
+		case "browser_cmd":
+			return cfg.General.BrowserCmd, nil
 		case "pid_file":
 			return cfg.General.PIDFile, nil
 		case "log_file":

@@ -27,6 +27,11 @@ reply_use_external_editor = false
 # Local kernel git tree for `git am` operations
 kernel_git_dir = "~/linux"
 
+# Optional: explicit browser binary for --open-app (e.g., "google-chrome", "chromium", "brave-browser")
+# If empty, UndineD auto-detects Chromium-based browsers (--app mode) and falls back to xdg-open.
+# CLI flag --browser overrides this setting.
+browser_cmd = ""
+
 # PID file for daemon management (used by --daemon and --quit)
 pid_file = "~/.local/share/undined/undined.pid"
 

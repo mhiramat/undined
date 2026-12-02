@@ -29,6 +29,7 @@ func TestFormatActiveConfig_NonExistentFile(t *testing.T) {
 		`# host = "127.0.0.1"`,
 		`# port = 8080`,
 		`# debug = false`,
+		`# browser_cmd = ""`,
 		`# poll_interval_seconds = 60`,
 		`# from_name = "Kernel Developer"`,
 		`# delegate-users = []`,

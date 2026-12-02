@@ -14,10 +14,14 @@ import (
 	"os/exec"
 	"os/signal"
 	"path/filepath"
+	"strconv"
+	"strings"
 	"syscall"
 	"time"
 
+	"undined-go/internal/api"
 	"undined-go/internal/config"
+	"undined-go/internal/launcher"
 	"undined-go/internal/process"
 	"undined-go/internal/security"
 )
@@ -85,6 +89,24 @@ type daemonReadyMsg struct {
 	LogFile       string `json:"log_file,omitempty"`
 }
 
+func buildLaunchHostPort(host string, port int) string {
+	normalized := strings.Trim(strings.TrimSpace(host), "[]")
+	switch normalized {
+	case "", "0.0.0.0":
+		normalized = "127.0.0.1"
+	case "::":
+		normalized = "::1"
+	}
+	return net.JoinHostPort(normalized, strconv.Itoa(port))
+}
+
+func effectiveBrowserCmd(flagBrowser, cfgBrowser string) string {
+	if b := strings.TrimSpace(flagBrowser); b != "" {
+		return b
+	}
+	return strings.TrimSpace(cfgBrowser)
+}
+
 func sendDaemonMsg(pipe *os.File, msg daemonReadyMsg) {
 	if pipe == nil {
 		return
@@ -114,6 +136,8 @@ func main() {
 	var setConfigVal string
 	var editConfig bool
 	var showConfigPath bool
+	var openApp bool
+	var browserFlag string
 
 	flag.StringVar(&configPath, "config", "", "Path to config.toml configuration file.")
 	flag.StringVar(&configPath, "C", "", "Path to config.toml configuration file (shorthand).")
@@ -137,6 +161,8 @@ func main() {
 	flag.BoolVar(&editConfig, "config-edit", false, "Open configuration file in $EDITOR and exit.")
 	flag.BoolVar(&editConfig, "edit-config", false, "Open configuration file in $EDITOR (shorthand).")
 	flag.BoolVar(&showConfigPath, "config-path", false, "Print active configuration file path and exit.")
+	flag.BoolVar(&openApp, "open-app", false, "Automatically launch the Web UI in a standalone browser app window after startup.")
+	flag.StringVar(&browserFlag, "browser", "", "Explicit browser executable name or path for --open-app (overrides config and auto-detection).")
 
 	flag.Parse()
 
@@ -417,6 +443,9 @@ func main() {
 
 	// Mode A: MCP STDIO Server Mode
 	if mcpStdio {
+		if openApp {
+			log.Printf("Warning: --open-app is ignored when --mcp-stdio is active")
+		}
 		// In STDIO mode, stdout is strictly reserved for JSON-RPC messages.
 		ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 		defer cancel()
@@ -449,6 +478,9 @@ func main() {
 	}
 
 	if noServer {
+		if openApp {
+			log.Printf("Warning: --open-app is ignored when --no-server is active")
+		}
 		fmt.Println()
 		fmt.Println("=================================================================")
 		if renewToken {
@@ -459,7 +491,7 @@ func main() {
 		fmt.Println("=================================================================")
 		fmt.Printf("🔑 Auth Token file:      %s\n", sec.TokenPath)
 		fmt.Printf("🔑 Authentication Token: %s\n", sec.Token)
-		tokenURL := fmt.Sprintf("http://%s:%d/?token=%s", cfg.General.Host, cfg.General.Port, sec.Token)
+		tokenURL := fmt.Sprintf("http://%s/?token=%s", buildLaunchHostPort(cfg.General.Host, cfg.General.Port), sec.Token)
 		fmt.Printf("🚀 Web UI URL:           %s\n", tokenURL)
 		if cfg.General.LogFile != "" {
 			fmt.Printf("📝 Log file:             %s\n", cfg.General.LogFile)
@@ -474,7 +506,7 @@ func main() {
 	apiServer := daemonRuntime.APIServer
 	poller := daemonRuntime.Poller
 
-	serverAddr := fmt.Sprintf("%s:%d", cfg.General.Host, cfg.General.Port)
+	serverAddr := net.JoinHostPort(strings.Trim(strings.TrimSpace(cfg.General.Host), "[]"), strconv.Itoa(cfg.General.Port))
 	ln, err := net.Listen("tcp", serverAddr)
 	if err != nil {
 		errMsg := fmt.Sprintf("failed to listen on %s: %v", serverAddr, err)
@@ -502,7 +534,33 @@ func main() {
 	}
 	defer process.RemovePIDFile(pidFile)
 
-	tokenURL := fmt.Sprintf("http://%s:%d/?token=%s", cfg.General.Host, cfg.General.Port, sec.Token)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	actualPort := cfg.General.Port
+	if tcpAddr, ok := ln.Addr().(*net.TCPAddr); ok && tcpAddr.Port > 0 {
+		actualPort = tcpAddr.Port
+	}
+	if actualPort != sec.Port {
+		sec.RegisterPort(actualPort)
+	}
+	launchHostPort := buildLaunchHostPort(cfg.General.Host, actualPort)
+	tokenURL := fmt.Sprintf("http://%s/?token=%s", launchHostPort, sec.Token)
+
+	if poller != nil {
+		go poller.Start(ctx)
+	}
+	apiServer.StartDataVersionWatcher(ctx, 2*time.Second)
+
+	srv := &http.Server{
+		Handler: apiServer.Router(),
+	}
+
+	go func() {
+		if err := srv.Serve(ln); err != nil && err != http.ErrServerClosed {
+			log.Fatalf("HTTP server failed: %v", err)
+		}
+	}()
 
 	if isDaemonChild {
 		sendDaemonMsg(readyPipe, daemonReadyMsg{
@@ -531,23 +589,18 @@ func main() {
 		fmt.Println()
 	}
 
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-
-	if poller != nil {
-		go poller.Start(ctx)
-	}
-	apiServer.StartDataVersionWatcher(ctx, 2*time.Second)
-
-	srv := &http.Server{
-		Handler: apiServer.Router(),
-	}
-
-	go func() {
-		if err := srv.Serve(ln); err != nil && err != http.ErrServerClosed {
-			log.Fatalf("HTTP server failed: %v", err)
+	if openApp {
+		nonce, issueErr := apiServer.Bootstrap.Issue(api.DefaultBootstrapTTL)
+		if issueErr != nil {
+			log.Printf("Warning: failed to generate bootstrap token for --open-app: %v", issueErr)
+		} else {
+			targetURL := fmt.Sprintf("http://%s/?bootstrap=%s", launchHostPort, nonce)
+			preferredBrowser := config.ExpandPath(effectiveBrowserCmd(browserFlag, cfg.General.BrowserCmd))
+			if launchErr := launcher.OpenAppWindow(targetURL, preferredBrowser); launchErr != nil {
+				log.Printf("Warning: failed to open desktop app window: %v", launchErr)
+			}
 		}
-	}()
+	}
 
 	sigChan := make(chan os.Signal, 1)
 	signal.Notify(sigChan, os.Interrupt, syscall.SIGTERM)

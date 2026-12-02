@@ -134,6 +134,9 @@ func TestHostValidation(t *testing.T) {
 		"localhost:8080",
 		"127.0.0.1",
 		"localhost",
+		"[::1]:8080",
+		"[::1]",
+		"::1",
 	}
 	for _, h := range validHosts {
 		if !sm.ValidateHost(h) {
@@ -172,6 +175,9 @@ func TestOriginValidation(t *testing.T) {
 	if !sm.ValidateOrigin("POST", "http://localhost:8080/", "") {
 		t.Errorf("POST from http://localhost:8080/ should be allowed")
 	}
+	if !sm.ValidateOrigin("POST", "http://[::1]:8080", "") {
+		t.Errorf("POST from http://[::1]:8080 should be allowed")
+	}
 
 	// POST from untrusted origin
 	if sm.ValidateOrigin("POST", "http://malicious-website.com", "") {
@@ -207,8 +213,30 @@ func TestOriginValidation(t *testing.T) {
 	if !sm80.ValidateOrigin(http.MethodPost, "http://127.0.0.1", "") {
 		t.Errorf("ValidateOrigin(port 80, %q) = false, want true", "http://127.0.0.1")
 	}
+	if !sm80.ValidateOrigin(http.MethodPost, "http://[::1]", "") {
+		t.Errorf("ValidateOrigin(port 80, %q) = false, want true", "http://[::1]")
+	}
 	if sm80.ValidateOrigin(http.MethodPost, "http://127.0.0.1:8080", "") {
 		t.Errorf("ValidateOrigin(port 80, %q) = true, want false", "http://127.0.0.1:8080")
+	}
+
+	// RegisterPort updates AllowedHosts and AllowedOrigins after ephemeral bind.
+	smEph, err := NewSecurityManager("[fd00::1]", 0, t.TempDir())
+	if err != nil {
+		t.Fatalf("NewSecurityManager(ephemeral) failed: %v", err)
+	}
+	smEph.RegisterPort(18080)
+	if !smEph.ValidateHost("[fd00::1]") {
+		t.Errorf("ValidateHost(%q) = false, want true", "[fd00::1]")
+	}
+	if !smEph.ValidateHost("127.0.0.1:18080") {
+		t.Errorf("ValidateHost(%q) = false, want true", "127.0.0.1:18080")
+	}
+	if !smEph.ValidateOrigin(http.MethodPost, "http://127.0.0.1:18080", "") {
+		t.Errorf("ValidateOrigin(%q) = false, want true", "http://127.0.0.1:18080")
+	}
+	if !smEph.ValidateOrigin(http.MethodPost, "http://[fd00::1]:18080", "") {
+		t.Errorf("ValidateOrigin(%q) = false, want true", "http://[fd00::1]:18080")
 	}
 }
 

@@ -10,6 +10,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -258,6 +259,164 @@ func TestIndexAndLoginFlow(t *testing.T) {
 	}
 	if !strings.Contains(string(body), "Undine UI") {
 		t.Errorf("Expected frontend index HTML, got %s", string(body))
+	}
+}
+
+func TestBootstrapAuthFlow(t *testing.T) {
+	server, db, token, tmpDir := setupTestAPIServer(t)
+	defer os.RemoveAll(tmpDir)
+	defer db.Close()
+
+	ts := httptest.NewServer(server.Router())
+	defer ts.Close()
+
+	noRedirectClient := &http.Client{
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
+
+	// 1. Invalid Host must be rejected (403) BEFORE bootstrap consumption.
+	nonceHostTest, err := server.Bootstrap.Issue(DefaultBootstrapTTL)
+	if err != nil {
+		t.Fatalf("Bootstrap.Issue failed: %v", err)
+	}
+	badHostReq, err := http.NewRequest(http.MethodGet, ts.URL+"/?bootstrap="+nonceHostTest, nil)
+	if err != nil {
+		t.Fatalf("http.NewRequest failed: %v", err)
+	}
+	badHostReq.Host = "malicious.attacker.com"
+	badHostResp, err := noRedirectClient.Do(badHostReq)
+	if err != nil {
+		t.Fatalf("bad host request failed: %v", err)
+	}
+	badHostResp.Body.Close()
+	if badHostResp.StatusCode != http.StatusForbidden {
+		t.Fatalf("bad Host GET /?bootstrap=... status = %d, want %d", badHostResp.StatusCode, http.StatusForbidden)
+	}
+
+	// Token issued above must still be unconsumed and valid for legitimate Host.
+	validResp, err := noRedirectClient.Get(ts.URL + "/?bootstrap=" + nonceHostTest)
+	if err != nil {
+		t.Fatalf("GET /?bootstrap=... failed: %v", err)
+	}
+	validResp.Body.Close()
+	if validResp.StatusCode != http.StatusFound {
+		t.Fatalf("GET /?bootstrap=... status = %d, want %d", validResp.StatusCode, http.StatusFound)
+	}
+	if loc := validResp.Header.Get("Location"); loc != "/" {
+		t.Errorf("redirect Location = %q, want \"/\"", loc)
+	}
+
+	var sessionCookie *http.Cookie
+	for _, c := range validResp.Cookies() {
+		if c.Name == constants.SessionCookieName {
+			sessionCookie = c
+			break
+		}
+	}
+	if sessionCookie == nil {
+		t.Fatalf("expected session cookie %q to be set", constants.SessionCookieName)
+	}
+	if sessionCookie.Value != token {
+		t.Errorf("session cookie value mismatch")
+	}
+	if !sessionCookie.HttpOnly {
+		t.Errorf("session cookie HttpOnly = false, want true")
+	}
+	if sessionCookie.SameSite != http.SameSiteStrictMode {
+		t.Errorf("session cookie SameSite = %v, want SameSiteStrictMode", sessionCookie.SameSite)
+	}
+	if sessionCookie.Path != "/" {
+		t.Errorf("session cookie Path = %q, want \"/\"", sessionCookie.Path)
+	}
+
+	// 2. Subsequent authenticated API call with session cookie succeeds (200 OK).
+	apiReq, err := http.NewRequest(http.MethodGet, ts.URL+"/api/folders", nil)
+	if err != nil {
+		t.Fatalf("http.NewRequest(/api/folders) failed: %v", err)
+	}
+	apiReq.AddCookie(sessionCookie)
+	apiResp, err := ts.Client().Do(apiReq)
+	if err != nil {
+		t.Fatalf("GET /api/folders failed: %v", err)
+	}
+	apiResp.Body.Close()
+	if apiResp.StatusCode != http.StatusOK {
+		t.Errorf("GET /api/folders with bootstrap cookie status = %d, want %d", apiResp.StatusCode, http.StatusOK)
+	}
+
+	// 3. Replaying the exact same bootstrap token returns 401 Unauthorized and sets no cookie.
+	replayResp, err := noRedirectClient.Get(ts.URL + "/?bootstrap=" + nonceHostTest)
+	if err != nil {
+		t.Fatalf("replay GET /?bootstrap=... failed: %v", err)
+	}
+	replayResp.Body.Close()
+	if replayResp.StatusCode != http.StatusUnauthorized {
+		t.Errorf("replay GET /?bootstrap=... status = %d, want %d", replayResp.StatusCode, http.StatusUnauthorized)
+	}
+	for _, c := range replayResp.Cookies() {
+		if c.Name == constants.SessionCookieName {
+			t.Errorf("replay response must not set session cookie")
+		}
+	}
+
+	// 4. Empty or invalid bootstrap parameter returns 401 without falling back to cookie.
+	for _, q := range []string{"/?bootstrap=", "/?bootstrap=invalid-nonce"} {
+		badReq, err := http.NewRequest(http.MethodGet, ts.URL+q, nil)
+		if err != nil {
+			t.Fatalf("http.NewRequest(%q) failed: %v", q, err)
+		}
+		badReq.AddCookie(sessionCookie)
+		badResp, err := noRedirectClient.Do(badReq)
+		if err != nil {
+			t.Fatalf("GET %s failed: %v", q, err)
+		}
+		badResp.Body.Close()
+		if badResp.StatusCode != http.StatusUnauthorized {
+			t.Errorf("GET %s status = %d, want %d", q, badResp.StatusCode, http.StatusUnauthorized)
+		}
+	}
+
+	// 5. Expired bootstrap token returns 401 Unauthorized.
+	now := time.Date(2026, 12, 2, 12, 0, 0, 0, time.UTC)
+	server.Bootstrap.now = func() time.Time { return now }
+	expNonce, err := server.Bootstrap.Issue(10 * time.Second)
+	if err != nil {
+		t.Fatalf("Issue expired test token failed: %v", err)
+	}
+	now = now.Add(11 * time.Second)
+	expResp, err := noRedirectClient.Get(ts.URL + "/?bootstrap=" + expNonce)
+	if err != nil {
+		t.Fatalf("expired GET /?bootstrap=... failed: %v", err)
+	}
+	expResp.Body.Close()
+	if expResp.StatusCode != http.StatusUnauthorized {
+		t.Errorf("expired GET /?bootstrap=... status = %d, want %d", expResp.StatusCode, http.StatusUnauthorized)
+	}
+
+	// 6. Legacy ?token= and Bearer authorization remain unaffected.
+	legacyResp, err := noRedirectClient.Get(ts.URL + "/?token=" + token)
+	if err != nil {
+		t.Fatalf("legacy GET /?token=... failed: %v", err)
+	}
+	legacyResp.Body.Close()
+	if legacyResp.StatusCode != http.StatusFound {
+		t.Errorf("legacy GET /?token=... status = %d, want %d", legacyResp.StatusCode, http.StatusFound)
+	}
+
+	bearerReq, err := http.NewRequest(http.MethodGet, ts.URL+"/api/folders", nil)
+	if err != nil {
+		t.Fatalf("http.NewRequest(/api/folders) failed: %v", err)
+	}
+	bearerReq.Header.Set("Authorization", "Bearer "+token)
+	bearerResp, err := ts.Client().Do(bearerReq)
+	if err != nil {
+		t.Fatalf("Bearer GET /api/folders failed: %v", err)
+	}
+	bearerResp.Body.Close()
+	if bearerResp.StatusCode != http.StatusOK {
+		t.Errorf("Bearer GET /api/folders status = %d, want %d", bearerResp.StatusCode, http.StatusOK)
 	}
 }
 
@@ -1006,7 +1165,40 @@ func TestRESTAPIAccessLogging(t *testing.T) {
 		t.Fatalf("expected 200 OK, got %d", resp3.StatusCode)
 	}
 
-	// 4. Access with ?token= query parameter on /api/* must be rejected with 401 and still redacted in logs
+	// 3b. Static asset call: GET /icon.png (404 when absent, 200 image/png when present)
+	reqIconMissing, err := http.NewRequest("GET", ts.URL+"/icon.png", nil)
+	if err != nil {
+		t.Fatalf("failed to create reqIconMissing: %v", err)
+	}
+	respIconMissing, err := client.Do(reqIconMissing)
+	if err != nil {
+		t.Fatalf("reqIconMissing failed: %v", err)
+	}
+	_ = respIconMissing.Body.Close()
+	if respIconMissing.StatusCode != http.StatusNotFound {
+		t.Fatalf("expected 404 Not Found when icon.png is absent, got %d", respIconMissing.StatusCode)
+	}
+
+	if err := os.WriteFile(filepath.Join(server.FrontendDir, "icon.png"), []byte("\x89PNG\r\n\x1a\n"), 0644); err != nil {
+		t.Fatalf("failed to write test icon.png: %v", err)
+	}
+	reqIcon, err := http.NewRequest("GET", ts.URL+"/icon.png", nil)
+	if err != nil {
+		t.Fatalf("failed to create reqIcon: %v", err)
+	}
+	respIcon, err := client.Do(reqIcon)
+	if err != nil {
+		t.Fatalf("reqIcon failed: %v", err)
+	}
+	_ = respIcon.Body.Close()
+	if respIcon.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 OK for /icon.png, got %d", respIcon.StatusCode)
+	}
+	if ct := respIcon.Header.Get("Content-Type"); !strings.HasPrefix(ct, "image/png") {
+		t.Fatalf("expected Content-Type image/png for /icon.png, got %q", ct)
+	}
+
+	// 4. Access with ?token= or ?bootstrap= query parameter on /api/* must be rejected with 401 and redacted in logs
 	req4, err := http.NewRequest(http.MethodGet, ts.URL+"/api/folders?token="+token, nil)
 	if err != nil {
 		t.Fatalf("failed to create req4: %v", err)
@@ -1020,6 +1212,20 @@ func TestRESTAPIAccessLogging(t *testing.T) {
 		t.Errorf("GET /api/folders?token=... status = %d, want %d", resp4.StatusCode, http.StatusUnauthorized)
 	}
 
+	bootstrapSecret := "bootstrapsecret0123456789abcdef0123456789abcdef0123456789abcdef01"
+	req5, err := http.NewRequest(http.MethodGet, ts.URL+"/api/folders?bootstrap="+bootstrapSecret, nil)
+	if err != nil {
+		t.Fatalf("failed to create req5: %v", err)
+	}
+	resp5, err := client.Do(req5)
+	if err != nil {
+		t.Fatalf("req5 failed: %v", err)
+	}
+	_ = resp5.Body.Close()
+	if resp5.StatusCode != http.StatusUnauthorized {
+		t.Errorf("GET /api/folders?bootstrap=... status = %d, want %d", resp5.StatusCode, http.StatusUnauthorized)
+	}
+
 	// Verify log writer output
 	bufStr := logBuf.String()
 	if !strings.Contains(bufStr, "[INFO] [undine.api] REST API access: GET /api/folders - 200 OK") {
@@ -1031,11 +1237,20 @@ func TestRESTAPIAccessLogging(t *testing.T) {
 	if strings.Contains(bufStr, "favicon.svg") {
 		t.Errorf("did not expect static /favicon.svg to be logged in REST API access log, got:\n%s", bufStr)
 	}
+	if strings.Contains(bufStr, "icon.png") {
+		t.Errorf("did not expect static /icon.png to be logged in REST API access log, got:\n%s", bufStr)
+	}
 	if strings.Contains(bufStr, token) {
 		t.Errorf("auth token must be redacted in logs, but found in buffer: %s", bufStr)
 	}
+	if strings.Contains(bufStr, bootstrapSecret) {
+		t.Errorf("bootstrap token must be redacted in logs, but found in buffer: %s", bufStr)
+	}
 	if !strings.Contains(bufStr, "token=REDACTED") {
 		t.Errorf("expected token=REDACTED in log buffer, got:\n%s", bufStr)
+	}
+	if !strings.Contains(bufStr, "bootstrap=REDACTED") {
+		t.Errorf("expected bootstrap=REDACTED in log buffer, got:\n%s", bufStr)
 	}
 
 	// Verify log file output and permissions
@@ -1061,8 +1276,38 @@ func TestRESTAPIAccessLogging(t *testing.T) {
 	if strings.Contains(fileStr, token) {
 		t.Errorf("auth token must be redacted in log file, but found in file: %s", fileStr)
 	}
+	if strings.Contains(fileStr, bootstrapSecret) {
+		t.Errorf("bootstrap token must be redacted in log file, but found in file: %s", fileStr)
+	}
 	if !strings.Contains(fileStr, "token=REDACTED") {
 		t.Errorf("expected token=REDACTED in log file, got:\n%s", fileStr)
+	}
+	if !strings.Contains(fileStr, "bootstrap=REDACTED") {
+		t.Errorf("expected bootstrap=REDACTED in log file, got:\n%s", fileStr)
+	}
+}
+
+func TestRedactRequestURI(t *testing.T) {
+	cases := []struct {
+		raw  string
+		want string
+	}{
+		{"/?bootstrap=secret123", "/?bootstrap=REDACTED"},
+		{"/?token=tok123&view=patch", "/?token=REDACTED&view=patch"},
+		{"/api/folders?bootstrap=abc&token=def", "/api/folders?bootstrap=REDACTED&token=REDACTED"},
+		{"/api/folders?bootstrap=secret%ZZ&token=abc%GG", "/api/folders?bootstrap=REDACTED&token=REDACTED"},
+		{"/api/folders?foo=bar;bootstrap=secret", "/api/folders?foo=bar;bootstrap=REDACTED"},
+		{"/api/messages?folder=INBOX", "/api/messages?folder=INBOX"},
+	}
+
+	for _, tc := range cases {
+		u, err := url.Parse(tc.raw)
+		if err != nil {
+			t.Fatalf("url.Parse(%q) failed: %v", tc.raw, err)
+		}
+		if got := redactRequestURI(u); got != tc.want {
+			t.Errorf("redactRequestURI(%q) = %q, want %q", tc.raw, got, tc.want)
+		}
 	}
 }
 

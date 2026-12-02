@@ -409,5 +409,37 @@ pid_file = "%s"
 	}
 }
 
+func TestBuildLaunchHostPort(t *testing.T) {
+	cases := []struct {
+		host string
+		port int
+		want string
+	}{
+		{"127.0.0.1", 8080, "127.0.0.1:8080"},
+		{"0.0.0.0", 8080, "127.0.0.1:8080"},
+		{"", 8080, "127.0.0.1:8080"},
+		{"::", 8080, "[::1]:8080"},
+		{"[::]", 8080, "[::1]:8080"},
+		{"::1", 8080, "[::1]:8080"},
+		{"[::1]", 9090, "[::1]:9090"},
+		{"localhost", 8080, "localhost:8080"},
+	}
 
+	for _, tc := range cases {
+		if got := buildLaunchHostPort(tc.host, tc.port); got != tc.want {
+			t.Errorf("buildLaunchHostPort(%q, %d) = %q, want %q", tc.host, tc.port, got, tc.want)
+		}
+	}
+}
 
+func TestEffectiveBrowserCmd(t *testing.T) {
+	if got := effectiveBrowserCmd("  firefox  ", "chromium"); got != "firefox" {
+		t.Errorf("flag override got %q, want %q", got, "firefox")
+	}
+	if got := effectiveBrowserCmd("", "  brave-browser "); got != "brave-browser" {
+		t.Errorf("config fallback got %q, want %q", got, "brave-browser")
+	}
+	if got := effectiveBrowserCmd("   ", "   "); got != "" {
+		t.Errorf("empty both got %q, want empty", got)
+	}
+}

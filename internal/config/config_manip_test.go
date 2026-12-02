@@ -57,6 +57,7 @@ func TestFormatTOMLValue(t *testing.T) {
 func TestGetConfigValue(t *testing.T) {
 	cfg := NewDefaultConfig()
 	cfg.General.Port = 9090
+	cfg.General.BrowserCmd = "chromium"
 	cfg.Patchwork.Username = "dev"
 	cfg.Patchwork.DelegateUsers = []string{"dev", "maintainer2"}
 	cfg.Patchwork.TodoStates = []string{"new", "queued"}
@@ -64,6 +65,11 @@ func TestGetConfigValue(t *testing.T) {
 	val, err := GetConfigValue(cfg, "general.port")
 	if err != nil || val != "9090" {
 		t.Fatalf("expected 9090, got %q (err: %v)", val, err)
+	}
+
+	val, err = GetConfigValue(cfg, "general.browser_cmd")
+	if err != nil || val != "chromium" {
+		t.Fatalf("expected chromium, got %q (err: %v)", val, err)
 	}
 
 	val, err = GetConfigValue(cfg, "patchwork.username")

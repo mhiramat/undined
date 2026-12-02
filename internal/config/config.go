@@ -102,6 +102,7 @@ type GeneralConfig struct {
 	KernelGitDir           string `toml:"kernel_git_dir" json:"kernel_git_dir"`
 	ComposerWindowMode     string `toml:"composer_window_mode" json:"composer_window_mode"`
 	AllowExternalFonts     bool   `toml:"allow_external_fonts" json:"allow_external_fonts"`
+	BrowserCmd             string `toml:"browser_cmd" json:"browser_cmd"`
 	LogFile                string `toml:"log_file" json:"log_file"`
 	LogLevel               string `toml:"log_level" json:"log_level"`
 	PIDFile                string `toml:"pid_file" json:"pid_file"`
@@ -156,22 +157,22 @@ func (i *IMAPConfig) GetPassword() string {
 
 // SMTPConfig holds settings for strict plain-text SMTP transport.
 type SMTPConfig struct {
-	Host             string `toml:"host" json:"host"`
-	Port             int    `toml:"port" json:"port"`
-	UseSSL           bool   `toml:"use_ssl" json:"use_ssl"`
-	UseSTARTTLS      bool   `toml:"use_starttls" json:"use_starttls"`
-	UseSMTPUTF8      bool   `toml:"use_smtputf8" json:"use_smtputf8"`
-	VerifyCert       bool   `toml:"verify_cert" json:"verify_cert"`
-	CACertPath       string `toml:"ca_cert_path" json:"ca_cert_path"`
-	Username         string `toml:"username" json:"username"`
-	PasswordCmd      string `toml:"password_cmd" json:"password_cmd"`
-	Password         string `toml:"password" json:"password"`
+	Host             string   `toml:"host" json:"host"`
+	Port             int      `toml:"port" json:"port"`
+	UseSSL           bool     `toml:"use_ssl" json:"use_ssl"`
+	UseSTARTTLS      bool     `toml:"use_starttls" json:"use_starttls"`
+	UseSMTPUTF8      bool     `toml:"use_smtputf8" json:"use_smtputf8"`
+	VerifyCert       bool     `toml:"verify_cert" json:"verify_cert"`
+	CACertPath       string   `toml:"ca_cert_path" json:"ca_cert_path"`
+	Username         string   `toml:"username" json:"username"`
+	PasswordCmd      string   `toml:"password_cmd" json:"password_cmd"`
+	Password         string   `toml:"password" json:"password"`
 	FromName         string   `toml:"from_name" json:"from_name"`
 	FromEmail        string   `toml:"from_email" json:"from_email"`
 	Aliases          []string `toml:"aliases,omitempty" json:"aliases,omitempty"`
 	SignatureFile    string   `toml:"signature_file" json:"signature_file"`
-	ContentType      string `toml:"content_type" json:"content_type"`
-	TransferEncoding string `toml:"transfer_encoding" json:"transfer_encoding"`
+	ContentType      string   `toml:"content_type" json:"content_type"`
+	TransferEncoding string   `toml:"transfer_encoding" json:"transfer_encoding"`
 }
 
 // GetPassword returns Password, or executes PasswordCmd if Password is empty.
@@ -696,6 +697,9 @@ func Load(explicitPath ...string) (*Config, error) {
 	cfg.General.MaildirPath = ExpandPath(cfg.General.MaildirPath)
 	cfg.General.DBPath = ExpandPath(cfg.General.DBPath)
 	cfg.General.KernelGitDir = ExpandPath(cfg.General.KernelGitDir)
+	if cfg.General.BrowserCmd != "" {
+		cfg.General.BrowserCmd = ExpandPath(cfg.General.BrowserCmd)
+	}
 	cfg.General.LogFile = ExpandPath(cfg.General.LogFile)
 	cfg.General.PIDFile = ExpandPath(cfg.General.PIDFile)
 	if cfg.General.PIDFile == "" {

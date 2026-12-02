@@ -52,40 +52,8 @@ func NewSecurityManager(host string, port int, dataDir string, forceRenew ...boo
 		AllowedOrigins: make(map[string]struct{}),
 	}
 
-	// Register allowed Host headers
-	portStr := strconv.Itoa(port)
-	hosts := []string{
-		net.JoinHostPort(host, portStr),
-		net.JoinHostPort("localhost", portStr),
-		net.JoinHostPort("127.0.0.1", portStr),
-		host,
-		"localhost",
-		"127.0.0.1",
-	}
-	for _, h := range hosts {
-		sm.AllowedHosts[strings.ToLower(h)] = struct{}{}
-	}
-
-	// Register allowed Origins (strict scheme + host + port exact match)
-	origins := []string{
-		fmt.Sprintf("http://%s", net.JoinHostPort(host, portStr)),
-		fmt.Sprintf("http://%s", net.JoinHostPort("localhost", portStr)),
-		fmt.Sprintf("http://%s", net.JoinHostPort("127.0.0.1", portStr)),
-	}
-	if port == 80 {
-		h := host
-		if strings.Contains(h, ":") {
-			h = "[" + h + "]"
-		}
-		origins = append(origins,
-			fmt.Sprintf("http://%s", h),
-			"http://localhost",
-			"http://127.0.0.1",
-		)
-	}
-	for _, o := range origins {
-		sm.AllowedOrigins[strings.ToLower(strings.TrimRight(o, "/"))] = struct{}{}
-	}
+	// Register allowed Host headers and exact Origins for the configured port.
+	sm.registerHostAndOrigin(port)
 
 	renew := len(forceRenew) > 0 && forceRenew[0]
 	var token string
@@ -101,6 +69,67 @@ func NewSecurityManager(host string, port int, dataDir string, forceRenew ...boo
 	sm.Token = token
 
 	return sm, nil
+}
+
+// RegisterPort registers an additional listening port in AllowedHosts and AllowedOrigins
+// (for example, when binding to ephemeral port 0). Call before serving HTTP requests.
+func (sm *SecurityManager) RegisterPort(port int) {
+	if sm == nil || port <= 0 {
+		return
+	}
+	sm.Port = port
+	sm.registerHostAndOrigin(port)
+}
+
+func (sm *SecurityManager) registerHostAndOrigin(port int) {
+	if sm.AllowedHosts == nil {
+		sm.AllowedHosts = make(map[string]struct{})
+	}
+	if sm.AllowedOrigins == nil {
+		sm.AllowedOrigins = make(map[string]struct{})
+	}
+
+	cleanHost := strings.Trim(sm.Host, "[]")
+	portStr := strconv.Itoa(port)
+	hosts := []string{
+		net.JoinHostPort(cleanHost, portStr),
+		net.JoinHostPort("localhost", portStr),
+		net.JoinHostPort("127.0.0.1", portStr),
+		net.JoinHostPort("::1", portStr),
+		cleanHost,
+		"localhost",
+		"127.0.0.1",
+		"::1",
+		"[::1]",
+	}
+	if strings.Contains(cleanHost, ":") {
+		hosts = append(hosts, "["+cleanHost+"]")
+	}
+	for _, h := range hosts {
+		sm.AllowedHosts[strings.ToLower(h)] = struct{}{}
+	}
+
+	origins := []string{
+		fmt.Sprintf("http://%s", net.JoinHostPort(cleanHost, portStr)),
+		fmt.Sprintf("http://%s", net.JoinHostPort("localhost", portStr)),
+		fmt.Sprintf("http://%s", net.JoinHostPort("127.0.0.1", portStr)),
+		fmt.Sprintf("http://%s", net.JoinHostPort("::1", portStr)),
+	}
+	if port == 80 {
+		h := cleanHost
+		if strings.Contains(h, ":") {
+			h = "[" + h + "]"
+		}
+		origins = append(origins,
+			fmt.Sprintf("http://%s", h),
+			"http://localhost",
+			"http://127.0.0.1",
+			"http://[::1]",
+		)
+	}
+	for _, o := range origins {
+		sm.AllowedOrigins[strings.ToLower(strings.TrimRight(o, "/"))] = struct{}{}
+	}
 }
 
 // RenewToken generates a fresh 256-bit cryptographically secure token,

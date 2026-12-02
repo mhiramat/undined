@@ -51,6 +51,7 @@ type Dependencies struct {
 	Launcher    *bridge.Launcher
 	FrontendDir string
 	Events      *events.Hub
+	Bootstrap   *BootstrapStore
 	Comments    *service.CommentService
 	Messages    *service.MessageService
 	Drafts      *service.DraftService
@@ -72,6 +73,7 @@ type Server struct {
 	Launcher    *bridge.Launcher
 	FrontendDir string
 	Events      *events.Hub
+	Bootstrap   *BootstrapStore
 	Comments    *service.CommentService
 	Messages    *service.MessageService
 	Drafts      *service.DraftService
@@ -100,9 +102,13 @@ func NewServerWithDeps(deps Dependencies) *Server {
 		Launcher:    deps.Launcher,
 		FrontendDir: deps.FrontendDir,
 		Events:      deps.Events,
+		Bootstrap:   deps.Bootstrap,
 		Comments:    deps.Comments,
 		Messages:    deps.Messages,
 		Drafts:      deps.Drafts,
+	}
+	if s.Bootstrap == nil {
+		s.Bootstrap = NewBootstrapStore()
 	}
 	if s.Events != nil {
 		if s.IMAP != nil {
@@ -236,6 +242,7 @@ func (s *Server) setupRoutes() {
 	r.Post("/login", s.handlePostLogin)
 	r.Get("/favicon.svg", s.handleFaviconSVG)
 	r.Get("/favicon.ico", s.handleFaviconICO)
+	r.Get("/icon.png", s.handleIconPNG)
 
 	// Static assets under /src
 	if s.FrontendDir != "" {
@@ -349,7 +356,8 @@ func (s *Server) renderLoginHTML(w http.ResponseWriter, errorMsg string, statusC
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>UndineD - Authentication</title>
-  <link rel="icon" type="image/svg+xml" href="/favicon.svg">{{EXTERNAL_FONTS}}
+  <link rel="icon" type="image/svg+xml" href="/favicon.svg">
+  <link rel="icon" type="image/png" sizes="512x512" href="/icon.png">{{EXTERNAL_FONTS}}
   <style>
     * { box-sizing: border-box; margin: 0; padding: 0; }
     body {
@@ -483,22 +491,36 @@ func (s *Server) renderLoginHTML(w http.ResponseWriter, errorMsg string, statusC
 	_, _ = w.Write([]byte(doc))
 }
 
+func (s *Server) setSessionCookieAndRedirect(w http.ResponseWriter, r *http.Request) {
+	http.SetCookie(w, &http.Cookie{
+		Name:     constants.SessionCookieName,
+		Value:    s.Security.Token,
+		Path:     "/",
+		HttpOnly: true,
+		SameSite: http.SameSiteStrictMode,
+	})
+	http.Redirect(w, r, "/", http.StatusFound)
+}
+
 func (s *Server) handleIndex(w http.ResponseWriter, r *http.Request) {
 	// 1. Startup URL bootstrap (?token=...)
 	tokenParam := r.URL.Query().Get("token")
 	if tokenParam != "" {
 		if s.Security.IsTokenValid(tokenParam) {
-			http.SetCookie(w, &http.Cookie{
-				Name:     constants.SessionCookieName,
-				Value:    s.Security.Token,
-				Path:     "/",
-				HttpOnly: true,
-				SameSite: http.SameSiteStrictMode,
-			})
-			http.Redirect(w, r, "/", http.StatusFound)
+			s.setSessionCookieAndRedirect(w, r)
 			return
 		}
 		s.renderLoginHTML(w, "Invalid token provided in URL.", http.StatusUnauthorized)
+		return
+	}
+
+	// 1b. Ephemeral one-time launcher bootstrap (?bootstrap=...)
+	if r.URL.Query().Has("bootstrap") {
+		if r.Method == http.MethodGet && s.Bootstrap != nil && s.Bootstrap.Consume(r.URL.Query().Get("bootstrap")) {
+			s.setSessionCookieAndRedirect(w, r)
+			return
+		}
+		s.renderLoginHTML(w, "Invalid or expired bootstrap token.", http.StatusUnauthorized)
 		return
 	}
 
@@ -548,38 +570,46 @@ func (s *Server) handlePostLogin(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if s.Security.IsTokenValid(token) {
-		http.SetCookie(w, &http.Cookie{
-			Name:     constants.SessionCookieName,
-			Value:    s.Security.Token,
-			Path:     "/",
-			HttpOnly: true,
-			SameSite: http.SameSiteStrictMode,
-		})
-		http.Redirect(w, r, "/", http.StatusFound)
+		s.setSessionCookieAndRedirect(w, r)
 		return
 	}
 
 	s.renderLoginHTML(w, "Invalid authentication token. Please check your token and try again.", http.StatusUnauthorized)
 }
 
+func (s *Server) serveFrontendFile(w http.ResponseWriter, r *http.Request, filename, contentType string) bool {
+	if s.FrontendDir == "" {
+		return false
+	}
+	filePath := filepath.Join(s.FrontendDir, filename)
+	info, err := os.Stat(filePath)
+	if err != nil || info.IsDir() {
+		return false
+	}
+	w.Header().Set("Content-Type", contentType)
+	http.ServeFile(w, r, filePath)
+	return true
+}
+
 func (s *Server) handleFaviconSVG(w http.ResponseWriter, r *http.Request) {
-	fav := filepath.Join(s.FrontendDir, "favicon.svg")
-	if _, err := os.Stat(fav); err == nil {
-		w.Header().Set("Content-Type", "image/svg+xml")
-		http.ServeFile(w, r, fav)
+	if s.serveFrontendFile(w, r, "favicon.svg", "image/svg+xml") {
 		return
 	}
 	http.NotFound(w, r)
 }
 
 func (s *Server) handleFaviconICO(w http.ResponseWriter, r *http.Request) {
-	fav := filepath.Join(s.FrontendDir, "favicon.ico")
-	if _, err := os.Stat(fav); err == nil {
-		w.Header().Set("Content-Type", "image/x-icon")
-		http.ServeFile(w, r, fav)
+	if s.serveFrontendFile(w, r, "favicon.ico", "image/x-icon") {
 		return
 	}
 	s.handleFaviconSVG(w, r)
+}
+
+func (s *Server) handleIconPNG(w http.ResponseWriter, r *http.Request) {
+	if s.serveFrontendFile(w, r, "icon.png", "image/png") {
+		return
+	}
+	http.NotFound(w, r)
 }
 
 func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
