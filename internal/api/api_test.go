@@ -418,6 +418,62 @@ func TestBootstrapAuthFlow(t *testing.T) {
 	if bearerResp.StatusCode != http.StatusOK {
 		t.Errorf("Bearer GET /api/folders status = %d, want %d", bearerResp.StatusCode, http.StatusOK)
 	}
+
+	// 7. POST /api/auth/bootstrap requires Bearer auth (rejects cookie-only CSRF/browser requests).
+	cookieIssueReq, err := http.NewRequest(http.MethodPost, ts.URL+"/api/auth/bootstrap", strings.NewReader("{}"))
+	if err != nil {
+		t.Fatalf("http.NewRequest(cookie /api/auth/bootstrap) failed: %v", err)
+	}
+	cookieIssueReq.Header.Set("Origin", "http://127.0.0.1:8080")
+	cookieIssueReq.Header.Set("Content-Type", "application/json")
+	cookieIssueReq.AddCookie(sessionCookie)
+	cookieIssueResp, err := noRedirectClient.Do(cookieIssueReq)
+	if err != nil {
+		t.Fatalf("cookie POST /api/auth/bootstrap failed: %v", err)
+	}
+	cookieIssueResp.Body.Close()
+	if cookieIssueResp.StatusCode != http.StatusUnauthorized {
+		t.Errorf("cookie-only POST /api/auth/bootstrap status = %d, want %d", cookieIssueResp.StatusCode, http.StatusUnauthorized)
+	}
+
+	bearerIssueReq, err := http.NewRequest(http.MethodPost, ts.URL+"/api/auth/bootstrap", nil)
+	if err != nil {
+		t.Fatalf("http.NewRequest(bearer /api/auth/bootstrap) failed: %v", err)
+	}
+	bearerIssueReq.Header.Set("Authorization", "Bearer "+token)
+	bearerIssueResp, err := noRedirectClient.Do(bearerIssueReq)
+	if err != nil {
+		t.Fatalf("bearer POST /api/auth/bootstrap failed: %v", err)
+	}
+	defer bearerIssueResp.Body.Close()
+	if bearerIssueResp.StatusCode != http.StatusOK {
+		t.Fatalf("bearer POST /api/auth/bootstrap status = %d, want %d", bearerIssueResp.StatusCode, http.StatusOK)
+	}
+	if cc := bearerIssueResp.Header.Get("Cache-Control"); !strings.Contains(cc, "no-store") {
+		t.Errorf("POST /api/auth/bootstrap Cache-Control = %q, want no-store", cc)
+	}
+	var issuePayload struct {
+		BootstrapToken string `json:"bootstrap_token"`
+		TTLSeconds     int    `json:"ttl_seconds"`
+	}
+	if err := json.NewDecoder(bearerIssueResp.Body).Decode(&issuePayload); err != nil {
+		t.Fatalf("decode /api/auth/bootstrap response failed: %v", err)
+	}
+	if len(issuePayload.BootstrapToken) != 64 {
+		t.Errorf("bootstrap_token length = %d, want 64", len(issuePayload.BootstrapToken))
+	}
+	if issuePayload.TTLSeconds != int(DefaultBootstrapTTL/time.Second) {
+		t.Errorf("ttl_seconds = %d, want %d", issuePayload.TTLSeconds, int(DefaultBootstrapTTL/time.Second))
+	}
+
+	exchangeResp, err := noRedirectClient.Get(ts.URL + "/?bootstrap=" + issuePayload.BootstrapToken)
+	if err != nil {
+		t.Fatalf("GET /?bootstrap= from API failed: %v", err)
+	}
+	exchangeResp.Body.Close()
+	if exchangeResp.StatusCode != http.StatusFound {
+		t.Errorf("GET /?bootstrap= from API status = %d, want %d", exchangeResp.StatusCode, http.StatusFound)
+	}
 }
 
 func TestSecurityHeadersAndExternalFontsOption(t *testing.T) {
@@ -1198,6 +1254,43 @@ func TestRESTAPIAccessLogging(t *testing.T) {
 		t.Fatalf("expected Content-Type image/png for /icon.png, got %q", ct)
 	}
 
+	// 3c. Static asset call: GET /manifest.webmanifest (404 when absent, 200 application/manifest+json when present)
+	reqManifestMissing, err := http.NewRequest("GET", ts.URL+"/manifest.webmanifest", nil)
+	if err != nil {
+		t.Fatalf("failed to create reqManifestMissing: %v", err)
+	}
+	respManifestMissing, err := client.Do(reqManifestMissing)
+	if err != nil {
+		t.Fatalf("reqManifestMissing failed: %v", err)
+	}
+	if err := respManifestMissing.Body.Close(); err != nil {
+		t.Fatalf("close respManifestMissing body failed: %v", err)
+	}
+	if respManifestMissing.StatusCode != http.StatusNotFound {
+		t.Fatalf("GET /manifest.webmanifest (absent) status = %d, want %d", respManifestMissing.StatusCode, http.StatusNotFound)
+	}
+
+	if err := os.WriteFile(filepath.Join(server.FrontendDir, "manifest.webmanifest"), []byte(`{"name":"UndineD"}`), 0644); err != nil {
+		t.Fatalf("failed to write test manifest.webmanifest: %v", err)
+	}
+	reqManifest, err := http.NewRequest("GET", ts.URL+"/manifest.webmanifest", nil)
+	if err != nil {
+		t.Fatalf("failed to create reqManifest: %v", err)
+	}
+	respManifest, err := client.Do(reqManifest)
+	if err != nil {
+		t.Fatalf("reqManifest failed: %v", err)
+	}
+	if err := respManifest.Body.Close(); err != nil {
+		t.Fatalf("close respManifest body failed: %v", err)
+	}
+	if respManifest.StatusCode != http.StatusOK {
+		t.Fatalf("GET /manifest.webmanifest status = %d, want %d", respManifest.StatusCode, http.StatusOK)
+	}
+	if ct := respManifest.Header.Get("Content-Type"); !strings.HasPrefix(ct, "application/manifest+json") {
+		t.Fatalf("GET /manifest.webmanifest Content-Type = %q, want %q", ct, "application/manifest+json")
+	}
+
 	// 4. Access with ?token= or ?bootstrap= query parameter on /api/* must be rejected with 401 and redacted in logs
 	req4, err := http.NewRequest(http.MethodGet, ts.URL+"/api/folders?token="+token, nil)
 	if err != nil {
@@ -1239,6 +1332,9 @@ func TestRESTAPIAccessLogging(t *testing.T) {
 	}
 	if strings.Contains(bufStr, "icon.png") {
 		t.Errorf("did not expect static /icon.png to be logged in REST API access log, got:\n%s", bufStr)
+	}
+	if strings.Contains(bufStr, "manifest.webmanifest") {
+		t.Errorf("did not expect static /manifest.webmanifest to be logged in REST API access log, got:\n%s", bufStr)
 	}
 	if strings.Contains(bufStr, token) {
 		t.Errorf("auth token must be redacted in logs, but found in buffer: %s", bufStr)

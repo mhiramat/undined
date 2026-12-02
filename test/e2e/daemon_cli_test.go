@@ -197,7 +197,7 @@ func TestE2E_OpenAppBootstrapLauncher(t *testing.T) {
 	if err := os.MkdirAll(frontendDir, 0755); err != nil {
 		t.Fatalf("mkdir frontend failed: %v", err)
 	}
-	for _, name := range []string{"index.html", "icon.png", "favicon.svg", "favicon.ico"} {
+	for _, name := range []string{"index.html", "icon.png", "favicon.svg", "favicon.ico", "manifest.webmanifest"} {
 		data, readErr := os.ReadFile(filepath.Join(repoRoot, "frontend", name))
 		if readErr != nil {
 			t.Fatalf("read frontend/%s failed: %v", name, readErr)
@@ -361,6 +361,87 @@ poll_interval_seconds = 3600
 		t.Fatalf("/icon.png Content-Type = %q, want image/png", ct)
 	}
 
+	// 4b. Verify /manifest.webmanifest is served unauthenticated with application/manifest+json.
+	manifestResp, err := noRedirectClient.Get(fmt.Sprintf("http://127.0.0.1:%d/manifest.webmanifest", port))
+	if err != nil {
+		t.Fatalf("GET /manifest.webmanifest failed: %v", err)
+	}
+	manifestResp.Body.Close()
+	if manifestResp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /manifest.webmanifest status = %d, want %d", manifestResp.StatusCode, http.StatusOK)
+	}
+	if ct := manifestResp.Header.Get("Content-Type"); !strings.HasPrefix(ct, "application/manifest+json") {
+		t.Fatalf("/manifest.webmanifest Content-Type = %q, want application/manifest+json", ct)
+	}
+
+	// 4c. Running --daemon --open-app a second time while daemon is running re-opens a new window with a fresh nonce.
+	origPIDBytes, err := os.ReadFile(pidPath)
+	if err != nil {
+		t.Fatalf("failed to read initial PID file: %v", err)
+	}
+	if err := os.Remove(argsOutPath); err != nil {
+		t.Fatalf("failed to remove first browser args file: %v", err)
+	}
+	reopenCmd := exec.Command(binPath, "--daemon", "--open-app", "--browser", mockBrowserPath, "-C", configPath)
+	reopenOut, reopenErr := reopenCmd.CombinedOutput()
+	if reopenErr != nil {
+		t.Fatalf("second undined --daemon --open-app failed: %s: %v", string(reopenOut), reopenErr)
+	}
+	if !strings.Contains(string(reopenOut), "already running") {
+		t.Errorf("reopen output = %q, want substring %q", string(reopenOut), "already running")
+	}
+	afterPIDBytes, err := os.ReadFile(pidPath)
+	if err != nil {
+		t.Fatalf("failed to read PID file after reopen: %v", err)
+	}
+	if strings.TrimSpace(string(afterPIDBytes)) != strings.TrimSpace(string(origPIDBytes)) {
+		t.Errorf("PID file changed after reopen: got %q, want %q", strings.TrimSpace(string(afterPIDBytes)), strings.TrimSpace(string(origPIDBytes)))
+	}
+
+	var argsRaw2 []byte
+	var err2 error
+	deadline2 := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline2) {
+		argsRaw2, err2 = os.ReadFile(argsOutPath)
+		if err2 == nil {
+			break
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	if err2 != nil {
+		t.Fatalf("mock browser was not re-invoked on second --open-app within timeout: %v", err2)
+	}
+
+	lines2 := strings.Split(strings.TrimSpace(string(argsRaw2)), "\n")
+	if len(lines2) != 2 {
+		t.Fatalf("browser argument count on reopen = %d, want 2: %q", len(lines2), lines2)
+	}
+	if lines2[1] != "--class=UndineMail" {
+		t.Fatalf("second argument on reopen = %q, want --class=UndineMail", lines2[1])
+	}
+	bootstrapURL2 := strings.TrimPrefix(lines2[0], "--app=")
+	nonce2 := strings.TrimPrefix(bootstrapURL2, fmt.Sprintf("http://127.0.0.1:%d/?bootstrap=", port))
+	if len(nonce2) != 64 || nonce2 == nonce || nonce2 == persistentToken {
+		t.Fatalf("reopen bootstrap token = %q (len=%d), want distinct 64-char nonce", nonce2, len(nonce2))
+	}
+
+	bootResp2, err := noRedirectClient.Get(bootstrapURL2)
+	if err != nil {
+		t.Fatalf("reopen bootstrap GET %s failed: %v", bootstrapURL2, err)
+	}
+	bootResp2.Body.Close()
+	if bootResp2.StatusCode != http.StatusFound {
+		t.Fatalf("reopen bootstrap GET status = %d, want %d", bootResp2.StatusCode, http.StatusFound)
+	}
+	replayResp2, err := noRedirectClient.Get(bootstrapURL2)
+	if err != nil {
+		t.Fatalf("reopen replay GET failed: %v", err)
+	}
+	replayResp2.Body.Close()
+	if replayResp2.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("reopen replay GET status = %d, want %d", replayResp2.StatusCode, http.StatusUnauthorized)
+	}
+
 	// 5. Trigger /api/folders?bootstrap=<nonce> and verify log redaction cleanly without plaintext secrets.
 	redactReq, err := http.NewRequest(http.MethodGet, fmt.Sprintf("http://127.0.0.1:%d/api/folders?bootstrap=%s", port, nonce), nil)
 	if err != nil {
@@ -383,7 +464,7 @@ poll_interval_seconds = 3600
 	if !strings.Contains(logText, "bootstrap=REDACTED") {
 		t.Errorf("expected bootstrap=REDACTED in daemon log, got:\n%s", logText)
 	}
-	if strings.Contains(logText, nonce) {
+	if strings.Contains(logText, nonce) || strings.Contains(logText, nonce2) {
 		t.Errorf("daemon log must never contain plaintext bootstrap nonce")
 	}
 	if strings.Contains(logText, persistentToken) {

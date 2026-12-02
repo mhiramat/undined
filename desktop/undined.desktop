@@ -1,0 +1,18 @@
+[Desktop Entry]
+Version=1.0
+Type=Application
+Name=UndineD
+GenericName=Linux Kernel Mail Client
+Comment=Plaintext-strict Linux kernel MUA and patch review workstation
+Exec=undined --daemon --open-app
+Icon=undined
+Terminal=false
+Categories=Network;Email;
+Keywords=email;mail;lkml;kernel;patch;mua;git;b4;
+StartupNotify=true
+StartupWMClass=UndineMail
+Actions=Quit;
+
+[Desktop Action Quit]
+Name=Quit UndineD Daemon
+Exec=undined --quit

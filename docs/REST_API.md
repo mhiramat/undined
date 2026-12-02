@@ -31,11 +31,29 @@ The UndineD backend is implemented with **FastAPI** / **Uvicorn** and strictly e
 Serves the single-page application frontend (`index.html`) or redirects to bootstrap session cookies.
 
 - **Query Parameters**:
-  - `token` (optional, string): Authentication token for one-click browser launch.
+  - `token` (optional, string): Persistent authentication token for manual browser bootstrap.
+  - `bootstrap` (optional, string): Short-lived (30s TTL) single-use bootstrap nonce issued for `--open-app` desktop window launches.
 - **Behavior**:
-  - If a valid `token` is supplied in the query string, responds with HTTP 302 redirecting to `/` and sets the `undine_session` cookie.
-  - If an authenticated session cookie or dependency override is present, serves `frontend/index.html`.
+  - If a valid `token` or unconsumed/unexpired `bootstrap` nonce is supplied in the query string, atomically consumes `bootstrap` (when used), responds with HTTP 302 redirecting to `/` and sets the `undine_session` cookie (`HttpOnly; SameSite=Strict; Path=/`).
+  - If `bootstrap` is expired, replayed, or invalid, responds immediately with HTTP 401 without falling back to any existing cookie.
+  - If an authenticated session cookie is present, serves `frontend/index.html`.
   - Otherwise, responds with HTTP 401 rendering the terminal-themed login HTML page.
+
+### `GET /manifest.webmanifest`
+Serves the unauthenticated PWA Web App Manifest (`application/manifest+json`) referencing `/icon.png` (512x512) and `/favicon.svg` for standalone desktop window integration.
+
+### `POST /api/auth/bootstrap`
+Mints a fresh short-lived, single-use bootstrap token (`30s` TTL) so a secondary `--open-app` invocation can open an authenticated browser window against an already-running daemon without exposing the persistent `auth_token` on the browser command line.
+
+- **Authentication**: Requires **explicit** `Authorization: Bearer <auth_token>` header (cookie-only requests are rejected with `401 Unauthorized`).
+- **Response Headers**: `Cache-Control: no-store`
+- **Response (`200 OK`)**:
+  ```json
+  {
+    "bootstrap_token": "0123456789abcdef...",
+    "ttl_seconds": 30
+  }
+  ```
 
 ### `GET /login`
 Renders the terminal-themed authentication HTML login page.

@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"log"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -441,5 +442,86 @@ func TestEffectiveBrowserCmd(t *testing.T) {
 	}
 	if got := effectiveBrowserCmd("   ", "   "); got != "" {
 		t.Errorf("empty both got %q, want empty", got)
+	}
+}
+
+func TestReadAuthTokenFile(t *testing.T) {
+	tmpDir := t.TempDir()
+	validToken := strings.Repeat("a1", 32)
+	tokenPath := filepath.Join(tmpDir, "auth_token")
+	if err := os.WriteFile(tokenPath, []byte(validToken+"\n"), 0600); err != nil {
+		t.Fatalf("WriteFile failed: %v", err)
+	}
+
+	got, err := readAuthTokenFile(tokenPath)
+	if err != nil {
+		t.Fatalf("readAuthTokenFile(%q) unexpected error: %v", tokenPath, err)
+	}
+	if got != validToken {
+		t.Errorf("readAuthTokenFile = %q, want %q", got, validToken)
+	}
+
+	symPath := filepath.Join(tmpDir, "symlink_token")
+	if err := os.Symlink(tokenPath, symPath); err != nil {
+		t.Fatalf("Symlink failed: %v", err)
+	}
+	if _, err := readAuthTokenFile(symPath); err == nil {
+		t.Error("readAuthTokenFile(symlink) = nil error, want error")
+	}
+
+	loosePath := filepath.Join(tmpDir, "loose_token")
+	if err := os.WriteFile(loosePath, []byte(validToken+"\n"), 0644); err != nil {
+		t.Fatalf("WriteFile(loose_token) failed: %v", err)
+	}
+	if err := os.Chmod(loosePath, 0644); err != nil {
+		t.Fatalf("Chmod(loose_token) failed: %v", err)
+	}
+	if _, err := readAuthTokenFile(loosePath); err == nil {
+		t.Error("readAuthTokenFile(0644) = nil error, want unsafe permissions error")
+	}
+
+	if _, err := readAuthTokenFile(""); err == nil {
+		t.Error("readAuthTokenFile(\"\") = nil error, want error")
+	}
+}
+
+func TestRequestBootstrapToken(t *testing.T) {
+	expectedToken := strings.Repeat("b2", 32)
+	expectedNonce := strings.Repeat("c3", 32)
+
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPost && r.URL.Path == "/redirect" {
+			http.Redirect(w, r, "/api/auth/bootstrap", http.StatusFound)
+			return
+		}
+		if r.Method != http.MethodPost || r.URL.Path != "/api/auth/bootstrap" {
+			http.NotFound(w, r)
+			return
+		}
+		if got := r.Header.Get("Authorization"); got != "Bearer "+expectedToken {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		if _, err := fmt.Fprintf(w, `{"bootstrap_token": %q, "ttl_seconds": 30}`, expectedNonce); err != nil {
+			t.Errorf("Fprintf failed: %v", err)
+		}
+	}))
+	defer ts.Close()
+
+	nonce, err := requestBootstrapToken(ts.URL, expectedToken, ts.Client())
+	if err != nil {
+		t.Fatalf("requestBootstrapToken failed: %v", err)
+	}
+	if nonce != expectedNonce {
+		t.Errorf("nonce = %q, want %q", nonce, expectedNonce)
+	}
+
+	if _, err := requestBootstrapToken(ts.URL, strings.Repeat("0", 64), ts.Client()); err == nil {
+		t.Error("requestBootstrapToken(bad token) = nil error, want 401 error")
+	}
+
+	if _, err := requestBootstrapToken(ts.URL+"/redirect", expectedToken, ts.Client()); err == nil {
+		t.Error("requestBootstrapToken(redirect) = nil error, want redirect failure")
 	}
 }

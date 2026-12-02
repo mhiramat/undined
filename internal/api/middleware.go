@@ -68,7 +68,8 @@ func (s *Server) SecurityMiddleware(next http.Handler) http.Handler {
 			path == "/login" ||
 			strings.HasPrefix(path, "/src/") ||
 			strings.HasPrefix(path, "/favicon") ||
-			path == "/icon.png"
+			path == "/icon.png" ||
+			path == "/manifest.webmanifest"
 
 		// 2. Origin Validation on state-changing requests (CSRF protection)
 		if r.Method == http.MethodPost || r.Method == http.MethodPut ||
@@ -125,7 +126,7 @@ func (s *Server) SecurityMiddleware(next http.Handler) http.Handler {
 func (s *Server) CacheControlMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		p := r.URL.Path
-		if p == "/" || p == "/login" || strings.HasPrefix(p, "/src/") || strings.HasPrefix(p, "/favicon") || p == "/icon.png" {
+		if p == "/" || p == "/login" || strings.HasPrefix(p, "/src/") || strings.HasPrefix(p, "/favicon") || p == "/icon.png" || p == "/manifest.webmanifest" {
 			w.Header().Set("Cache-Control", "no-cache, no-store, must-revalidate")
 			w.Header().Set("Pragma", "no-cache")
 			w.Header().Set("Expires", "0")

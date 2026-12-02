@@ -3,13 +3,16 @@ package main
 
 import (
 	"context"
+	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
 	"log"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
 	"os/signal"
@@ -21,6 +24,7 @@ import (
 
 	"undined-go/internal/api"
 	"undined-go/internal/config"
+	"undined-go/internal/constants"
 	"undined-go/internal/launcher"
 	"undined-go/internal/process"
 	"undined-go/internal/security"
@@ -105,6 +109,129 @@ func effectiveBrowserCmd(flagBrowser, cfgBrowser string) string {
 		return b
 	}
 	return strings.TrimSpace(cfgBrowser)
+}
+
+func readAuthTokenFile(tokenPath string) (string, error) {
+	if strings.TrimSpace(tokenPath) == "" {
+		return "", errors.New("auth token path must not be empty")
+	}
+	f, err := os.OpenFile(tokenPath, os.O_RDONLY|syscall.O_NOFOLLOW, 0)
+	if err != nil {
+		return "", fmt.Errorf("failed to open auth token file %s: %w", tokenPath, err)
+	}
+	defer f.Close()
+
+	info, err := f.Stat()
+	if err != nil {
+		return "", fmt.Errorf("failed to stat auth token file %s: %w", tokenPath, err)
+	}
+	if !info.Mode().IsRegular() {
+		return "", fmt.Errorf("auth token path %s is not a regular file", tokenPath)
+	}
+	if info.Mode().Perm()&0077 != 0 {
+		return "", fmt.Errorf("auth token file %s has unsafe permissions %#o", tokenPath, info.Mode().Perm())
+	}
+
+	data, err := io.ReadAll(io.LimitReader(f, 1024))
+	if err != nil {
+		return "", fmt.Errorf("failed to read auth token file %s: %w", tokenPath, err)
+	}
+	token := strings.TrimSpace(string(data))
+	if len(token) != 64 {
+		return "", fmt.Errorf("auth token in %s has invalid length %d", tokenPath, len(token))
+	}
+	if _, err := hex.DecodeString(token); err != nil {
+		return "", fmt.Errorf("auth token in %s is not valid hex: %w", tokenPath, err)
+	}
+	return token, nil
+}
+
+func requestBootstrapToken(baseURL, authToken string, client *http.Client) (string, error) {
+	endpoint := strings.TrimRight(strings.TrimSpace(baseURL), "/") + "/api/auth/bootstrap"
+	req, err := http.NewRequest(http.MethodPost, endpoint, nil)
+	if err != nil {
+		return "", fmt.Errorf("failed to build bootstrap request: %w", err)
+	}
+	req.Header.Set("Authorization", "Bearer "+strings.TrimSpace(authToken))
+
+	var httpClient *http.Client
+	if client == nil {
+		httpClient = &http.Client{Timeout: 5 * time.Second}
+	} else {
+		copied := *client
+		httpClient = &copied
+	}
+	// Never follow HTTP redirects while carrying the Authorization: Bearer header.
+	httpClient.CheckRedirect = func(*http.Request, []*http.Request) error {
+		return http.ErrUseLastResponse
+	}
+
+	resp, err := httpClient.Do(req)
+	if err != nil {
+		return "", fmt.Errorf("failed to request bootstrap token from %s: %w", endpoint, err)
+	}
+	defer resp.Body.Close()
+
+	body, readErr := io.ReadAll(io.LimitReader(resp.Body, 4096))
+	if readErr != nil {
+		return "", fmt.Errorf("failed to read bootstrap token response: %w", readErr)
+	}
+	if resp.StatusCode != http.StatusOK {
+		return "", fmt.Errorf("bootstrap token request failed (%s): %s", resp.Status, strings.TrimSpace(string(body)))
+	}
+
+	var payload struct {
+		BootstrapToken string `json:"bootstrap_token"`
+	}
+	if err := json.Unmarshal(body, &payload); err != nil {
+		return "", fmt.Errorf("failed to decode bootstrap token response: %w", err)
+	}
+	nonce := strings.TrimSpace(payload.BootstrapToken)
+	if len(nonce) != 64 {
+		return "", fmt.Errorf("bootstrap token response has invalid length %d", len(nonce))
+	}
+	if _, err := hex.DecodeString(nonce); err != nil {
+		return "", fmt.Errorf("bootstrap token response is not valid hex: %w", err)
+	}
+	return nonce, nil
+}
+
+func openExistingDaemonAppWindow(cfg *config.Config, browserFlag string) error {
+	if cfg == nil {
+		return errors.New("configuration must not be nil")
+	}
+	if cfg.General.Port <= 0 {
+		return fmt.Errorf("cannot target running daemon on invalid configured port %d (pass --port to override)", cfg.General.Port)
+	}
+	dataDir := cfg.General.DataDir
+	if dataDir == "" {
+		dataDir = constants.DefaultDataDir
+	}
+	dataDir = config.ExpandPath(dataDir)
+	tokenPath := filepath.Join(dataDir, constants.AuthTokenFileName)
+	authToken, err := readAuthTokenFile(tokenPath)
+	if err != nil {
+		return err
+	}
+
+	launchHostPort := buildLaunchHostPort(cfg.General.Host, cfg.General.Port)
+	nonce, err := requestBootstrapToken("http://"+launchHostPort, authToken, nil)
+	if err != nil {
+		return err
+	}
+
+	targetURL := fmt.Sprintf("http://%s/?bootstrap=%s", launchHostPort, url.QueryEscape(nonce))
+	preferredBrowser := config.ExpandPath(effectiveBrowserCmd(browserFlag, cfg.General.BrowserCmd))
+	return launcher.OpenAppWindow(targetURL, preferredBrowser)
+}
+
+func reopenRunningAppOrExit(pid int, cfg *config.Config, browserFlag string) {
+	if openErr := openExistingDaemonAppWindow(cfg, browserFlag); openErr != nil {
+		fmt.Fprintf(os.Stderr, "Error: UndineD is already running (PID: %d), and opening app window failed: %v\n", pid, openErr)
+		os.Exit(1)
+	}
+	fmt.Printf("UndineD is already running (PID: %d). Opened standalone app window.\n", pid)
+	os.Exit(0)
 }
 
 func sendDaemonMsg(pipe *os.File, msg daemonReadyMsg) {
@@ -270,12 +397,21 @@ func main() {
 		if cfg == nil {
 			cfg = config.NewDefaultConfig()
 		}
+		if host != "" {
+			cfg.General.Host = host
+		}
+		if port != 0 {
+			cfg.General.Port = port
+		}
 		pidFile := cfg.General.PIDFile
 		if pidFileFlag != "" {
 			pidFile = config.ExpandPath(pidFileFlag)
 		}
 
 		if pid, running, _ := process.CheckRunning(pidFile); running {
+			if openApp && !noServer {
+				reopenRunningAppOrExit(pid, cfg, browserFlag)
+			}
 			fmt.Fprintf(os.Stderr, "Error: UndineD is already running (PID: %d). Use 'undined --quit' to stop it.\n", pid)
 			os.Exit(1)
 		}
@@ -391,6 +527,12 @@ func main() {
 		cfg.General.PIDFile = config.ExpandPath(pidFileFlag)
 	}
 	pidFile := cfg.General.PIDFile
+
+	if !mcpStdio && !noServer && openApp && !isDaemonChild {
+		if pid, running, _ := process.CheckRunning(pidFile); running && pid != os.Getpid() {
+			reopenRunningAppOrExit(pid, cfg, browserFlag)
+		}
+	}
 
 	// 2. Set up logging to file
 	logFileHandle := setupLogging(cfg, mcpStdio)

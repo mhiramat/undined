@@ -243,6 +243,7 @@ func (s *Server) setupRoutes() {
 	r.Get("/favicon.svg", s.handleFaviconSVG)
 	r.Get("/favicon.ico", s.handleFaviconICO)
 	r.Get("/icon.png", s.handleIconPNG)
+	r.Get("/manifest.webmanifest", s.handleWebManifest)
 
 	// Static assets under /src
 	if s.FrontendDir != "" {
@@ -255,6 +256,7 @@ func (s *Server) setupRoutes() {
 
 	// API Routes
 	r.Route("/api", func(api chi.Router) {
+		api.Post("/auth/bootstrap", s.handleIssueBootstrap)
 		api.Get("/events", s.handleEvents)
 		api.Get("/config", s.handleGetConfig)
 		api.Get("/tags", s.handleGetTags)
@@ -610,6 +612,42 @@ func (s *Server) handleIconPNG(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	http.NotFound(w, r)
+}
+
+func (s *Server) handleWebManifest(w http.ResponseWriter, r *http.Request) {
+	if s.serveFrontendFile(w, r, "manifest.webmanifest", "application/manifest+json") {
+		return
+	}
+	http.NotFound(w, r)
+}
+
+func (s *Server) handleIssueBootstrap(w http.ResponseWriter, r *http.Request) {
+	authHdr := strings.TrimSpace(r.Header.Get("Authorization"))
+	if len(authHdr) < 7 || !strings.EqualFold(authHdr[:7], "bearer ") {
+		writeJSONError(w, http.StatusUnauthorized, "Bearer token authentication required")
+		return
+	}
+	bearerToken := strings.TrimSpace(authHdr[7:])
+	if s.Security == nil || !s.Security.IsTokenValid(bearerToken) {
+		writeJSONError(w, http.StatusUnauthorized, "Bearer token authentication required")
+		return
+	}
+	if s.Bootstrap == nil {
+		writeJSONError(w, http.StatusServiceUnavailable, "Bootstrap token store unavailable")
+		return
+	}
+
+	nonce, err := s.Bootstrap.Issue(DefaultBootstrapTTL)
+	if err != nil {
+		writeJSONError(w, http.StatusInternalServerError, "Failed to issue bootstrap token")
+		return
+	}
+
+	w.Header().Set("Cache-Control", "no-store")
+	writeJSON(w, http.StatusOK, map[string]any{
+		"bootstrap_token": nonce,
+		"ttl_seconds":     int(DefaultBootstrapTTL / time.Second),
+	})
 }
 
 func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {

@@ -1,4 +1,4 @@
-.PHONY: all build test test-e2e run clean build-vscode test-vscode
+.PHONY: all build test test-e2e run clean build-vscode test-vscode install-desktop uninstall-desktop
 
 BIN_DIR := bin
 BIN := $(BIN_DIR)/undined
@@ -27,3 +27,9 @@ run: build
 
 clean:
 	rm -rf $(BIN_DIR)
+
+install-desktop:
+	./scripts/install_desktop.sh
+
+uninstall-desktop:
+	./scripts/install_desktop.sh --uninstall
