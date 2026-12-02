@@ -101,8 +101,10 @@ type GeneralConfig struct {
 	ReplyUseExternalEditor bool   `toml:"reply_use_external_editor" json:"reply_use_external_editor"`
 	KernelGitDir           string `toml:"kernel_git_dir" json:"kernel_git_dir"`
 	ComposerWindowMode     string `toml:"composer_window_mode" json:"composer_window_mode"`
-	AllowExternalFonts     bool   `toml:"allow_external_fonts" json:"allow_external_fonts"`
-	BrowserCmd             string `toml:"browser_cmd" json:"browser_cmd"`
+	AllowExternalFonts     bool     `toml:"allow_external_fonts" json:"allow_external_fonts"`
+	AllowedHosts           []string `toml:"allowed_hosts" json:"allowed_hosts"`
+	AllowedOrigins         []string `toml:"allowed_origins" json:"allowed_origins"`
+	BrowserCmd             string   `toml:"browser_cmd" json:"browser_cmd"`
 	LogFile                string `toml:"log_file" json:"log_file"`
 	LogLevel               string `toml:"log_level" json:"log_level"`
 	PIDFile                string `toml:"pid_file" json:"pid_file"`
@@ -557,6 +559,8 @@ func NewDefaultConfig() *Config {
 			ReplyUseExternalEditor: false,
 			KernelGitDir:           ExpandPath(constants.DefaultKernelGitDir),
 			ComposerWindowMode:     "modal",
+			AllowedHosts:           []string{},
+			AllowedOrigins:         []string{},
 			LogFile:                ExpandPath(constants.DefaultLogPath),
 			LogLevel:               constants.DefaultLogLevel,
 			PIDFile:                ExpandPath(constants.DefaultPIDPath),

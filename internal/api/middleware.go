@@ -76,7 +76,8 @@ func (s *Server) SecurityMiddleware(next http.Handler) http.Handler {
 			r.Method == http.MethodDelete || r.Method == http.MethodPatch {
 			origin := r.Header.Get("Origin")
 			referer := r.Header.Get("Referer")
-			if !s.Security.ValidateOrigin(r.Method, origin, referer) {
+			secFetchSite := r.Header.Get("Sec-Fetch-Site")
+			if !s.Security.ValidateRequestOrigin(r.Method, host, origin, referer, secFetchSite, r.TLS != nil) {
 				http.Error(w, "Access denied: Cross-origin requests are blocked.", http.StatusForbidden)
 				return
 			}

@@ -145,10 +145,18 @@ func TestBuildDaemonRuntimeWiring(t *testing.T) {
 		t.Fatalf("GET /api/config status = %d, want %d", resp.StatusCode, http.StatusOK)
 	}
 
-	// With IMAP username set, BuildDaemonRuntime initializes IMAP poller.
+	// With IMAP username set, BuildDaemonRuntime initializes IMAP poller and applies allowed_hosts/allowed_origins.
 	cfg.IMAP.Username = "dev@example.com"
+	cfg.General.AllowedHosts = []string{"penguin.linux.test"}
+	cfg.General.AllowedOrigins = []string{"https://undine.internal"}
 	rtWithIMAP := BuildDaemonRuntime(base, sec, "")
 	if rtWithIMAP.Poller == nil || rtWithIMAP.APIServer.IMAP != rtWithIMAP.Poller {
 		t.Errorf("expected non-nil shared IMAP poller when username is configured")
+	}
+	if !sec.ValidateHost("penguin.linux.test:18080") {
+		t.Errorf("ValidateHost(%q) = false, want true after BuildDaemonRuntime", "penguin.linux.test:18080")
+	}
+	if !sec.ValidateOrigin(http.MethodPost, "https://undine.internal", "") {
+		t.Errorf("ValidateOrigin(%q) = false, want true after BuildDaemonRuntime", "https://undine.internal")
 	}
 }

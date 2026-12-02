@@ -77,8 +77,20 @@ func FormatTOMLValue(key, val string) string {
 		return "[" + strings.Join(quoted, ", ") + "]"
 	}
 
-	// Array field where user passed comma-separated items (e.g. delegate-users = dev, reviewer)
+	// Array field where user passed comma-separated (or single) items
 	normKey := NormalizeKey(key)
+	if normKey == "allowed_hosts" || normKey == "allowed_origins" {
+		parts := strings.Split(val, ",")
+		var quoted []string
+		for _, p := range parts {
+			t := strings.TrimSpace(p)
+			t = strings.Trim(t, "\"'`")
+			if t != "" {
+				quoted = append(quoted, strconv.Quote(t))
+			}
+		}
+		return "[" + strings.Join(quoted, ", ") + "]"
+	}
 	if strings.Contains(normKey, "delegate") || strings.Contains(normKey, "archives") || strings.Contains(normKey, "sync_folders") || strings.Contains(normKey, "todo") || strings.Contains(normKey, "states") {
 		if strings.Contains(val, ",") {
 			parts := strings.Split(val, ",")
@@ -131,6 +143,9 @@ func GetConfigValue(cfg *Config, keyPath string) (string, error) {
 				"reply_use_external_editor": cfg.General.ReplyUseExternalEditor,
 				"kernel_git_dir":            cfg.General.KernelGitDir,
 				"browser_cmd":               cfg.General.BrowserCmd,
+				"allow_external_fonts":      cfg.General.AllowExternalFonts,
+				"allowed_hosts":             cfg.General.AllowedHosts,
+				"allowed_origins":           cfg.General.AllowedOrigins,
 				"pid_file":                  cfg.General.PIDFile,
 				"log_file":                  cfg.General.LogFile,
 				"log_level":                 cfg.General.LogLevel,
@@ -159,6 +174,12 @@ func GetConfigValue(cfg *Config, keyPath string) (string, error) {
 			return cfg.General.KernelGitDir, nil
 		case "browser_cmd":
 			return cfg.General.BrowserCmd, nil
+		case "allow_external_fonts":
+			return strconv.FormatBool(cfg.General.AllowExternalFonts), nil
+		case "allowed_hosts":
+			return formatStringSlice(cfg.General.AllowedHosts), nil
+		case "allowed_origins":
+			return formatStringSlice(cfg.General.AllowedOrigins), nil
 		case "pid_file":
 			return cfg.General.PIDFile, nil
 		case "log_file":

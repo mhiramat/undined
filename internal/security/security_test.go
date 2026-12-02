@@ -271,3 +271,131 @@ func TestExtractAndValidateToken(t *testing.T) {
 		t.Errorf("bad token should be invalid")
 	}
 }
+
+func TestValidateRequestOrigin_SSHAndVMForwarding(t *testing.T) {
+	sm, err := NewSecurityManager("127.0.0.1", 8080, t.TempDir())
+	if err != nil {
+		t.Fatalf("NewSecurityManager failed: %v", err)
+	}
+	sm.AddAllowedHosts([]string{"penguin.linux.test", "*", "*.example.com", "http://bad.example/path", "[fd00::2]"})
+	sm.AddAllowedOrigins([]string{"https://undine.internal:443/", "javascript:alert(1)"})
+
+	if sm.ValidateHost("*") {
+		t.Errorf("ValidateHost(%q) = true, want false (wildcards must be ignored)", "*")
+	}
+	if sm.ValidateHost("*.example.com") {
+		t.Errorf("ValidateHost(%q) = true, want false (partial wildcards must be ignored)", "*.example.com")
+	}
+	if !sm.ValidateHost("penguin.linux.test:18080") {
+		t.Errorf("ValidateHost(%q) = false, want true", "penguin.linux.test:18080")
+	}
+	if !sm.ValidateHost("[fd00::2]:9090") {
+		t.Errorf("ValidateHost(%q) = false, want true", "[fd00::2]:9090")
+	}
+
+	tests := []struct {
+		name         string
+		host         string
+		origin       string
+		referer      string
+		secFetchSite string
+		isTLS        bool
+		want         bool
+	}{
+		{
+			name:         "ssh_port_forward_origin",
+			host:         "127.0.0.1:18080",
+			origin:       "http://127.0.0.1:18080",
+			secFetchSite: "same-origin",
+			want:         true,
+		},
+		{
+			name:         "ssh_port_forward_referer",
+			host:         "localhost:18080",
+			referer:      "http://localhost:18080/login",
+			secFetchSite: "same-origin",
+			want:         true,
+		},
+		{
+			name:         "crostini_vm_host",
+			host:         "penguin.linux.test:19000",
+			origin:       "http://penguin.linux.test:19000",
+			secFetchSite: "same-origin",
+			want:         true,
+		},
+		{
+			name:         "cross_port_csrf_same_site",
+			host:         "127.0.0.1:18080",
+			origin:       "http://127.0.0.1:3000",
+			secFetchSite: "same-site",
+			want:         false,
+		},
+		{
+			name:         "cross_port_csrf_no_sfs",
+			host:         "127.0.0.1:18080",
+			origin:       "http://127.0.0.1:3000",
+			secFetchSite: "",
+			want:         false,
+		},
+		{
+			name:         "same_site_rejected",
+			host:         "127.0.0.1:8080",
+			origin:       "http://127.0.0.1:8080",
+			secFetchSite: "same-site",
+			want:         false,
+		},
+		{
+			name:         "cross_site_rejected",
+			host:         "127.0.0.1:8080",
+			origin:       "https://evil.example",
+			secFetchSite: "cross-site",
+			want:         false,
+		},
+		{
+			name:         "dns_rebinding_rejected",
+			host:         "evil.example:18080",
+			origin:       "http://evil.example:18080",
+			secFetchSite: "same-origin",
+			want:         false,
+		},
+		{
+			name:         "scheme_mismatch_non_tls",
+			host:         "127.0.0.1:18080",
+			origin:       "https://127.0.0.1:18080",
+			secFetchSite: "same-origin",
+			isTLS:        false,
+			want:         false,
+		},
+		{
+			name:         "explicit_allowed_origin_https",
+			host:         "127.0.0.1:8080",
+			origin:       "https://undine.internal",
+			secFetchSite: "same-origin",
+			want:         true,
+		},
+		{
+			name:         "origin_null_rejected",
+			host:         "127.0.0.1:8080",
+			origin:       "null",
+			secFetchSite: "cross-site",
+			want:         false,
+		},
+		{
+			name:         "origin_with_path_rejected",
+			host:         "127.0.0.1:18080",
+			origin:       "http://127.0.0.1:18080/unexpected",
+			secFetchSite: "same-origin",
+			want:         false,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got := sm.ValidateRequestOrigin(http.MethodPost, tc.host, tc.origin, tc.referer, tc.secFetchSite, tc.isTLS)
+			if got != tc.want {
+				t.Errorf("ValidateRequestOrigin(POST, host=%q, origin=%q, referer=%q, sfs=%q, tls=%v) = %v, want %v",
+					tc.host, tc.origin, tc.referer, tc.secFetchSite, tc.isTLS, got, tc.want)
+			}
+		})
+	}
+}

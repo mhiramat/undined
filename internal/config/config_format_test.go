@@ -217,3 +217,37 @@ token = "super-secret-patchwork-token"
 		t.Errorf("redacted token count = %d, want 1; output:\n%s", got, out)
 	}
 }
+
+func TestAllowedHostsAndOriginsConfig(t *testing.T) {
+	tmpDir := t.TempDir()
+	confPath := filepath.Join(tmpDir, "config.toml")
+
+	if err := SetTOMLValue(confPath, "general.allowed_hosts", "penguin.linux.test"); err != nil {
+		t.Fatalf("SetTOMLValue(general.allowed_hosts) failed: %v", err)
+	}
+	if err := SetTOMLValue(confPath, "general.allowed_origins", "https://undine.internal, http://penguin.linux.test:18080"); err != nil {
+		t.Fatalf("SetTOMLValue(general.allowed_origins) failed: %v", err)
+	}
+
+	cfg, err := Load(confPath)
+	if err != nil {
+		t.Fatalf("Load failed: %v", err)
+	}
+	if got, err := GetConfigValue(cfg, "general.allowed_hosts"); err != nil || got != `["penguin.linux.test"]` {
+		t.Errorf("GetConfigValue(general.allowed_hosts) = (%q, %v), want (%q, nil)", got, err, `["penguin.linux.test"]`)
+	}
+	if got, err := GetConfigValue(cfg, "general.allowed_origins"); err != nil || got != `["https://undine.internal", "http://penguin.linux.test:18080"]` {
+		t.Errorf("GetConfigValue(general.allowed_origins) = (%q, %v), want (%q, nil)", got, err, `["https://undine.internal", "http://penguin.linux.test:18080"]`)
+	}
+
+	out, err := FormatActiveConfig(confPath)
+	if err != nil {
+		t.Fatalf("FormatActiveConfig failed: %v", err)
+	}
+	if !strings.Contains(out, `allowed_hosts = ["penguin.linux.test"]`) {
+		t.Errorf("FormatActiveConfig output missing allowed_hosts:\n%s", out)
+	}
+	if !strings.Contains(out, `allowed_origins = ["https://undine.internal", "http://penguin.linux.test:18080"]`) {
+		t.Errorf("FormatActiveConfig output missing allowed_origins:\n%s", out)
+	}
+}

@@ -113,6 +113,10 @@ type DaemonRuntime struct {
 // and the HTTP REST API server for the main daemon process.
 // Precondition: base and base.Config must be non-nil (returned from InitBaseRuntime).
 func BuildDaemonRuntime(base *BaseRuntime, sec *security.SecurityManager, frontendDir string) *DaemonRuntime {
+	if sec != nil {
+		sec.AddAllowedHosts(base.Config.General.AllowedHosts)
+		sec.AddAllowedOrigins(base.Config.General.AllowedOrigins)
+	}
 	hub := events.NewHub()
 	pub := service.NewEventPublisher(hub)
 

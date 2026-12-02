@@ -73,6 +73,7 @@ func TestSecurityMiddlewareAndAuth(t *testing.T) {
 	defer db.Close()
 
 	server.SetSMTP(smtp.NewClient(server.Config, server.Maildir, db))
+	server.Security.AddAllowedHosts([]string{"penguin.linux.test"})
 
 	ts := httptest.NewServer(server.Router())
 	defer ts.Close()
@@ -196,6 +197,63 @@ func TestSecurityMiddlewareAndAuth(t *testing.T) {
 	resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
 		t.Errorf("POST with exact Origin and JSON Content-Type: got status %d, want %d", resp.StatusCode, http.StatusOK)
+	}
+
+	// 10. SSH port-forwarded request (Host=127.0.0.1:18080, matching Origin & Sec-Fetch-Site: same-origin) succeeds
+	req, err = http.NewRequest(http.MethodPost, ts.URL+"/api/addresses/collect", nil)
+	if err != nil {
+		t.Fatalf("http.NewRequest failed: %v", err)
+	}
+	req.Host = "127.0.0.1:18080"
+	req.Header.Set("Origin", "http://127.0.0.1:18080")
+	req.Header.Set("Sec-Fetch-Site", "same-origin")
+	req.Header.Set("Content-Type", "application/json")
+	req.AddCookie(&http.Cookie{Name: constants.SessionCookieName, Value: token})
+	resp, err = client.Do(req)
+	if err != nil {
+		t.Fatalf("client.Do failed: %v", err)
+	}
+	_ = resp.Body.Close() // best-effort close of test HTTP response body
+	if resp.StatusCode != http.StatusOK {
+		t.Errorf("SSH forwarded POST with matching Host/Origin: got status %d, want %d", resp.StatusCode, http.StatusOK)
+	}
+
+	// 11. Cross-port CSRF against SSH port-forwarded Host (Origin=:3000 vs Host=:18080) is rejected (403)
+	req, err = http.NewRequest(http.MethodPost, ts.URL+"/api/addresses/collect", nil)
+	if err != nil {
+		t.Fatalf("http.NewRequest failed: %v", err)
+	}
+	req.Host = "127.0.0.1:18080"
+	req.Header.Set("Origin", "http://127.0.0.1:3000")
+	req.Header.Set("Sec-Fetch-Site", "same-site")
+	req.Header.Set("Content-Type", "application/json")
+	req.AddCookie(&http.Cookie{Name: constants.SessionCookieName, Value: token})
+	resp, err = client.Do(req)
+	if err != nil {
+		t.Fatalf("client.Do failed: %v", err)
+	}
+	_ = resp.Body.Close() // best-effort close of test HTTP response body
+	if resp.StatusCode != http.StatusForbidden {
+		t.Errorf("cross-port CSRF against forwarded Host: got status %d, want %d", resp.StatusCode, http.StatusForbidden)
+	}
+
+	// 12. ChromeOS VM host (penguin.linux.test) registered before serving is allowed across arbitrary forwarded ports
+	req, err = http.NewRequest(http.MethodPost, ts.URL+"/api/addresses/collect", nil)
+	if err != nil {
+		t.Fatalf("http.NewRequest failed: %v", err)
+	}
+	req.Host = "penguin.linux.test:18080"
+	req.Header.Set("Origin", "http://penguin.linux.test:18080")
+	req.Header.Set("Sec-Fetch-Site", "same-origin")
+	req.Header.Set("Content-Type", "application/json")
+	req.AddCookie(&http.Cookie{Name: constants.SessionCookieName, Value: token})
+	resp, err = client.Do(req)
+	if err != nil {
+		t.Fatalf("client.Do failed: %v", err)
+	}
+	_ = resp.Body.Close() // best-effort close of test HTTP response body
+	if resp.StatusCode != http.StatusOK {
+		t.Errorf("ChromeOS VM forwarded POST: got status %d, want %d", resp.StatusCode, http.StatusOK)
 	}
 }
 

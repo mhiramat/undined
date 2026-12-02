@@ -71,6 +71,78 @@ func NewSecurityManager(host string, port int, dataDir string, forceRenew ...boo
 	return sm, nil
 }
 
+// normalizeOrigin canonicalizes a scheme and host[:port] into a lowercase
+// origin string, stripping redundant default ports (:80 for http, :443 for https).
+func normalizeOrigin(scheme, host string) string {
+	scheme = strings.ToLower(strings.TrimSpace(scheme))
+	host = strings.ToLower(strings.TrimSpace(host))
+	if h, p, err := net.SplitHostPort(host); err == nil {
+		if (scheme == "http" && p == "80") || (scheme == "https" && p == "443") {
+			if strings.Contains(h, ":") {
+				host = "[" + h + "]"
+			} else {
+				host = h
+			}
+		}
+	}
+	return scheme + "://" + host
+}
+
+// AddAllowedHosts registers additional trusted Host header values (host or host:port),
+// e.g. ChromeOS Crostini VM hostnames such as "penguin.linux.test".
+// Entries containing wildcards, whitespace, schemes, or path separators are ignored.
+// Call before serving HTTP requests.
+func (sm *SecurityManager) AddAllowedHosts(hosts []string) {
+	if sm == nil {
+		return
+	}
+	if sm.AllowedHosts == nil {
+		sm.AllowedHosts = make(map[string]struct{})
+	}
+	for _, raw := range hosts {
+		h := strings.ToLower(strings.TrimSpace(raw))
+		if h == "" || strings.ContainsAny(h, "* \t\r\n/@") || strings.Contains(h, "://") {
+			continue
+		}
+		sm.AllowedHosts[h] = struct{}{}
+		if strings.HasPrefix(h, "[") && strings.HasSuffix(h, "]") {
+			unbracketed := strings.Trim(h, "[]")
+			if unbracketed != "" {
+				sm.AllowedHosts[unbracketed] = struct{}{}
+			}
+		} else if ip := net.ParseIP(h); ip != nil && strings.Contains(h, ":") {
+			sm.AllowedHosts["["+h+"]"] = struct{}{}
+		}
+	}
+}
+
+// AddAllowedOrigins registers additional trusted origins (exact scheme://host[:port]),
+// e.g. an HTTPS reverse proxy origin. Invalid or non-http(s) entries are ignored.
+// Call before serving HTTP requests.
+func (sm *SecurityManager) AddAllowedOrigins(origins []string) {
+	if sm == nil {
+		return
+	}
+	if sm.AllowedOrigins == nil {
+		sm.AllowedOrigins = make(map[string]struct{})
+	}
+	for _, raw := range origins {
+		trimmed := strings.TrimRight(strings.TrimSpace(raw), "/")
+		if trimmed == "" {
+			continue
+		}
+		u, err := url.Parse(trimmed)
+		if err != nil || u.Host == "" || u.User != nil || u.Path != "" || u.RawQuery != "" || u.Fragment != "" {
+			continue
+		}
+		scheme := strings.ToLower(u.Scheme)
+		if scheme != "http" && scheme != "https" {
+			continue
+		}
+		sm.AllowedOrigins[normalizeOrigin(scheme, u.Host)] = struct{}{}
+	}
+}
+
 // RegisterPort registers an additional listening port in AllowedHosts and AllowedOrigins
 // (for example, when binding to ephemeral port 0). Call before serving HTTP requests.
 func (sm *SecurityManager) RegisterPort(port int) {
@@ -128,7 +200,9 @@ func (sm *SecurityManager) registerHostAndOrigin(port int) {
 		)
 	}
 	for _, o := range origins {
-		sm.AllowedOrigins[strings.ToLower(strings.TrimRight(o, "/"))] = struct{}{}
+		if u, err := url.Parse(strings.TrimRight(o, "/")); err == nil && u.Scheme != "" && u.Host != "" {
+			sm.AllowedOrigins[normalizeOrigin(u.Scheme, u.Host)] = struct{}{}
+		}
 	}
 }
 
@@ -274,32 +348,80 @@ func (sm *SecurityManager) ValidateHost(hostHeader string) bool {
 	return false
 }
 
-// ValidateOrigin ensures state-modifying requests originate from exact allowed origins (CSRF defense).
+// ValidateOrigin ensures state-modifying requests originate from statically registered
+// allowed origins. Prefer ValidateRequestOrigin in HTTP middleware so SSH and VM
+// port-forwarded requests matching a validated Host header are supported safely.
 func (sm *SecurityManager) ValidateOrigin(method, originHeader, refererHeader string) bool {
+	return sm.ValidateRequestOrigin(method, "", originHeader, refererHeader, "", false)
+}
+
+// ValidateRequestOrigin enforces CSRF defense for state-modifying requests.
+// It rejects browser cross-site / same-site (cross-port) fetches via Sec-Fetch-Site
+// when present, and requires Origin (or Referer origin) to either appear in
+// AllowedOrigins or exactly match <scheme>://<hostHeader> when hostHeader itself
+// passes ValidateHost. This permits SSH/VM port forwarding to any local port while
+// still blocking cross-port localhost CSRF and DNS rebinding.
+func (sm *SecurityManager) ValidateRequestOrigin(method, hostHeader, originHeader, refererHeader, secFetchSite string, isTLS bool) bool {
 	method = strings.ToUpper(method)
 	// Read-only methods don't mutate state
 	if method == http.MethodGet || method == http.MethodHead || method == http.MethodOptions {
 		return true
 	}
 
-	if originHeader != "" {
-		originHeader = strings.ToLower(strings.TrimRight(strings.TrimSpace(originHeader), "/"))
-		_, ok := sm.AllowedOrigins[originHeader]
-		return ok
-	}
-
-	if refererHeader != "" {
-		u, err := url.Parse(refererHeader)
-		if err != nil || u.Scheme == "" || u.Host == "" {
+	// Defense-in-depth: modern browsers always set Sec-Fetch-Site on fetches and
+	// form submissions. Reject cross-site and cross-port (same-site) mutations.
+	if sfs := strings.ToLower(strings.TrimSpace(secFetchSite)); sfs != "" {
+		if sfs != "same-origin" && sfs != "none" {
 			return false
 		}
-		refOrigin := strings.ToLower(fmt.Sprintf("%s://%s", u.Scheme, u.Host))
-		_, ok := sm.AllowedOrigins[refOrigin]
-		return ok
 	}
 
-	// If neither Origin nor Referer is provided (e.g. CLI curl or MCP client), allow mutation if Bearer token authenticated
-	return true
+	var candOrigin string
+	switch {
+	case strings.TrimSpace(originHeader) != "":
+		u, err := url.Parse(strings.TrimRight(strings.TrimSpace(originHeader), "/"))
+		if err != nil || u.Host == "" || u.User != nil || u.Path != "" || u.RawQuery != "" || u.Fragment != "" {
+			return false
+		}
+		scheme := strings.ToLower(u.Scheme)
+		if scheme != "http" && scheme != "https" {
+			return false
+		}
+		candOrigin = normalizeOrigin(scheme, u.Host)
+	case strings.TrimSpace(refererHeader) != "":
+		u, err := url.Parse(strings.TrimSpace(refererHeader))
+		if err != nil || u.Host == "" {
+			return false
+		}
+		scheme := strings.ToLower(u.Scheme)
+		if scheme != "http" && scheme != "https" {
+			return false
+		}
+		candOrigin = normalizeOrigin(scheme, u.Host)
+	default:
+		// Neither Origin nor Referer provided (e.g. CLI curl or MCP client);
+		// SecurityMiddleware separately requires Authorization: Bearer for API mutations.
+		return true
+	}
+
+	if _, ok := sm.AllowedOrigins[candOrigin]; ok {
+		return true
+	}
+
+	// Allow exact same-origin requests whose target Host header is validated
+	// (supports SSH -L <local_port>:127.0.0.1:<remote_port> and VM port forwarding).
+	trimmedHost := strings.TrimSpace(hostHeader)
+	if trimmedHost != "" && sm.ValidateHost(trimmedHost) {
+		expectedScheme := "http"
+		if isTLS {
+			expectedScheme = "https"
+		}
+		if candOrigin == normalizeOrigin(expectedScheme, trimmedHost) {
+			return true
+		}
+	}
+
+	return false
 }
 
 // ExtractToken extracts the authentication token from the Bearer header or session cookie.
