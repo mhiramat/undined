@@ -1,32 +1,25 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64">
-  <!-- Rounded rectangle enclosure -->
-  <rect x="2" y="2" width="60" height="60" rx="14" ry="14" fill="#141722" stroke="#283044" stroke-width="2"/>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 200 200" width="200" height="200">
+  
+  <rect width="200" height="200" rx="40" fill="#0f172a" />
 
-  <!-- Dish subtle drop shadow -->
-  <circle cx="32" cy="33.5" r="21.5" fill="#000000" opacity="0.35"/>
+  
+  <g>
+    <rect x="24" y="48" width="152" height="104" rx="10" fill="#475569" />
+    
+    <path d="M28 148 L82 100 M172 148 L118 100" stroke="#1e293b" stroke-width="5" stroke-linecap="round" />
+    
+    <path d="M26 52 L100 108 L174 52" fill="#64748b" stroke="#0f172a" stroke-width="5" stroke-linejoin="round" />
+  </g>
 
-  <!-- Dish outer rim (White porcelain) -->
-  <circle cx="32" cy="32" r="21.5" fill="#E2E8F0"/>
-  <circle cx="32" cy="31.2" r="21.5" fill="#FFFFFF"/>
-  <circle cx="32" cy="31.2" r="21.5" fill="none" stroke="#CBD5E1" stroke-width="0.75"/>
+  
+  <path d="M100 26 C65 82 53 110 53 130 C53 158 74 174 100 174 C126 174 147 158 147 130 C147 110 135 82 100 26 Z" fill="#0ea5e9" stroke="#0f172a" stroke-width="6" stroke-linejoin="round" />
 
-  <!-- Dish inner rim & concave well (Empty white dish basin) -->
-  <circle cx="32" cy="32" r="15" fill="#E2E8F0"/>
-  <circle cx="32" cy="31.5" r="14.5" fill="#F8FAFC"/>
-  <circle cx="32" cy="31.5" r="14.5" fill="none" stroke="#E2E8F0" stroke-width="0.75"/>
+  
+  <path d="M100 152 V76 M100 124 C100 110 80 108 80 94 M100 124 C100 110 120 108 120 94" fill="none" stroke="#ffffff" stroke-width="6" stroke-linecap="round" />
 
-  <!-- Light-blue 'U' on the white empty dish -->
-  <path d="M 23 18.5
-           L 28.5 18.5
-           L 28.5 31.5
-           C 28.5 35.8 35.5 35.8 35.5 31.5
-           L 35.5 18.5
-           L 41 18.5
-           L 41 32
-           C 41 40.5 23 40.5 23 32
-           Z"
-        fill="#38BDF8"
-        stroke="#0284C7"
-        stroke-width="1.2"
-        stroke-linejoin="round"/>
+  
+  <circle cx="100" cy="74" r="7" fill="#f97316" />
+  <circle cx="80" cy="92" r="6" fill="#ffffff" />
+  <circle cx="120" cy="92" r="6" fill="#ffffff" />
+  <circle cx="100" cy="154" r="6" fill="#ffffff" />
 </svg>
