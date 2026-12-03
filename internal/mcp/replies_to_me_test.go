@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"testing"
 
 	"undined-go/internal/constants"
@@ -164,5 +165,52 @@ func TestMCPRepliesToMeVirtualFolderTools(t *testing.T) {
 	var invErr *service.InvalidParamsError
 	if !errors.As(err, &invErr) {
 		t.Fatalf("expected *service.InvalidParamsError for virtual folder in update_email_tags, got %v", err)
+	}
+
+	// 7. list_threads(folder="Replies to Me", exclude_from=["self"]) excludes all self-rooted subtrees,
+	// and the schema documents this behavior explicitly.
+	exclRaw, err := srv.CallTool(ctx, "list_threads", map[string]interface{}{
+		"folder":       constants.FolderRepliesToMe,
+		"exclude_from": []string{"self"},
+	})
+	if err != nil {
+		t.Fatalf("list_threads with exclude_from=self failed: %v", err)
+	}
+	exclRes, ok := exclRaw.(map[string]interface{})
+	if !ok {
+		t.Fatalf("unexpected list_threads result type %T", exclRaw)
+	}
+	if exclRes["total_threads"] != 0 {
+		t.Fatalf("list_threads(Replies to Me, exclude_from=['self']) total_threads = %v, want 0 (result=%+v)", exclRes["total_threads"], exclRes)
+	}
+
+	var listThreadsSchema map[string]interface{}
+	for _, tool := range srv.getToolsList() {
+		if tool["name"] == "list_threads" {
+			listThreadsSchema = tool
+			break
+		}
+	}
+	if listThreadsSchema == nil {
+		t.Fatalf("list_threads tool definition missing from getToolsList()")
+	}
+	inputSchema, ok := listThreadsSchema["inputSchema"].(map[string]interface{})
+	if !ok {
+		t.Fatalf("list_threads inputSchema missing or unexpected type %T", listThreadsSchema["inputSchema"])
+	}
+	props, ok := inputSchema["properties"].(map[string]interface{})
+	if !ok {
+		t.Fatalf("list_threads inputSchema.properties missing or unexpected type %T", inputSchema["properties"])
+	}
+	excludeProp, ok := props["exclude_from"].(map[string]interface{})
+	if !ok {
+		t.Fatalf("list_threads exclude_from property missing or unexpected type %T", props["exclude_from"])
+	}
+	desc, ok := excludeProp["description"].(string)
+	if !ok {
+		t.Fatalf("list_threads exclude_from description missing or unexpected type %T", excludeProp["description"])
+	}
+	if !strings.Contains(desc, "'Replies to Me'") || !strings.Contains(desc, "'self'") {
+		t.Fatalf("list_threads exclude_from description = %q, want substrings %q and %q", desc, "'Replies to Me'", "'self'")
 	}
 }

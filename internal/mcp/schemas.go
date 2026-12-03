@@ -955,7 +955,7 @@ func (s *Server) getToolsList() []map[string]interface{} {
 						"type":        "array",
 						"items":       map[string]interface{}{"type": "string"},
 						"default":     []string{},
-						"description": "Email addresses to exclude by thread root author. Special value 'self' expands to configured user emails.",
+						"description": "Email addresses to exclude by thread root author. Special value 'self' expands to configured user emails. Note: in virtual folder 'Replies to Me', every subtree root is authored by 'self', so passing ['self'] excludes all threads (omit 'self' here, or use list_recent_emails with exclude_from=['self'] to list only others' replies).",
 					},
 					"patches_only": map[string]interface{}{
 						"title":       "Patches Only",

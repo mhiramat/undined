@@ -244,7 +244,7 @@ Aggregates messages in a folder into threads / patch series with series-level co
 | `folder` | `str` | No | `null` | Folder name to scope threads (e.g. `"TODO"`, `"INBOX"`, or virtual folder `"Replies to Me"`). |
 | `limit` | `int` | No | `30` | Threads per page (`1`–`200`). |
 | `cursor` | `str` | No | `null` | Opaque pagination cursor returned in `next_cursor`. |
-| `exclude_from` | `list[str]` | No | `[]` | Root author email addresses to exclude (`"self"` expands to user identity emails). |
+| `exclude_from` | `list[str]` | No | `[]` | Root author email addresses to exclude (`"self"` expands to user identity emails). Note: in virtual folder `"Replies to Me"`, every subtree root is self-authored, so passing `["self"]` excludes all threads (omit `"self"` here, or use `list_recent_emails` with `exclude_from=["self"]` to list only others' replies). |
 | `patches_only` | `bool` | No | `false` | Return only threads containing at least one patch in the target folder. |
 | `has_tags` | `list[str]` | No | `[]` | Return only threads carrying at least one of these tags. |
 | `without_tags` | `list[str]` | No | `[]` | Exclude threads carrying any of these tags (e.g. `["$cl_1","$cl_2","$cl_3","$cl_5"]`). |
