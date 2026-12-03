@@ -148,6 +148,8 @@ func (s *Server) CallTool(ctx context.Context, name string, args map[string]inte
 	}
 
 	switch name {
+	case "list_folders":
+		return s.toolListFolders(args)
 	case "list_recent_emails":
 		return s.toolListRecentEmails(args)
 	case "search_emails":

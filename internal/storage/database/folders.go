@@ -15,6 +15,7 @@ type Folder struct {
 	LastSyncedUID uint32 `json:"last_synced_uid"`
 	SyncEnabled   bool   `json:"sync_enabled"`
 	IsIMAP        bool   `json:"is_imap"`
+	IsVirtual     bool   `json:"is_virtual,omitempty"`
 	UnreadCount   int    `json:"unread_count"`
 	TotalCount    int    `json:"total_count"`
 }
@@ -138,7 +139,7 @@ func (d *Database) ListFolders() ([]*Folder, error) {
 	}
 	defer rows.Close()
 
-	var folders []*Folder
+	folders := make([]*Folder, 0)
 	for rows.Next() {
 		var f Folder
 		var syncVal any
@@ -148,6 +149,9 @@ func (d *Database) ListFolders() ([]*Folder, error) {
 		f.SyncEnabled = toBool(syncVal)
 		f.IsIMAP = !IsStandardFolder(f.Name)
 		folders = append(folders, &f)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
 	}
 	return folders, nil
 }

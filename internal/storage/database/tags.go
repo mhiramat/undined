@@ -519,12 +519,14 @@ func (d *Database) ListMessagesFiltered(opts MessageFilterOptions) ([]*Message, 
 	return messages, rows.Err()
 }
 
-// SearchOptions specifies optional folder and tag filters for SearchWithOptions.
+// SearchOptions specifies optional folder, tag, and message DB ID filters for SearchWithOptions.
 type SearchOptions struct {
-	Limit       int
-	FolderName  string
-	HasTags     []string
-	WithoutTags []string
+	Limit              int
+	FolderName         string
+	HasTags            []string
+	WithoutTags        []string
+	RestrictMessageIDs bool
+	AllowedMessageIDs  map[int64]struct{}
 }
 
 // SearchWithOptions performs FTS5 search with optional folder and email_tags filters.
@@ -537,6 +539,22 @@ func (d *Database) SearchWithOptions(query string, opts SearchOptions) ([]*Searc
 	cleanQuery := strings.TrimSpace(query)
 	if cleanQuery == "" {
 		return []*SearchResult{}, nil
+	}
+	if opts.RestrictMessageIDs && len(opts.AllowedMessageIDs) == 0 {
+		return []*SearchResult{}, nil
+	}
+
+	const maxSQLAllowedIDs = 400
+	useSQLAllowedIDs := opts.RestrictMessageIDs && len(opts.AllowedMessageIDs) <= maxSQLAllowedIDs
+	postFilterAllowedIDs := opts.RestrictMessageIDs && !useSQLAllowedIDs
+
+	var sortedAllowedIDs []int64
+	if useSQLAllowedIDs {
+		sortedAllowedIDs = make([]int64, 0, len(opts.AllowedMessageIDs))
+		for id := range opts.AllowedMessageIDs {
+			sortedAllowedIDs = append(sortedAllowedIDs, id)
+		}
+		sort.Slice(sortedAllowedIDs, func(i, j int) bool { return sortedAllowedIDs[i] < sortedAllowedIDs[j] })
 	}
 
 	buildSQL := func() (string, []any) {
@@ -567,6 +585,12 @@ func (d *Database) SearchWithOptions(query string, opts SearchOptions) ([]*Searc
 			sb.WriteString("AND f.name = ? ")
 			args = append(args, strings.TrimSpace(opts.FolderName))
 		}
+		if useSQLAllowedIDs {
+			sb.WriteString(fmt.Sprintf("AND m.id IN (%s) ", makePlaceholders(len(sortedAllowedIDs))))
+			for _, id := range sortedAllowedIDs {
+				args = append(args, id)
+			}
+		}
 		if len(opts.HasTags) > 0 {
 			sb.WriteString(fmt.Sprintf("AND EXISTS (SELECT 1 FROM email_tags t WHERE t.email_id = m.id AND LOWER(t.tag) IN (%s)) ", makePlaceholders(len(opts.HasTags))))
 			for _, tag := range opts.HasTags {
@@ -579,8 +603,12 @@ func (d *Database) SearchWithOptions(query string, opts SearchOptions) ([]*Searc
 				args = append(args, strings.ToLower(strings.TrimSpace(tag)))
 			}
 		}
-		sb.WriteString("ORDER BY rank LIMIT ?;")
-		args = append(args, limit)
+		if postFilterAllowedIDs {
+			sb.WriteString("ORDER BY rank;")
+		} else {
+			sb.WriteString("ORDER BY rank LIMIT ?;")
+			args = append(args, limit)
+		}
 		return sb.String(), args
 	}
 
@@ -618,11 +646,19 @@ func (d *Database) SearchWithOptions(query string, opts SearchOptions) ([]*Searc
 		); err != nil {
 			return nil, err
 		}
+		if postFilterAllowedIDs {
+			if _, ok := opts.AllowedMessageIDs[r.ID]; !ok {
+				continue
+			}
+		}
 		r.IsPatch = toBool(isPatch)
 		r.IsRead = toBool(isRead)
 		r.IsReplied = toBool(isReplied)
 		r.Tags = []MessageTag{}
 		results = append(results, &r)
+		if postFilterAllowedIDs && len(results) >= limit {
+			break
+		}
 	}
 	if err := rows.Err(); err != nil {
 		return nil, err

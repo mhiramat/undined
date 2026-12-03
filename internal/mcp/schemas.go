@@ -4,16 +4,38 @@ package mcp
 func (s *Server) getToolsList() []map[string]interface{} {
 	return []map[string]interface{}{
 		{
+			"name":        "list_folders",
+			"description": "List all local mailboxes and virtual folders (including 'Replies to Me') with unread and total counts using only the local SQLite cache.",
+			"inputSchema": map[string]interface{}{
+				"type":       "object",
+				"title":      "list_foldersArguments",
+				"properties": map[string]interface{}{},
+			},
+			"outputSchema": map[string]interface{}{
+				"type":  "object",
+				"title": "list_foldersOutput",
+				"properties": map[string]interface{}{
+					"result": map[string]interface{}{
+						"title":                "Result",
+						"type":                 "object",
+						"additionalProperties": true,
+					},
+				},
+				"required": []string{"result"},
+			},
+		},
+		{
 			"name":        "list_recent_emails",
-			"description": "List recent emails optionally filtered by folder name, sender exclusions, tags, or patch status.",
+			"description": "List recent emails optionally filtered by folder name (including virtual folder 'Replies to Me'), sender exclusions, tags, or patch status.",
 			"inputSchema": map[string]interface{}{
 				"type":  "object",
 				"title": "list_recent_emailsArguments",
 				"properties": map[string]interface{}{
 					"folder": map[string]interface{}{
-						"title":   "Folder",
-						"anyOf":   []map[string]interface{}{{"type": "string"}, {"type": "null"}},
-						"default": nil,
+						"title":       "Folder",
+						"anyOf":       []map[string]interface{}{{"type": "string"}, {"type": "null"}},
+						"default":     nil,
+						"description": "Optional folder name (e.g. 'INBOX', 'TODO', 'b4-imports', or virtual folder 'Replies to Me').",
 					},
 					"limit": map[string]interface{}{
 						"title":   "Limit",
@@ -75,7 +97,7 @@ func (s *Server) getToolsList() []map[string]interface{} {
 				"properties": map[string]interface{}{
 					"query":  map[string]interface{}{"title": "Query", "type": "string"},
 					"limit":  map[string]interface{}{"title": "Limit", "type": "integer", "default": 20},
-					"folder": map[string]interface{}{"title": "Folder", "anyOf": []map[string]interface{}{{"type": "string"}, {"type": "null"}}, "default": nil},
+					"folder": map[string]interface{}{"title": "Folder", "anyOf": []map[string]interface{}{{"type": "string"}, {"type": "null"}}, "default": nil, "description": "Optional folder name (including virtual folder 'Replies to Me')."},
 					"has_tags": map[string]interface{}{
 						"title":   "Has Tags",
 						"type":    "array",
@@ -830,7 +852,7 @@ func (s *Server) getToolsList() []map[string]interface{} {
 						"title":       "Folder",
 						"anyOf":       []map[string]interface{}{{"type": "string"}, {"type": "null"}},
 						"default":     nil,
-						"description": "Optional folder guard (e.g. 'TODO'). Default null updates ALL folder copies sharing the target Message-ID(s).",
+						"description": "Optional concrete folder guard (e.g. 'TODO'). Virtual folders such as 'Replies to Me' cannot be mutated directly; omit 'folder' to update ALL real folder copies sharing the target Message-ID(s).",
 					},
 					"dry_run": map[string]interface{}{
 						"title":       "Dry Run",
@@ -864,7 +886,7 @@ func (s *Server) getToolsList() []map[string]interface{} {
 						"title":       "Folder",
 						"anyOf":       []map[string]interface{}{{"type": "string"}, {"type": "null"}},
 						"default":     nil,
-						"description": "Optional folder name to scope usage counts.",
+						"description": "Optional folder name to scope usage counts (including virtual folder 'Replies to Me').",
 					},
 				},
 			},
@@ -913,7 +935,7 @@ func (s *Server) getToolsList() []map[string]interface{} {
 						"title":       "Folder",
 						"anyOf":       []map[string]interface{}{{"type": "string"}, {"type": "null"}},
 						"default":     nil,
-						"description": "Folder name to filter by (e.g. 'TODO').",
+						"description": "Folder name to filter by (e.g. 'TODO', 'INBOX', or virtual folder 'Replies to Me').",
 					},
 					"limit": map[string]interface{}{
 						"title":   "Limit",

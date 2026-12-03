@@ -9,7 +9,9 @@ import (
 	"strings"
 	"testing"
 
+	"undined-go/internal/constants"
 	"undined-go/internal/mcp"
+	"undined-go/internal/storage/database"
 	"undined-go/internal/storage/mailstore"
 	"undined-go/test/e2e/mocks"
 )
@@ -594,8 +596,8 @@ func TestE2E_MCPAgentReview(t *testing.T) {
 	_ = json.Unmarshal([]byte(lines[1]), &toolsResp)
 	toolsResult := toolsResp["result"].(map[string]any)
 	toolsList := toolsResult["tools"].([]any)
-	if len(toolsList) != 23 {
-		t.Errorf("expected 23 MCP tools, got %d", len(toolsList))
+	if len(toolsList) != 24 {
+		t.Errorf("expected 24 MCP tools, got %d", len(toolsList))
 	}
 
 	// Verify list_recent_emails
@@ -722,5 +724,112 @@ func TestE2E_FullSyncPurgesRemovedMessages(t *testing.T) {
 	remainingMsg, err := env.DB.GetMessageByID(msg2.ID)
 	if err != nil || remainingMsg == nil {
 		t.Errorf("expected message 2 to remain in DB, err: %v", err)
+	}
+}
+
+func TestE2E_RepliesToMeVirtualFolder(t *testing.T) {
+	env := setupE2EEnv(t)
+	env.Config.SMTP.FromName = "Kernel Developer"
+	env.Config.SMTP.FromEmail = "dev@kernel.org"
+
+	inbox, err := env.DB.GetOrCreateFolder("INBOX", true)
+	if err != nil {
+		t.Fatalf("GetOrCreateFolder INBOX failed: %v", err)
+	}
+	sent, err := env.DB.GetOrCreateFolder(constants.FolderSent, false)
+	if err != nil {
+		t.Fatalf("GetOrCreateFolder Sent failed: %v", err)
+	}
+
+	// Sent-only user parent email + IMAP unreplied email + IMAP unread reply
+	if _, err := env.DB.UpsertMessage(database.MessageRecord{
+		MessageID: "e2e-sent-root@kernel.org", FolderID: sent.ID,
+		Subject: "[PATCH] fprobe: fix race condition", FromName: "Kernel Developer", FromAddr: "dev@kernel.org",
+		Date: "Tue, 01 Dec 2026 09:00:00 +0000", EpochTimestamp: 1000, IsPatch: true, IsRead: true,
+	}); err != nil {
+		t.Fatalf("upsert sent root failed: %v", err)
+	}
+	uidUnreplied := uint32(1)
+	if _, err := env.DB.UpsertMessage(database.MessageRecord{
+		MessageID: "e2e-unreplied@kernel.org", FolderID: inbox.ID, IMAPUID: &uidUnreplied,
+		Subject: "[PATCH] unrelated self patch", FromName: "Kernel Developer", FromAddr: "dev@kernel.org",
+		Date: "Tue, 01 Dec 2026 09:30:00 +0000", EpochTimestamp: 1050, IsPatch: true, IsRead: true,
+	}); err != nil {
+		t.Fatalf("upsert unreplied failed: %v", err)
+	}
+	uidReply := uint32(2)
+	if _, err := env.DB.UpsertMessage(database.MessageRecord{
+		MessageID: "e2e-reply@example.com", FolderID: inbox.ID, IMAPUID: &uidReply,
+		Subject: "Re: [PATCH] fprobe: fix race condition", FromName: "Reviewer", FromAddr: "reviewer@example.com",
+		InReplyTo: "<e2e-sent-root@kernel.org>", ReferencesHeader: "<e2e-sent-root@kernel.org>",
+		Date: "Tue, 01 Dec 2026 10:00:00 +0000", EpochTimestamp: 1100, IsRead: false,
+	}); err != nil {
+		t.Fatalf("upsert reply failed: %v", err)
+	}
+
+	// 1. REST API: GET /api/folders and GET /api/messages?folder_id=-1
+	foldersResp, err := env.Request("GET", "/api/folders", "")
+	if err != nil {
+		t.Fatalf("GET /api/folders failed: %v", err)
+	}
+	defer foldersResp.Body.Close()
+	if foldersResp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /api/folders status = %d", foldersResp.StatusCode)
+	}
+	var folders []database.Folder
+	if err := json.NewDecoder(foldersResp.Body).Decode(&folders); err != nil {
+		t.Fatalf("decode folders failed: %v", err)
+	}
+	if len(folders) == 0 || !folders[0].IsVirtual || folders[0].Name != constants.FolderRepliesToMe || folders[0].UnreadCount != 1 || folders[0].TotalCount != 2 {
+		t.Fatalf("unexpected folders payload: %+v", folders)
+	}
+
+	msgsResp, err := env.Request("GET", fmt.Sprintf("/api/messages?folder_id=%d", constants.VirtualFolderIDRepliesToMe), "")
+	if err != nil {
+		t.Fatalf("GET /api/messages?folder_id=-1 failed: %v", err)
+	}
+	defer msgsResp.Body.Close()
+	var msgs []database.Message
+	if err := json.NewDecoder(msgsResp.Body).Decode(&msgs); err != nil {
+		t.Fatalf("decode virtual messages failed: %v", err)
+	}
+	if len(msgs) != 2 || msgs[0].MessageID != "e2e-sent-root@kernel.org" || msgs[1].MessageID != "e2e-reply@example.com" {
+		t.Fatalf("unexpected virtual messages: %+v", msgs)
+	}
+
+	// 2. MCP STDIO: list_folders + list_threads(folder="Replies to Me")
+	mcpServer := mcp.NewServer(env.Config, env.Maildir, env.DB, env.B4Client, env.PWClient)
+	mcpServer.SetLogWriter(&bytes.Buffer{})
+	var inBuf, outBuf bytes.Buffer
+	inBuf.WriteString(`{"jsonrpc": "2.0", "id": 1, "method": "initialize"}` + "\n")
+	inBuf.WriteString(`{"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "list_folders", "arguments": {}}}` + "\n")
+	inBuf.WriteString(`{"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "list_threads", "arguments": {"folder": "Replies to Me"}}}` + "\n")
+
+	if err := mcpServer.HandleSTDIO(context.Background(), &inBuf, &outBuf); err != nil {
+		t.Fatalf("HandleSTDIO failed: %v", err)
+	}
+	lines := strings.Split(strings.TrimSpace(outBuf.String()), "\n")
+	if len(lines) != 3 {
+		t.Fatalf("expected 3 JSON-RPC responses, got %d:\n%s", len(lines), outBuf.String())
+	}
+
+	var listFoldersResp map[string]any
+	if err := json.Unmarshal([]byte(lines[1]), &listFoldersResp); err != nil {
+		t.Fatalf("unmarshal list_folders resp failed: %v", err)
+	}
+	foldersSC := listFoldersResp["result"].(map[string]any)["structuredContent"].(map[string]any)["result"].(map[string]any)
+	mcpFolders := foldersSC["folders"].([]any)
+	if len(mcpFolders) == 0 || mcpFolders[0].(map[string]any)["name"] != constants.FolderRepliesToMe {
+		t.Fatalf("expected Replies to Me first in MCP list_folders, got %+v", foldersSC)
+	}
+
+	var listThreadsResp map[string]any
+	if err := json.Unmarshal([]byte(lines[2]), &listThreadsResp); err != nil {
+		t.Fatalf("unmarshal list_threads resp failed: %v", err)
+	}
+	sc := listThreadsResp["result"].(map[string]any)["structuredContent"].(map[string]any)["result"].(map[string]any)
+	threads := sc["threads"].([]any)
+	if len(threads) != 1 {
+		t.Fatalf("expected 1 thread in Replies to Me via MCP, got %+v", sc)
 	}
 }

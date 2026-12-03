@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"undined-go/internal/config"
+	"undined-go/internal/constants"
 	"undined-go/internal/lkml/patch"
 	"undined-go/internal/service"
 	"undined-go/internal/storage/database"
@@ -115,44 +116,109 @@ func (s *Server) toolListRecentEmails(args map[string]interface{}) (interface{},
 	}
 	isPatchPtr := getBoolPtr(args, "is_patch")
 
-	var folderID *int64
-	folderMissing := false
-	if folderStr != nil && strings.TrimSpace(*folderStr) != "" && s.DB != nil {
-		fInfo, fErr := s.DB.GetFolderByName(strings.TrimSpace(*folderStr))
-		if fErr == nil && fInfo != nil {
-			folderID = &fInfo.ID
-		} else {
-			folderMissing = true
-		}
+	folderName := ""
+	if folderStr != nil {
+		folderName = strings.TrimSpace(*folderStr)
 	}
+	isVirtualReplies := folderName != "" && constants.IsRepliesToMeFolder(folderName)
 
 	results := make([]map[string]interface{}, 0)
-	if s.DB != nil && !folderMissing {
-		msgs, listErr := s.DB.ListMessagesFiltered(database.MessageFilterOptions{
-			FolderID:    folderID,
-			Limit:       limit,
-			Offset:      offset,
-			ExcludeFrom: s.expandExcludeFrom(excludeRaw),
-			HasTags:     hasTags,
-			WithoutTags: withoutTags,
-			IsPatch:     isPatchPtr,
-		})
-		if listErr != nil {
-			return nil, fmt.Errorf("failed to list recent emails: %w", listErr)
-		}
-		for _, m := range msgs {
-			results = append(results, map[string]interface{}{
-				"id":         m.ID,
-				"message_id": m.MessageID,
-				"subject":    m.Subject,
-				"from_addr":  m.FromAddr,
-				"from_name":  m.FromName,
-				"date":       m.Date,
-				"is_patch":   m.IsPatch,
-				"is_read":    m.IsRead,
-				"tags":       database.ExtractUserTagsFromFlags(m.Flags),
-				"thread_id":  ComputeThreadID(resolveMessageRootID(m)),
+	if isVirtualReplies {
+		if s.DB != nil {
+			res, compErr := s.messageService().ComputeRepliesToMe()
+			if compErr != nil {
+				return nil, fmt.Errorf("failed to compute %s: %w", constants.FolderRepliesToMe, compErr)
+			}
+			excludeSet := normalizeLowerSet(s.expandExcludeFrom(excludeRaw))
+			hasTagSet := normalizeLowerSet(hasTags)
+			withoutTagSet := normalizeLowerSet(withoutTags)
+
+			filtered := make([]*database.Message, 0, len(res.Messages))
+			for _, m := range res.Messages {
+				if len(excludeSet) > 0 {
+					if _, excluded := excludeSet[strings.ToLower(strings.TrimSpace(m.FromAddr))]; excluded {
+						continue
+					}
+				}
+				if isPatchPtr != nil && m.IsPatch != *isPatchPtr {
+					continue
+				}
+				mTags := database.ExtractUserTagsFromFlags(m.Flags)
+				if !tagsMatchFilters(mTags, hasTagSet, withoutTagSet) {
+					continue
+				}
+				filtered = append(filtered, m)
+			}
+
+			sort.SliceStable(filtered, func(i, j int) bool {
+				if filtered[i].EpochTimestamp != filtered[j].EpochTimestamp {
+					return filtered[i].EpochTimestamp > filtered[j].EpochTimestamp
+				}
+				return filtered[i].ID > filtered[j].ID
 			})
+
+			if offset < len(filtered) {
+				end := offset + limit
+				if end > len(filtered) {
+					end = len(filtered)
+				}
+				for _, m := range filtered[offset:end] {
+					results = append(results, map[string]interface{}{
+						"id":          m.ID,
+						"message_id":  m.MessageID,
+						"folder_name": m.FolderName,
+						"subject":     m.Subject,
+						"from_addr":   m.FromAddr,
+						"from_name":   m.FromName,
+						"date":        m.Date,
+						"is_patch":    m.IsPatch,
+						"is_read":     m.IsRead,
+						"is_from_me":  m.IsFromMe,
+						"tags":        database.ExtractUserTagsFromFlags(m.Flags),
+						"thread_id":   ComputeThreadID(resolveMessageRootID(m)),
+					})
+				}
+			}
+		}
+	} else {
+		var folderID *int64
+		folderMissing := false
+		if folderName != "" && s.DB != nil {
+			fInfo, fErr := s.DB.GetFolderByName(folderName)
+			if fErr == nil && fInfo != nil {
+				folderID = &fInfo.ID
+			} else {
+				folderMissing = true
+			}
+		}
+
+		if s.DB != nil && !folderMissing {
+			msgs, listErr := s.DB.ListMessagesFiltered(database.MessageFilterOptions{
+				FolderID:    folderID,
+				Limit:       limit,
+				Offset:      offset,
+				ExcludeFrom: s.expandExcludeFrom(excludeRaw),
+				HasTags:     hasTags,
+				WithoutTags: withoutTags,
+				IsPatch:     isPatchPtr,
+			})
+			if listErr != nil {
+				return nil, fmt.Errorf("failed to list recent emails: %w", listErr)
+			}
+			for _, m := range msgs {
+				results = append(results, map[string]interface{}{
+					"id":         m.ID,
+					"message_id": m.MessageID,
+					"subject":    m.Subject,
+					"from_addr":  m.FromAddr,
+					"from_name":  m.FromName,
+					"date":       m.Date,
+					"is_patch":   m.IsPatch,
+					"is_read":    m.IsRead,
+					"tags":       database.ExtractUserTagsFromFlags(m.Flags),
+					"thread_id":  ComputeThreadID(resolveMessageRootID(m)),
+				})
+			}
 		}
 	}
 
@@ -190,12 +256,23 @@ func (s *Server) toolSearchEmails(args map[string]interface{}) (interface{}, err
 
 	results := make([]map[string]interface{}, 0)
 	if s.DB != nil && query != "" {
-		res, searchErr := s.DB.SearchWithOptions(query, database.SearchOptions{
+		searchOpts := database.SearchOptions{
 			Limit:       limit,
-			FolderName:  folderName,
 			HasTags:     hasTags,
 			WithoutTags: withoutTags,
-		})
+		}
+		if folderName != "" && constants.IsRepliesToMeFolder(folderName) {
+			repliesRes, compErr := s.messageService().ComputeRepliesToMe()
+			if compErr != nil {
+				return nil, fmt.Errorf("failed to compute %s: %w", constants.FolderRepliesToMe, compErr)
+			}
+			searchOpts.RestrictMessageIDs = true
+			searchOpts.AllowedMessageIDs = repliesRes.IncludedDBIDs
+		} else {
+			searchOpts.FolderName = folderName
+		}
+
+		res, searchErr := s.DB.SearchWithOptions(query, searchOpts)
 		if searchErr != nil {
 			return nil, fmt.Errorf("failed to search emails: %w", searchErr)
 		}

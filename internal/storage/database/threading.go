@@ -71,7 +71,8 @@ func compareMessagesByTagPriority(rankI, rankJ int, tsI, tsJ int64, isDesc bool)
 	return tsI > tsJ
 }
 
-func sortMessagesByTagPriority(messages []*Message, isDesc bool) {
+// SortMessagesByTagPriority sorts messages in place by best custom tag priority rank.
+func SortMessagesByTagPriority(messages []*Message, isDesc bool) {
 	sort.SliceStable(messages, func(i, j int) bool {
 		mI := messages[i]
 		mJ := messages[j]

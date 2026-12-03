@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"undined-go/internal/config"
+	"undined-go/internal/constants"
 	"undined-go/internal/service"
 	"undined-go/internal/storage/database"
 	"undined-go/internal/storage/parser"
@@ -114,6 +115,48 @@ func (s *Server) toolUpdateEmailTags(args map[string]interface{}) (interface{}, 
 	}, nil
 }
 
+func (s *Server) toolListFolders(args map[string]interface{}) (interface{}, error) {
+	t0 := time.Now()
+	folderMaps := make([]map[string]interface{}, 0)
+	repliesUnread := 0
+
+	if s.DB != nil {
+		folders, err := s.messageService().ListFoldersWithVirtual()
+		if err != nil {
+			return nil, fmt.Errorf("failed to list folders: %w", err)
+		}
+		folderMaps = make([]map[string]interface{}, 0, len(folders))
+		for _, f := range folders {
+			if f == nil {
+				continue
+			}
+			if constants.IsVirtualFolderID(f.ID) {
+				repliesUnread = f.UnreadCount
+			}
+			folderMaps = append(folderMaps, map[string]interface{}{
+				"id":              f.ID,
+				"name":            f.Name,
+				"last_synced_uid": f.LastSyncedUID,
+				"sync_enabled":    f.SyncEnabled,
+				"is_imap":         f.IsIMAP,
+				"is_virtual":      f.IsVirtual,
+				"unread_count":    f.UnreadCount,
+				"total_count":     f.TotalCount,
+			})
+		}
+	}
+
+	durMs := time.Since(t0).Seconds() * 1000.0
+	s.writeAccessLog("INFO", fmt.Sprintf(
+		"MCP access: list_folders() -> %d folders (replies_to_me_unread=%d) (%.1fms)",
+		len(folderMaps), repliesUnread, durMs,
+	))
+
+	return map[string]interface{}{
+		"folders": folderMaps,
+	}, nil
+}
+
 func (s *Server) toolListTags(args map[string]interface{}) (interface{}, error) {
 	t0 := time.Now()
 	folderPtr := getStringPtr(args, "folder")
@@ -124,11 +167,23 @@ func (s *Server) toolListTags(args map[string]interface{}) (interface{}, error) 
 
 	tagCounts := make(map[string]int)
 	if s.DB != nil {
-		counts, err := s.DB.GetTagCounts(folderName)
-		if err != nil {
-			return nil, fmt.Errorf("failed to query tag counts: %w", err)
+		if folderName != "" && constants.IsRepliesToMeFolder(folderName) {
+			repliesRes, err := s.messageService().ComputeRepliesToMe()
+			if err != nil {
+				return nil, fmt.Errorf("failed to compute %s: %w", constants.FolderRepliesToMe, err)
+			}
+			for _, m := range repliesRes.Messages {
+				for _, tag := range database.ExtractUserTagsFromFlags(m.Flags) {
+					tagCounts[tag]++
+				}
+			}
+		} else {
+			counts, err := s.DB.GetTagCounts(folderName)
+			if err != nil {
+				return nil, fmt.Errorf("failed to query tag counts: %w", err)
+			}
+			tagCounts = counts
 		}
-		tagCounts = counts
 	}
 
 	// Aggregate counts case-insensitively while preserving representative casing.
@@ -275,6 +330,164 @@ func tagSetsEqual(a, b []string) bool {
 	return true
 }
 
+type threadSummary struct {
+	threadID             string
+	rootMsgID            string
+	subject              string
+	authorName           string
+	authorAddr           string
+	latestDate           string
+	latestEpoch          int64
+	patchCountInFolder   int
+	totalMessages        int
+	replyCount           int
+	unreadReplyCount     int
+	hasUnreadReplyCount  bool
+	folderMessageIDs     []int64
+	tags                 []string
+	tagsConsistent       bool
+	hasMyReply           bool
+	hasUnhydratedReplies bool
+}
+
+func paginateAndFormatThreads(summaries []threadSummary, sortMode string, offset, limit int) (int, interface{}, []map[string]interface{}) {
+	sort.Slice(summaries, func(i, j int) bool {
+		if summaries[i].latestEpoch != summaries[j].latestEpoch {
+			if sortMode == "latest_date_asc" {
+				return summaries[i].latestEpoch < summaries[j].latestEpoch
+			}
+			return summaries[i].latestEpoch > summaries[j].latestEpoch
+		}
+		return summaries[i].threadID < summaries[j].threadID
+	})
+
+	totalThreads := len(summaries)
+	if offset > totalThreads {
+		offset = totalThreads
+	}
+	end := offset + limit
+	if end > totalThreads {
+		end = totalThreads
+	}
+	page := summaries[offset:end]
+
+	var nextCursor interface{}
+	if end < totalThreads {
+		nextCursor = encodeThreadCursor(end)
+	}
+
+	threadMaps := make([]map[string]interface{}, 0, len(page))
+	for _, ts := range page {
+		entry := map[string]interface{}{
+			"thread_id":                ts.threadID,
+			"root_message_id":          ts.rootMsgID,
+			"subject":                  ts.subject,
+			"author_name":              ts.authorName,
+			"author_addr":              ts.authorAddr,
+			"latest_date":              ts.latestDate,
+			"patch_count_in_folder":    ts.patchCountInFolder,
+			"total_messages_in_thread": ts.totalMessages,
+			"reply_count":              ts.replyCount,
+			"folder_message_ids":       ts.folderMessageIDs,
+			"tags":                     ts.tags,
+			"tags_consistent":          ts.tagsConsistent,
+			"has_my_reply":             ts.hasMyReply,
+			"has_unhydrated_replies":   ts.hasUnhydratedReplies,
+		}
+		if ts.hasUnreadReplyCount {
+			entry["unread_reply_count"] = ts.unreadReplyCount
+		}
+		threadMaps = append(threadMaps, entry)
+	}
+	return totalThreads, nextCursor, threadMaps
+}
+
+func summarizeMessageFlagsTags(flagStrings []string) ([]string, bool) {
+	tagUnionMap := make(map[string]string)
+	var firstTagSet []string
+	tagsConsistent := true
+
+	for idx, flags := range flagStrings {
+		mTags := database.ExtractUserTagsFromFlags(flags)
+		if idx == 0 {
+			firstTagSet = mTags
+		} else if !tagSetsEqual(firstTagSet, mTags) {
+			tagsConsistent = false
+		}
+		for _, t := range mTags {
+			lower := strings.ToLower(t)
+			if _, exists := tagUnionMap[lower]; !exists {
+				tagUnionMap[lower] = t
+			}
+		}
+	}
+
+	unionTags := make([]string, 0, len(tagUnionMap))
+	for _, t := range tagUnionMap {
+		unionTags = append(unionTags, t)
+	}
+	return sortTagList(unionTags), tagsConsistent
+}
+
+func buildRepliesToMeThreadSummaries(
+	res *service.RepliesToMeResult,
+	excludeSet, hasTagSet, withoutTagSet map[string]struct{},
+	patchesOnly bool,
+) []threadSummary {
+	summaries := make([]threadSummary, 0, len(res.Subtrees))
+	for _, sub := range res.Subtrees {
+		if sub == nil || sub.Root == nil {
+			continue
+		}
+		if len(excludeSet) > 0 {
+			if _, excluded := excludeSet[strings.ToLower(strings.TrimSpace(sub.Root.FromAddr))]; excluded {
+				continue
+			}
+		}
+
+		msgIDs := make([]int64, 0, len(sub.Messages))
+		flagStrings := make([]string, 0, len(sub.Messages))
+		patchCount := 0
+		for _, m := range sub.Messages {
+			msgIDs = append(msgIDs, m.ID)
+			flagStrings = append(flagStrings, m.Flags)
+			if m.IsPatch {
+				patchCount++
+			}
+		}
+
+		if patchesOnly && patchCount == 0 {
+			continue
+		}
+
+		unionTags, tagsConsistent := summarizeMessageFlagsTags(flagStrings)
+		if !tagsMatchFilters(unionTags, hasTagSet, withoutTagSet) {
+			continue
+		}
+
+		summaries = append(summaries, threadSummary{
+			threadID:             ComputeThreadID(sub.RootCleanMsgID),
+			rootMsgID:            sub.RootCleanMsgID,
+			subject:              sub.Root.Subject,
+			authorName:           sub.Root.FromName,
+			authorAddr:           sub.Root.FromAddr,
+			latestDate:           sub.LatestDate,
+			latestEpoch:          sub.LatestEpoch,
+			patchCountInFolder:   patchCount,
+			totalMessages:        len(sub.Messages),
+			replyCount:           sub.ReplyCount,
+			unreadReplyCount:     sub.UnreadReplyCount,
+			hasUnreadReplyCount:  true,
+			folderMessageIDs:     msgIDs,
+			tags:                 unionTags,
+			tagsConsistent:       tagsConsistent,
+			hasMyReply:           sub.HasMyFollowUp,
+			hasUnhydratedReplies: sub.HasUnhydrated,
+		})
+	}
+	return summaries
+}
+
 func (s *Server) toolListThreads(args map[string]interface{}) (interface{}, error) {
 	t0 := time.Now()
 	folderPtr := getStringPtr(args, "folder")
@@ -329,6 +542,49 @@ func (s *Server) toolListThreads(args map[string]interface{}) (interface{}, erro
 		}, nil
 	}
 
+	excludeSet := normalizeLowerSet(s.expandExcludeFrom(excludeRaw))
+	hasTagSet := normalizeLowerSet(hasTagsRaw)
+	withoutTagSet := normalizeLowerSet(withoutTagsRaw)
+
+	var summaries []threadSummary
+	if folderName != "" && constants.IsRepliesToMeFolder(folderName) {
+		repliesRes, compErr := s.messageService().ComputeRepliesToMe()
+		if compErr != nil {
+			return nil, fmt.Errorf("failed to compute %s: %w", constants.FolderRepliesToMe, compErr)
+		}
+		summaries = buildRepliesToMeThreadSummaries(repliesRes, excludeSet, hasTagSet, withoutTagSet, patchesOnly)
+	} else {
+		summaries, err = s.buildStandardThreadSummaries(folderName, excludeSet, hasTagSet, withoutTagSet, patchesOnly)
+		if err != nil {
+			return nil, err
+		}
+	}
+
+	totalThreads, nextCursor, threadMaps := paginateAndFormatThreads(summaries, sortMode, offset, limit)
+
+	folderLog := "None"
+	if folderName != "" {
+		folderLog = strconv.Quote(folderName)
+	}
+	durMs := time.Since(t0).Seconds() * 1000.0
+	s.writeAccessLog("INFO", fmt.Sprintf(
+		"MCP access: list_threads(folder=%s, exclude_from=%s, without_tags=%s) -> %d threads (%.1fms)",
+		folderLog, formatStringListForLog(excludeRaw), formatStringListForLog(withoutTagsRaw), len(threadMaps), durMs,
+	))
+
+	return map[string]interface{}{
+		"total_threads": totalThreads,
+		"returned":      len(threadMaps),
+		"next_cursor":   nextCursor,
+		"threads":       threadMaps,
+	}, nil
+}
+
+func (s *Server) buildStandardThreadSummaries(
+	folderName string,
+	excludeSet, hasTagSet, withoutTagSet map[string]struct{},
+	patchesOnly bool,
+) ([]threadSummary, error) {
 	allMeta, err := s.DB.ListAllMessagesMeta()
 	if err != nil {
 		return nil, fmt.Errorf("failed to query thread messages: %w", err)
@@ -421,41 +677,7 @@ func (s *Server) toolListThreads(args map[string]interface{}) (interface{}, erro
 		}
 	}
 
-	excludeSet := make(map[string]struct{})
-	for _, addr := range s.expandExcludeFrom(excludeRaw) {
-		excludeSet[addr] = struct{}{}
-	}
-	hasTagSet := make(map[string]struct{}, len(hasTagsRaw))
-	for _, t := range hasTagsRaw {
-		if trimmed := strings.ToLower(strings.TrimSpace(t)); trimmed != "" {
-			hasTagSet[trimmed] = struct{}{}
-		}
-	}
-	withoutTagSet := make(map[string]struct{}, len(withoutTagsRaw))
-	for _, t := range withoutTagsRaw {
-		if trimmed := strings.ToLower(strings.TrimSpace(t)); trimmed != "" {
-			withoutTagSet[trimmed] = struct{}{}
-		}
-	}
 	selfAddrs := s.selfAddressSet()
-
-	type threadSummary struct {
-		threadID             string
-		rootMsgID            string
-		subject              string
-		authorName           string
-		authorAddr           string
-		latestDate           string
-		latestEpoch          int64
-		patchCountInFolder   int
-		totalMessages        int
-		replyCount           int
-		folderMessageIDs     []int64
-		tags                 []string
-		tagsConsistent       bool
-		hasMyReply           bool
-		hasUnhydratedReplies bool
-	}
 
 	summaries := make([]threadSummary, 0, len(buckets))
 	for _, b := range buckets {
@@ -495,14 +717,13 @@ func (s *Server) toolListThreads(args map[string]interface{}) (interface{}, erro
 
 		// Compute folder-scoped stats and tags.
 		folderMsgIDs := make([]int64, 0, len(b.folderMsgs))
+		flagStrings := make([]string, 0, len(b.folderMsgs))
 		patchInFolderSeen := make(map[string]struct{})
 		patchCountInFolder := 0
-		tagUnionMap := make(map[string]string)
-		var firstTagSet []string
-		tagsConsistent := true
 
-		for idx, m := range b.folderMsgs {
+		for _, m := range b.folderMsgs {
 			folderMsgIDs = append(folderMsgIDs, m.ID)
+			flagStrings = append(flagStrings, m.Flags)
 			if m.IsPatch {
 				if folderName == "" {
 					key := parser.CleanMsgID(m.MessageID)
@@ -517,54 +738,17 @@ func (s *Server) toolListThreads(args map[string]interface{}) (interface{}, erro
 					patchCountInFolder++
 				}
 			}
-			mTags := database.ExtractUserTagsFromFlags(m.Flags)
-			if idx == 0 {
-				firstTagSet = mTags
-			} else if !tagSetsEqual(firstTagSet, mTags) {
-				tagsConsistent = false
-			}
-			for _, t := range mTags {
-				lower := strings.ToLower(t)
-				if _, exists := tagUnionMap[lower]; !exists {
-					tagUnionMap[lower] = t
-				}
-			}
 		}
 
 		if patchesOnly && patchCountInFolder == 0 {
 			continue
 		}
 
-		unionTags := make([]string, 0, len(tagUnionMap))
-		for _, t := range tagUnionMap {
-			unionTags = append(unionTags, t)
-		}
-		unionTags = sortTagList(unionTags)
+		unionTags, tagsConsistent := summarizeMessageFlagsTags(flagStrings)
 
 		// Apply has_tags / without_tags filters.
-		if len(hasTagSet) > 0 {
-			matched := false
-			for _, t := range unionTags {
-				if _, ok := hasTagSet[strings.ToLower(t)]; ok {
-					matched = true
-					break
-				}
-			}
-			if !matched {
-				continue
-			}
-		}
-		if len(withoutTagSet) > 0 {
-			excluded := false
-			for _, t := range unionTags {
-				if _, ok := withoutTagSet[strings.ToLower(t)]; ok {
-					excluded = true
-					break
-				}
-			}
-			if excluded {
-				continue
-			}
+		if !tagsMatchFilters(unionTags, hasTagSet, withoutTagSet) {
+			continue
 		}
 
 		// Deduplicate across all folders in the thread for thread-wide metrics.
@@ -649,65 +833,5 @@ func (s *Server) toolListThreads(args map[string]interface{}) (interface{}, erro
 		})
 	}
 
-	sort.Slice(summaries, func(i, j int) bool {
-		if summaries[i].latestEpoch != summaries[j].latestEpoch {
-			if sortMode == "latest_date_asc" {
-				return summaries[i].latestEpoch < summaries[j].latestEpoch
-			}
-			return summaries[i].latestEpoch > summaries[j].latestEpoch
-		}
-		return summaries[i].threadID < summaries[j].threadID
-	})
-
-	totalThreads := len(summaries)
-	if offset > totalThreads {
-		offset = totalThreads
-	}
-	end := offset + limit
-	if end > totalThreads {
-		end = totalThreads
-	}
-	page := summaries[offset:end]
-
-	var nextCursor interface{}
-	if end < totalThreads {
-		nextCursor = encodeThreadCursor(end)
-	}
-
-	threadMaps := make([]map[string]interface{}, 0, len(page))
-	for _, ts := range page {
-		threadMaps = append(threadMaps, map[string]interface{}{
-			"thread_id":                ts.threadID,
-			"root_message_id":          ts.rootMsgID,
-			"subject":                  ts.subject,
-			"author_name":              ts.authorName,
-			"author_addr":              ts.authorAddr,
-			"latest_date":              ts.latestDate,
-			"patch_count_in_folder":    ts.patchCountInFolder,
-			"total_messages_in_thread": ts.totalMessages,
-			"reply_count":              ts.replyCount,
-			"folder_message_ids":       ts.folderMessageIDs,
-			"tags":                     ts.tags,
-			"tags_consistent":          ts.tagsConsistent,
-			"has_my_reply":             ts.hasMyReply,
-			"has_unhydrated_replies":   ts.hasUnhydratedReplies,
-		})
-	}
-
-	folderLog := "None"
-	if folderName != "" {
-		folderLog = strconv.Quote(folderName)
-	}
-	durMs := time.Since(t0).Seconds() * 1000.0
-	s.writeAccessLog("INFO", fmt.Sprintf(
-		"MCP access: list_threads(folder=%s, exclude_from=%s, without_tags=%s) -> %d threads (%.1fms)",
-		folderLog, formatStringListForLog(excludeRaw), formatStringListForLog(withoutTagsRaw), len(threadMaps), durMs,
-	))
-
-	return map[string]interface{}{
-		"total_threads": totalThreads,
-		"returned":      len(threadMaps),
-		"next_cursor":   nextCursor,
-		"threads":       threadMaps,
-	}, nil
+	return summaries, nil
 }

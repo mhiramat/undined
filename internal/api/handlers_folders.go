@@ -65,7 +65,7 @@ func (s *Server) handleGetTags(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleListFolders(w http.ResponseWriter, r *http.Request) {
-	folders, err := s.DB.ListFolders()
+	folders, err := s.messageService().ListFoldersWithVirtual()
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return

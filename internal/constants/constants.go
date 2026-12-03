@@ -1,28 +1,30 @@
 // Package constants defines shared constants and default settings for UndineD.
 package constants
 
+import "strings"
+
 const (
 	// Project Identity
 	ProjectName    = "UndineD"
 	DefaultXMailer = "UndineD 0.1"
 
 	// Environment Variables
-	EnvUndinedConfig       = "UNDINED_CONFIG"
+	EnvUndinedConfig      = "UNDINED_CONFIG"
 	EnvLegacyUndineConfig = "UNDINE_CONFIG"
-	EnvUndinedPort         = "UNDINED_PORT"
-	EnvUndinedHost         = "UNDINED_HOST"
-	EnvXDGConfigHome       = "XDG_CONFIG_HOME"
-	EnvXDGDataHome         = "XDG_DATA_HOME"
-	EnvXDGCacheHome        = "XDG_CACHE_HOME"
+	EnvUndinedPort        = "UNDINED_PORT"
+	EnvUndinedHost        = "UNDINED_HOST"
+	EnvXDGConfigHome      = "XDG_CONFIG_HOME"
+	EnvXDGDataHome        = "XDG_DATA_HOME"
+	EnvXDGCacheHome       = "XDG_CACHE_HOME"
 
 	// File and Path Names
-	ConfigFileName     = "config.toml"
-	ConfigExampleName  = "config.toml.example"
-	LogFileName        = "undined.log"
-	DBFileName         = "undined.db"
-	AuthTokenFileName  = "auth_token"
-	SessionCookieName  = "undine_session"
-	PIDFileName        = "undined.pid"
+	ConfigFileName    = "config.toml"
+	ConfigExampleName = "config.toml.example"
+	LogFileName       = "undined.log"
+	DBFileName        = "undined.db"
+	AuthTokenFileName = "auth_token"
+	SessionCookieName = "undine_session"
+	PIDFileName       = "undined.pid"
 
 	// Default Paths (unexpanded)
 	DefaultConfigDir     = "~/.config/undined"
@@ -45,6 +47,10 @@ const (
 	FolderAIReviews = "AI-reviews"
 	FolderTrash     = "Trash"
 
+	// Virtual Mailbox Folders (computed dynamically, never stored as Maildir folders)
+	FolderRepliesToMe          = "Replies to Me"
+	VirtualFolderIDRepliesToMe = int64(-1)
+
 	// Maildir Flags (RFC 2076 / Maildir Standard)
 	FlagSeen    = "S" // Seen / Read
 	FlagReplied = "R" // Replied
@@ -59,10 +65,10 @@ const (
 	DefaultMCPPort      = 8081
 	DefaultMCPTransport = "stdio"
 
-	DefaultLogLevel        = "DEBUG"
-	DefaultLogMaxBytes     = 10 * 1024 * 1024 // 10 MB
-	DefaultLogBackupCount  = 5
-	DefaultTerminalCmd     = "foot -e nvim +{line} {file}"
+	DefaultLogLevel       = "DEBUG"
+	DefaultLogMaxBytes    = 10 * 1024 * 1024 // 10 MB
+	DefaultLogBackupCount = 5
+	DefaultTerminalCmd    = "foot -e nvim +{line} {file}"
 
 	// IMAP Defaults
 	DefaultIMAPHost                = "imap.example.com"
@@ -71,13 +77,13 @@ const (
 	MinIMAPPollIntervalSeconds     = 5
 
 	// SMTP Defaults
-	DefaultSMTPHost          = "smtp.example.com"
-	DefaultSMTPPort          = 587
-	DefaultSMTPSSLPort       = 465
-	DefaultFromName          = "Kernel Developer"
-	DefaultFromEmail         = "dev@example.com"
-	DefaultContentType       = "text/plain; charset=utf-8"
-	DefaultTransferEncoding  = "8bit"
+	DefaultSMTPHost         = "smtp.example.com"
+	DefaultSMTPPort         = 587
+	DefaultSMTPSSLPort      = 465
+	DefaultFromName         = "Kernel Developer"
+	DefaultFromEmail        = "dev@example.com"
+	DefaultContentType      = "text/plain; charset=utf-8"
+	DefaultTransferEncoding = "8bit"
 
 	// LKML & b4 Defaults
 	DefaultB4Cmd   = "b4"
@@ -112,4 +118,21 @@ var StandardFolders = []string{
 	FolderSent,
 	FolderAIReviews,
 	FolderTrash,
+}
+
+// IsVirtualFolderID reports whether folderID designates a dynamic virtual folder.
+func IsVirtualFolderID(folderID int64) bool {
+	return folderID == VirtualFolderIDRepliesToMe
+}
+
+// IsRepliesToMeFolder reports whether name refers to the "Replies to Me" virtual folder
+// (matching canonical spacing as well as hyphen/underscore aliases case-insensitively).
+func IsRepliesToMeFolder(name string) bool {
+	trimmed := strings.ToLower(strings.TrimSpace(name))
+	switch trimmed {
+	case "replies to me", "replies-to-me", "replies_to_me":
+		return true
+	default:
+		return false
+	}
 }

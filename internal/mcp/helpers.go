@@ -221,20 +221,38 @@ func (s *Server) tryHydrateFromLocalDisk(m *database.Message) bool {
 }
 
 func (s *Server) selfAddressSet() map[string]struct{} {
-	set := make(map[string]struct{})
-	if s.Config == nil {
-		return set
-	}
-	id := s.Config.UserIdentity()
-	if p := strings.ToLower(strings.TrimSpace(id.PrimaryEmail)); p != "" {
-		set[p] = struct{}{}
-	}
-	for _, a := range id.Aliases {
-		if clean := strings.ToLower(strings.TrimSpace(a)); clean != "" {
-			set[clean] = struct{}{}
-		}
+	return s.messageService().SelfAddressSet()
+}
+
+func normalizeLowerSet(items []string) map[string]struct{} {
+	set := make(map[string]struct{}, len(items))
+	for _, item := range items {
+		set[strings.ToLower(strings.TrimSpace(item))] = struct{}{}
 	}
 	return set
+}
+
+func tagsMatchFilters(tags []string, hasTagSet, withoutTagSet map[string]struct{}) bool {
+	if len(hasTagSet) > 0 {
+		matched := false
+		for _, t := range tags {
+			if _, ok := hasTagSet[strings.ToLower(t)]; ok {
+				matched = true
+				break
+			}
+		}
+		if !matched {
+			return false
+		}
+	}
+	if len(withoutTagSet) > 0 {
+		for _, t := range tags {
+			if _, ok := withoutTagSet[strings.ToLower(t)]; ok {
+				return false
+			}
+		}
+	}
+	return true
 }
 
 func (s *Server) expandExcludeFrom(raw []string) []string {

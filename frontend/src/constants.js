@@ -14,6 +14,8 @@ export const FOLDER_OUTBOX = "Outbox";
 export const FOLDER_SENT = "Sent";
 export const FOLDER_AI_REVIEWS = "AI-reviews";
 export const FOLDER_TRASH = "Trash";
+export const FOLDER_REPLIES_TO_ME = "Replies to Me";
+export const VIRTUAL_FOLDER_ID_REPLIES_TO_ME = -1;
 
 export const STANDARD_FOLDERS = [
   FOLDER_B4_IMPORTS,

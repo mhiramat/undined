@@ -54,6 +54,7 @@ type Message struct {
 	ThreadDepth     int                  `json:"thread_depth"`
 	ThreadPrefix    string               `json:"thread_prefix,omitempty"`
 	HasChildren     bool                 `json:"has_children"`
+	IsFromMe        bool                 `json:"is_from_me,omitempty"`
 	IsAIReview      bool                 `json:"is_ai_review,omitempty"`
 	ReviewedMessage *ReviewedMessage     `json:"reviewed_message,omitempty"`
 	AIReviewMessage *ReviewedMessage     `json:"ai_review_message,omitempty"`
@@ -325,6 +326,12 @@ func (d *Database) UpsertHeaderSummary(rec MessageRecord) (int64, error) {
 func scanMessage(row interface {
 	Scan(dest ...any) error
 }) (*Message, error) {
+	return scanMessageWithExtras(row)
+}
+
+func scanMessageWithExtras(row interface {
+	Scan(dest ...any) error
+}, extraDest ...any) (*Message, error) {
 	var m Message
 	var uid sql.NullInt64
 	var isPatch, isRead, isReplied, hasNotes any
@@ -332,13 +339,17 @@ func scanMessage(row interface {
 	var date, inReplyTo, refsHdr, bodyPlain, flags, revCommit sql.NullString
 	var epochTS sql.NullInt64
 
-	err := row.Scan(
+	dest := make([]any, 0, 23+len(extraDest))
+	dest = append(dest,
 		&m.ID, &m.MessageID, &m.FolderID, &m.FolderName, &uid, &m.FilePath,
 		&subject, &fromName, &fromAddr, &toAddr, &ccAddr,
 		&date, &epochTS, &inReplyTo, &refsHdr,
 		&bodyPlain, &isPatch, &isRead, &isReplied, &hasNotes,
 		&flags, &revCommit, &m.CreatedAt,
 	)
+	dest = append(dest, extraDest...)
+
+	err := row.Scan(dest...)
 	if err != nil {
 		return nil, err
 	}
@@ -379,6 +390,69 @@ func scanMessage(row interface {
 	}
 
 	return &m, nil
+}
+
+const messageSelectColumnsWithoutBody = `
+	m.id, m.message_id, m.folder_id, f.name AS folder_name, m.imap_uid, m.file_path,
+	m.subject, m.from_name, m.from_addr, m.to_addr, m.cc_addr,
+	m.date, m.epoch_timestamp, m.in_reply_to, m.references_header,
+	'' AS body_plain, m.is_patch, m.is_read, m.is_replied, m.has_notes,
+	m.flags, m.review_commit_id, m.created_at
+`
+
+// RepliesCandidate represents a lightweight message row paired with folder origin
+// and body hydration presence for virtual folder computation.
+type RepliesCandidate struct {
+	Message      *Message
+	IsIMAP       bool
+	HasBodyPlain bool
+}
+
+// ListMessagesForRepliesToMe retrieves all eligible message rows across IMAP,
+// b4-imports, TODO, and Sent folders (excluding Drafts, Trash, AI-reviews, and Outbox).
+func (d *Database) ListMessagesForRepliesToMe() ([]*RepliesCandidate, error) {
+	if d == nil || d.DB == nil {
+		return nil, fmt.Errorf("database is not initialized")
+	}
+	query := fmt.Sprintf(`
+		SELECT %s,
+		       CASE WHEN m.body_plain IS NOT NULL AND m.body_plain != '' THEN 1 ELSE 0 END AS has_body_plain
+		FROM messages m
+		JOIN folders f ON m.folder_id = f.id
+		WHERE f.name NOT IN (?, ?, ?, ?)
+		ORDER BY m.epoch_timestamp ASC, m.id ASC;
+	`, messageSelectColumnsWithoutBody)
+
+	rows, err := d.DB.Query(
+		query,
+		constants.FolderDrafts,
+		constants.FolderTrash,
+		constants.FolderAIReviews,
+		constants.FolderOutbox,
+	)
+	if err != nil {
+		return nil, fmt.Errorf("list candidates for replies-to-me: %w", err)
+	}
+	defer rows.Close()
+
+	candidates := make([]*RepliesCandidate, 0)
+	for rows.Next() {
+		var hasBodyAny any
+		m, scanErr := scanMessageWithExtras(rows, &hasBodyAny)
+		if scanErr != nil {
+			return nil, scanErr
+		}
+		isIMAP := !IsStandardFolder(m.FolderName) && !strings.EqualFold(m.FolderName, constants.FolderOutbox)
+		candidates = append(candidates, &RepliesCandidate{
+			Message:      m,
+			IsIMAP:       isIMAP,
+			HasBodyPlain: toBool(hasBodyAny),
+		})
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return candidates, nil
 }
 
 const messageSelectColumns = `
@@ -552,7 +626,7 @@ func (d *Database) ListMessagesWithOptions(folderID *int64, limit, offset int, s
 	}
 	if strings.EqualFold(sortBy, "tag") {
 		isDesc := strings.ToLower(sortOrder) != "asc"
-		sortMessagesByTagPriority(messages, isDesc)
+		SortMessagesByTagPriority(messages, isDesc)
 	}
 	return messages, nil
 }

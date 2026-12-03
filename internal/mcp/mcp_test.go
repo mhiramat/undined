@@ -617,8 +617,8 @@ func TestMCPSTDIOJSONRPC(t *testing.T) {
 	var toolsResp map[string]interface{}
 	_ = json.Unmarshal([]byte(lines[2]), &toolsResp)
 	toolsList := toolsResp["result"].(map[string]interface{})["tools"].([]interface{})
-	if len(toolsList) != 23 {
-		t.Errorf("expected 23 tools, got %d", len(toolsList))
+	if len(toolsList) != 24 {
+		t.Errorf("expected 24 tools, got %d", len(toolsList))
 	}
 
 	// Verify tools/call
@@ -1105,7 +1105,12 @@ func TestServerToolsDoNotMutateConfig(t *testing.T) {
 		name string
 		args map[string]interface{}
 	}{
+		{name: "list_folders", args: map[string]interface{}{}},
 		{name: "list_recent_emails", args: map[string]interface{}{"folder": constants.FolderB4Imports}},
+		{name: "list_recent_emails", args: map[string]interface{}{"folder": constants.FolderRepliesToMe}},
+		{name: "search_emails", args: map[string]interface{}{"query": "kprobe", "folder": constants.FolderRepliesToMe}},
+		{name: "list_tags", args: map[string]interface{}{"folder": constants.FolderRepliesToMe}},
+		{name: "list_threads", args: map[string]interface{}{"folder": constants.FolderRepliesToMe}},
 		{name: "search_emails", args: map[string]interface{}{"query": "kprobe"}},
 		{name: "get_email", args: map[string]interface{}{"message_id": "ftrace-patch-1@kernel.org"}},
 		{name: "get_thread_context", args: map[string]interface{}{"message_id": "ftrace-patch-1@kernel.org"}},

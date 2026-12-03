@@ -66,6 +66,13 @@ export function renderSummaryPane(container) {
       visibleCount > 0 &&
       messages.every((m) => m && m.id != null && selectedMessageIds.has(Number(m.id)));
 
+    const isVirtualFolder = store.isSelectedFolderVirtual();
+    const bulkTrashHtml = isVirtualFolder
+      ? ""
+      : `<button type="button" class="filter-action-btn text-danger bulk-action-btn" id="btn-bulk-trash" ${selectedCount === 0 ? "disabled" : ""} title="Move selected messages to Trash / Delete them">
+            🗑️ Trash them
+          </button>`;
+
     selectionSlot.innerHTML = `
       <div class="summary-selection-bar" id="summary-selection-bar">
         <div class="selection-bar-left">
@@ -82,9 +89,7 @@ export function renderSummaryPane(container) {
             </button>
             <div class="header-tag-dropdown bulk-tag-dropdown" id="bulk-tag-dropdown" style="display: none;"></div>
           </div>
-          <button type="button" class="filter-action-btn text-danger bulk-action-btn" id="btn-bulk-trash" ${selectedCount === 0 ? "disabled" : ""} title="Move selected messages to Trash / Delete them">
-            🗑️ Trash them
-          </button>
+          ${bulkTrashHtml}
           <button type="button" class="filter-action-btn bulk-cancel-btn" id="btn-bulk-cancel" title="Exit selection mode (Esc)">
             ✕ Cancel
           </button>
@@ -116,6 +121,10 @@ export function renderSummaryPane(container) {
     if (trashBtn) {
       trashBtn.addEventListener("click", async (e) => {
         e.stopPropagation();
+        if (store.isSelectedFolderVirtual()) {
+          showToast("Delete is disabled inside virtual folders.", "error");
+          return;
+        }
         const ids = Array.from(store.getState().selectedMessageIds || []);
         if (ids.length === 0) return;
         const label = ids.length === 1 ? "1 selected message" : `${ids.length} selected messages`;

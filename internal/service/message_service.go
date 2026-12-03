@@ -403,6 +403,9 @@ func (s *MessageService) ListMessages(folderID *int64, limit, offset int, sortBy
 	if !s.hasDB() {
 		return nil, ErrDatabaseNotInitialized
 	}
+	if folderID != nil && constants.IsVirtualFolderID(*folderID) {
+		return s.listRepliesToMeMessages(limit, offset, sortBy, sortOrder, threaded)
+	}
 	msgs, err := s.db.ListMessagesWithOptions(folderID, limit, offset, sortBy, sortOrder, threaded)
 	if err != nil {
 		return nil, err
@@ -951,16 +954,19 @@ func (s *MessageService) BatchUpdateTags(req BatchUpdateTagsRequest) (*BatchUpda
 		replaceTags = SortTagList(rep)
 	}
 
-	if !s.hasDB() {
-		return nil, ErrDatabaseNotInitialized
-	}
-
 	var folderPtr *string
 	if req.Folder != nil {
 		trimmed := strings.TrimSpace(*req.Folder)
 		if trimmed != "" {
+			if constants.IsRepliesToMeFolder(trimmed) {
+				return nil, NewInvalidParamsError("folder %q is a virtual folder; omit 'folder' to update all real folder copies or specify a concrete folder name", trimmed)
+			}
 			folderPtr = &trimmed
 		}
+	}
+
+	if !s.hasDB() {
+		return nil, ErrDatabaseNotInitialized
 	}
 
 	notFound := make([]string, 0)

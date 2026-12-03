@@ -512,16 +512,26 @@ export function renderViewerPane(container) {
           </button>
         `;
       }
+      const isVirtualFolder = store.isSelectedFolderVirtual();
+      const trashButtonHtml = isVirtualFolder
+        ? ""
+        : `<button type="button" class="action-btn text-danger action-btn-trash" id="btn-trash-message" title="Move to Trash / Delete AI review">
+            🗑️ Trash
+          </button>`;
       toolbarHtml = `
         ${openReviewedBtn}
         ${mdToggleBtn}
         ${translateBtn}
         ${cancelBtn}
-        <button type="button" class="action-btn text-danger action-btn-trash" id="btn-trash-message" title="Move to Trash / Delete AI review">
-          🗑️ Trash
-        </button>
+        ${trashButtonHtml}
       `;
     } else {
+      const isVirtualFolder = store.isSelectedFolderVirtual();
+      const trashButtonHtml = isVirtualFolder
+        ? ""
+        : `<button type="button" class="action-btn text-danger action-btn-trash" id="btn-trash-message" title="Move to Trash / Delete email">
+            🗑️ Trash
+          </button>`;
       toolbarHtml = `
         ${composeActionsHtml}
         ${!isDraft ? `
@@ -539,9 +549,7 @@ export function renderViewerPane(container) {
             🧩 Toggle patchwork
           </button>
         ` : ""}
-        <button type="button" class="action-btn text-danger action-btn-trash" id="btn-trash-message" title="Move to Trash / Delete email">
-          🗑️ Trash
-        </button>
+        ${trashButtonHtml}
       `;
     }
 
@@ -1264,6 +1272,10 @@ export function renderViewerPane(container) {
     const trashBtn = container.querySelector("#btn-trash-message");
     if (trashBtn) {
       trashBtn.addEventListener("click", async () => {
+        if (store.isSelectedFolderVirtual()) {
+          showToast("Delete is disabled inside virtual folders.", "error");
+          return;
+        }
         const msgId = m.id != null ? m.id : m.message_id;
         if (!confirm(`Are you sure you want to delete "${m.subject || "this message"}"?`)) {
           return;

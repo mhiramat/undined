@@ -3014,3 +3014,142 @@ func TestSaveDraftWithAttachmentsAndPreserveOnResave(t *testing.T) {
 		t.Errorf("attachment 1 = %q, want %q", string(att1Bytes), "hello world")
 	}
 }
+
+func TestAPIRepliesToMe(t *testing.T) {
+	server, db, token, tmpDir := setupTestAPIServer(t)
+	defer os.RemoveAll(tmpDir)
+	defer db.Close()
+
+	server.Config.SMTP.FromName = "Kernel Developer"
+	server.Config.SMTP.FromEmail = "dev@kernel.org"
+
+	ts := httptest.NewServer(server.Router())
+	defer ts.Close()
+	client := ts.Client()
+
+	// 1. Empty state: GET /api/folders includes Replies to Me with id=-1, is_virtual=true
+	// and GET /api/messages?folder_id=-1 returns [] (not null).
+	req, err := http.NewRequest("GET", ts.URL+"/api/folders", nil)
+	if err != nil {
+		t.Fatalf("http.NewRequest /api/folders failed: %v", err)
+	}
+	req.Header.Set("Authorization", "Bearer "+token)
+	resp, err := client.Do(req)
+	if err != nil {
+		t.Fatalf("GET /api/folders failed: %v", err)
+	}
+	defer resp.Body.Close()
+	var folders []database.Folder
+	if err := json.NewDecoder(resp.Body).Decode(&folders); err != nil {
+		t.Fatalf("decode folders failed: %v", err)
+	}
+	if len(folders) == 0 || folders[0].ID != constants.VirtualFolderIDRepliesToMe || !folders[0].IsVirtual || folders[0].Name != constants.FolderRepliesToMe {
+		t.Fatalf("expected Replies to Me virtual folder at index 0, got %+v", folders)
+	}
+
+	reqEmpty, err := http.NewRequest("GET", fmt.Sprintf("%s/api/messages?folder_id=%d", ts.URL, constants.VirtualFolderIDRepliesToMe), nil)
+	if err != nil {
+		t.Fatalf("http.NewRequest /api/messages empty failed: %v", err)
+	}
+	reqEmpty.Header.Set("Authorization", "Bearer "+token)
+	respEmpty, err := client.Do(reqEmpty)
+	if err != nil {
+		t.Fatalf("GET /api/messages?folder_id=-1 failed: %v", err)
+	}
+	defer respEmpty.Body.Close()
+	emptyBody, err := io.ReadAll(respEmpty.Body)
+	if err != nil {
+		t.Fatalf("io.ReadAll /api/messages empty failed: %v", err)
+	}
+	if strings.TrimSpace(string(emptyBody)) != "[]" {
+		t.Fatalf("expected non-null empty array [], got %q", string(emptyBody))
+	}
+
+	// 2. Seed Sent cover letter, unreplied 1/2 in INBOX, replied 2/2 in INBOX + unread reply
+	inbox, err := db.GetOrCreateFolder("INBOX", true)
+	if err != nil {
+		t.Fatalf("GetOrCreateFolder INBOX failed: %v", err)
+	}
+	sent, err := db.GetOrCreateFolder(constants.FolderSent, false)
+	if err != nil {
+		t.Fatalf("GetOrCreateFolder Sent failed: %v", err)
+	}
+
+	if _, err := db.UpsertMessage(database.MessageRecord{
+		MessageID: "api-cover@kernel.org", FolderID: sent.ID,
+		Subject: "[PATCH 0/2] api test", FromName: "Kernel Developer", FromAddr: "dev@kernel.org",
+		EpochTimestamp: 1000, IsRead: true,
+	}); err != nil {
+		t.Fatalf("upsert cover failed: %v", err)
+	}
+	uid1 := uint32(1)
+	if _, err := db.UpsertMessage(database.MessageRecord{
+		MessageID: "api-patch-1@kernel.org", FolderID: inbox.ID, IMAPUID: &uid1,
+		Subject: "[PATCH 1/2] unreplied", FromName: "Kernel Developer", FromAddr: "dev@kernel.org",
+		InReplyTo: "<api-cover@kernel.org>", EpochTimestamp: 1001, IsPatch: true, IsRead: true,
+	}); err != nil {
+		t.Fatalf("upsert patch 1 failed: %v", err)
+	}
+	uid2 := uint32(2)
+	if _, err := db.UpsertMessage(database.MessageRecord{
+		MessageID: "api-patch-2@kernel.org", FolderID: inbox.ID, IMAPUID: &uid2,
+		Subject: "[PATCH 2/2] replied", FromName: "Kernel Developer", FromAddr: "dev@kernel.org",
+		InReplyTo: "<api-cover@kernel.org>", EpochTimestamp: 1002, IsPatch: true, IsRead: true,
+	}); err != nil {
+		t.Fatalf("upsert patch 2 failed: %v", err)
+	}
+	uidReply := uint32(3)
+	if _, err := db.UpsertMessage(database.MessageRecord{
+		MessageID: "api-reply-2@example.com", FolderID: inbox.ID, IMAPUID: &uidReply,
+		Subject: "Re: [PATCH 2/2] replied", FromName: "Reviewer", FromAddr: "reviewer@example.com",
+		InReplyTo: "<api-patch-2@kernel.org>", ReferencesHeader: "<api-cover@kernel.org> <api-patch-2@kernel.org>",
+		EpochTimestamp: 1100, IsRead: false,
+	}); err != nil {
+		t.Fatalf("upsert reply 2 failed: %v", err)
+	}
+
+	req2, err := http.NewRequest("GET", ts.URL+"/api/folders", nil)
+	if err != nil {
+		t.Fatalf("http.NewRequest /api/folders after seed failed: %v", err)
+	}
+	req2.Header.Set("Authorization", "Bearer "+token)
+	resp2, err := client.Do(req2)
+	if err != nil {
+		t.Fatalf("GET /api/folders after seed failed: %v", err)
+	}
+	defer resp2.Body.Close()
+	var folders2 []database.Folder
+	if err := json.NewDecoder(resp2.Body).Decode(&folders2); err != nil {
+		t.Fatalf("decode folders after seed failed: %v", err)
+	}
+	if len(folders2) == 0 {
+		t.Fatalf("expected non-empty folders list after seed")
+	}
+	if folders2[0].UnreadCount != 1 || folders2[0].TotalCount != 2 {
+		t.Fatalf("expected Replies to Me counts (unread=1, total=2), got %+v", folders2[0])
+	}
+
+	reqMsgs, err := http.NewRequest("GET", fmt.Sprintf("%s/api/messages?folder_id=%d", ts.URL, constants.VirtualFolderIDRepliesToMe), nil)
+	if err != nil {
+		t.Fatalf("http.NewRequest /api/messages after seed failed: %v", err)
+	}
+	reqMsgs.Header.Set("Authorization", "Bearer "+token)
+	respMsgs, err := client.Do(reqMsgs)
+	if err != nil {
+		t.Fatalf("GET /api/messages?folder_id=-1 after seed failed: %v", err)
+	}
+	defer respMsgs.Body.Close()
+	var msgs []database.Message
+	if err := json.NewDecoder(respMsgs.Body).Decode(&msgs); err != nil {
+		t.Fatalf("decode messages failed: %v", err)
+	}
+	if len(msgs) != 2 {
+		t.Fatalf("expected 2 subtree messages, got %d", len(msgs))
+	}
+	if msgs[0].MessageID != "api-patch-2@kernel.org" || !msgs[0].IsFromMe || msgs[0].ThreadDepth != 0 {
+		t.Fatalf("unexpected root message: %+v", msgs[0])
+	}
+	if msgs[1].MessageID != "api-reply-2@example.com" || msgs[1].IsFromMe || msgs[1].ThreadDepth != 1 {
+		t.Fatalf("unexpected child reply: %+v", msgs[1])
+	}
+}

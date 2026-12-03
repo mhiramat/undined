@@ -182,7 +182,7 @@ Lists recent email summaries with optional folder, pagination, sender exclusion,
 #### Parameters:
 | Parameter | Type | Required | Default | Description |
 |---|---|---|---|---|
-| `folder` | `str` | No | `null` | Folder name to filter by (e.g. `"b4-imports"`, `"Drafts"`, `"TODO"`, `"Sent"`). Omit to query across all folders. |
+| `folder` | `str` | No | `null` | Folder name to filter by (e.g. `"b4-imports"`, `"Drafts"`, `"TODO"`, `"Sent"`, or virtual folder `"Replies to Me"`). Omit to query across all folders. |
 | `limit` | `int` | No | `20` | Maximum number of message summaries to return. |
 | `offset` | `int` | No | `0` | Pagination offset. |
 | `exclude_from` | `list[str]` | No | `[]` | Email addresses to exclude (`"self"` expands to configured user emails). |
@@ -210,6 +210,14 @@ Lists recent email summaries with optional folder, pagination, sender exclusion,
 
 ---
 
+### 3.4a `list_folders`
+Lists all local Maildir/SQLite folders and dynamic virtual folders (such as `"Replies to Me"`) with `id`, `name`, `sync_enabled`, `is_imap`, `is_virtual`, `unread_count`, and `total_count` using only the local SQLite cache.
+
+- **Parameters**: *(none)*
+- **Returns**: `{"folders": [{"id", "name", "last_synced_uid", "sync_enabled", "is_imap", "is_virtual", "unread_count", "total_count"}]}`
+
+---
+
 ### 3.5 `search_emails`
 Performs full-text search across indexed kernel emails using SQLite FTS5, with optional folder and tag filtering.
 
@@ -218,7 +226,7 @@ Performs full-text search across indexed kernel emails using SQLite FTS5, with o
 |---|---|---|---|---|
 | `query` | `str` | Yes | — | Search query terms or FTS5 syntax (e.g. `"ftrace AND kprobe"`). |
 | `limit` | `int` | No | `20` | Maximum search results to return. |
-| `folder` | `str` | No | `null` | Optional folder name filter. |
+| `folder` | `str` | No | `null` | Optional folder name filter (including virtual folder `"Replies to Me"`). |
 | `has_tags` | `list[str]` | No | `[]` | Return only matches with at least one of these tags. |
 | `without_tags` | `list[str]` | No | `[]` | Exclude matches carrying any of these tags. |
 
@@ -233,7 +241,7 @@ Aggregates messages in a folder into threads / patch series with series-level co
 #### Parameters:
 | Parameter | Type | Required | Default | Description |
 |---|---|---|---|---|
-| `folder` | `str` | No | `null` | Folder name to scope threads (e.g. `"TODO"`). |
+| `folder` | `str` | No | `null` | Folder name to scope threads (e.g. `"TODO"`, `"INBOX"`, or virtual folder `"Replies to Me"`). |
 | `limit` | `int` | No | `30` | Threads per page (`1`–`200`). |
 | `cursor` | `str` | No | `null` | Opaque pagination cursor returned in `next_cursor`. |
 | `exclude_from` | `list[str]` | No | `[]` | Root author email addresses to exclude (`"self"` expands to user identity emails). |
@@ -258,7 +266,7 @@ Adds, removes, or replaces UndineD / IMAP keyword tags (e.g. `$cl_1`–`$cl_3`, 
 | `remove_tags` | `list[str]` | No | `[]` | Tags to remove (cannot overlap `add_tags` or combine with `replace_tags`). |
 | `replace_tags` | `list[str]` | No | `null` | If non-null, replaces the entire user-tag set (mutually exclusive with `add_tags`/`remove_tags`). |
 | `scope` | `str` | No | `"message"` | `"message"` or `"thread"` (expands to all messages in the thread). |
-| `folder` | `str` | No | `null` | Optional folder guard (e.g. `"TODO"`). Default `null` updates all folder copies sharing the target `Message-ID`(s). |
+| `folder` | `str` | No | `null` | Optional concrete folder guard (e.g. `"TODO"`). Virtual folders such as `"Replies to Me"` are rejected (`-32602`); omit `folder` (`null`) to update all folder copies sharing the target `Message-ID`(s). |
 | `dry_run` | `bool` | No | `false` | Validates and returns planned tag diffs without mutating DB, `imap_sync_queue`, or SSE. |
 
 #### Returns:
@@ -267,7 +275,7 @@ Adds, removes, or replaces UndineD / IMAP keyword tags (e.g. `$cl_1`–`$cl_3`, 
 ---
 
 ### 3.5c `list_tags`
-Lists configured UndineD color labels (ordered by priority rank) and known custom tags with optional per-folder message counts.
+Lists configured UndineD color labels (ordered by priority rank) and known custom tags with optional per-folder message counts (including virtual folder `"Replies to Me"`).
 - **Parameters**: `folder: Optional[str] = None`
 - **Returns**: `{"color_labels": [{"tag", "display_name", "color", "count"}], "custom_tags": [{"tag", "count"}]}`
 

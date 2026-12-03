@@ -114,28 +114,15 @@ export function renderFolderPane(container) {
       `;
     }
 
-    let html = `
-      <div class="folder-header">
-        <span>Mailboxes</span>
-        <div class="folder-header-menu">
-          <button type="button" class="mailbox-menu-btn ${isMenuOpen ? "active" : ""}" id="mailbox-menu-toggle" title="Mailbox options" aria-label="Mailbox options">
-            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round">
-              <line x1="3" y1="6" x2="21" y2="6"></line>
-              <line x1="3" y1="12" x2="21" y2="12"></line>
-              <line x1="3" y1="18" x2="21" y2="18"></line>
-            </svg>
-          </button>
-          ${dropdownHtml}
-        </div>
-      </div>
-      <ul class="folder-list">
-    `;
-
-    for (const f of folders) {
+    const renderFolderItem = (f) => {
       const isActive = f.id === selectedFolderId ? "active" : "";
-      const isFolderSyncing = store.isFolderSyncing(f.id);
-      const progress = store.getFolderSyncProgress(f.id);
+      const isVirtual = Boolean(f.is_virtual);
+      const isFolderSyncing = !isVirtual && store.isFolderSyncing(f.id);
+      const progress = !isVirtual ? store.getFolderSyncProgress(f.id) : null;
       const unreadBadge = f.unread_count > 0 ? `<span class="unread-badge">${f.unread_count}</span>` : "";
+      const virtualIcon = isVirtual
+        ? `<span class="virtual-folder-icon" title="Virtual mailbox aggregating replies to your emails">↩</span>`
+        : "";
       const imapBadge = f.is_imap ? `<span style="font-size: 10px; color: var(--text-muted); margin-left: 4px;" title="IMAP Mailbox">☁</span>` : "";
       let syncingBadge = "";
       if (isFolderSyncing) {
@@ -154,14 +141,45 @@ export function renderFolderPane(container) {
       } else if ((f.name === FOLDER_DRAFTS || f.name === "Drafts") && store.isAnySeriesSending()) {
         syncingBadge = `<span class="folder-syncing-icon spinner-hourglass" title="Sending patch series..." style="margin-left: 5px; font-size: 11px;">⏳</span>`;
       }
-      html += `
-        <li class="folder-item ${isActive}" data-id="${f.id}">
-          <span class="folder-name">${escapeHtml(f.name)}${imapBadge}${syncingBadge}</span>
+      return `
+        <li class="folder-item ${isVirtual ? "virtual-folder-item " : ""}${isActive}" data-id="${f.id}">
+          <span class="folder-name">${virtualIcon}${escapeHtml(f.name)}${imapBadge}${syncingBadge}</span>
           ${unreadBadge}
         </li>
       `;
+    };
+
+    const virtualFolders = folders.filter((f) => f.is_virtual);
+    const realFolders = folders.filter((f) => !f.is_virtual);
+
+    let html = `
+      <div class="folder-header">
+        <span>Mailboxes</span>
+        <div class="folder-header-menu">
+          <button type="button" class="mailbox-menu-btn ${isMenuOpen ? "active" : ""}" id="mailbox-menu-toggle" title="Mailbox options" aria-label="Mailbox options">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round">
+              <line x1="3" y1="6" x2="21" y2="6"></line>
+              <line x1="3" y1="12" x2="21" y2="12"></line>
+              <line x1="3" y1="18" x2="21" y2="18"></line>
+            </svg>
+          </button>
+          ${dropdownHtml}
+        </div>
+      </div>
+    `;
+
+    if (virtualFolders.length > 0) {
+      html += `<ul class="folder-list virtual-folder-list">`;
+      for (const f of virtualFolders) {
+        html += renderFolderItem(f);
+      }
+      html += `</ul><div class="folder-section-divider"></div>`;
     }
 
+    html += `<ul class="folder-list">`;
+    for (const f of realFolders) {
+      html += renderFolderItem(f);
+    }
     html += `</ul>`;
     container.innerHTML = html;
 
@@ -256,7 +274,7 @@ export function renderFolderPane(container) {
           const updatedFolders = await fetchFolders();
           store.setFolders(updatedFolders);
           const currentFolderId = store.getState().selectedFolderId;
-          if (currentFolderId) {
+          if (currentFolderId != null) {
             const msgs = await fetchMessages(currentFolderId);
             store.setMessages(msgs);
             const activeMsg = store.getState().activeMessageDetail;
@@ -322,7 +340,7 @@ export function renderFolderPane(container) {
           const updatedFolders = await fetchFolders();
           store.setFolders(updatedFolders);
           const currentFolderId = store.getState().selectedFolderId;
-          if (currentFolderId) {
+          if (currentFolderId != null) {
             const msgs = await fetchMessages(currentFolderId);
             store.setMessages(msgs);
           }
@@ -347,7 +365,7 @@ export function renderFolderPane(container) {
           const updatedFolders = await fetchFolders();
           store.setFolders(updatedFolders);
           const currentFolderId = store.getState().selectedFolderId;
-          if (currentFolderId) {
+          if (currentFolderId != null) {
             const msgs = await fetchMessages(currentFolderId);
             store.setMessages(msgs);
           }

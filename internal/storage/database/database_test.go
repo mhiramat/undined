@@ -1179,3 +1179,67 @@ func TestUpsertHeaderSummaryUIDOrderingAndCacheInvalidation(t *testing.T) {
 		t.Errorf("email_tags after stale UID 100 sync = %v, want [$cl_2]", tags)
 	}
 }
+
+func TestSearchWithOptions_RestrictMessageIDs(t *testing.T) {
+	tmpDir := t.TempDir()
+	db, err := NewDatabase(filepath.Join(tmpDir, "search_restrict.db"))
+	if err != nil {
+		t.Fatalf("NewDatabase failed: %v", err)
+	}
+	defer db.Close()
+
+	inbox, err := db.GetOrCreateFolder("INBOX", true)
+	if err != nil {
+		t.Fatalf("GetOrCreateFolder failed: %v", err)
+	}
+
+	id1, err := db.UpsertMessage(MessageRecord{
+		MessageID: "srch-1@example.com", FolderID: inbox.ID,
+		Subject: "fprobe fix", FromAddr: "dev@kernel.org",
+		BodyPlain: "uniquefprobetoken in body 1", EpochTimestamp: 100,
+	})
+	if err != nil {
+		t.Fatalf("UpsertMessage 1 failed: %v", err)
+	}
+	id2, err := db.UpsertMessage(MessageRecord{
+		MessageID: "srch-2@example.com", FolderID: inbox.ID,
+		Subject: "fprobe reply", FromAddr: "reviewer@example.com",
+		BodyPlain: "uniquefprobetoken in body 2", EpochTimestamp: 200,
+	})
+	if err != nil {
+		t.Fatalf("UpsertMessage 2 failed: %v", err)
+	}
+
+	// Empty allowed set must return empty non-nil slice
+	emptyRes, err := db.SearchWithOptions("uniquefprobetoken", SearchOptions{
+		RestrictMessageIDs: true,
+		AllowedMessageIDs:  map[int64]struct{}{},
+	})
+	if err != nil || emptyRes == nil || len(emptyRes) != 0 {
+		t.Fatalf("empty restriction = (%v, %v), want empty non-nil slice", emptyRes, err)
+	}
+
+	// Small set (<=400) exercises SQL IN branch
+	smallRes, err := db.SearchWithOptions("uniquefprobetoken", SearchOptions{
+		RestrictMessageIDs: true,
+		AllowedMessageIDs:  map[int64]struct{}{id2: {}},
+	})
+	if err != nil || len(smallRes) != 1 || smallRes[0].ID != id2 {
+		t.Fatalf("small restriction = (%v, %v), want [%d]", smallRes, err, id2)
+	}
+
+	// Large set (>400) exercises Go post-filter branch without hitting SQLite bind limits
+	largeAllowed := make(map[int64]struct{}, 450)
+	largeAllowed[id1] = struct{}{}
+	for i := int64(10000); i < 10449; i++ {
+		largeAllowed[i] = struct{}{}
+	}
+	largeRes, err := db.SearchWithOptions("uniquefprobetoken", SearchOptions{
+		Limit:              10,
+		RestrictMessageIDs: true,
+		AllowedMessageIDs:  largeAllowed,
+	})
+	if err != nil || len(largeRes) != 1 || largeRes[0].ID != id1 {
+		t.Fatalf("large restriction = (%v, %v), want [%d]", largeRes, err, id1)
+	}
+}

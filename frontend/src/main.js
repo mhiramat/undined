@@ -105,7 +105,7 @@ async function init() {
         const folders = await fetchFolders();
         store.setFolders(folders);
         const currentFolderId = store.getState().selectedFolderId;
-        if (currentFolderId) {
+        if (currentFolderId != null) {
           const msgs = await fetchMessages(currentFolderId);
           store.setMessages(msgs);
         }
@@ -267,7 +267,7 @@ async function init() {
 
     if (!handleHashNavigation()) {
       const defaultFolderId = store.getState().selectedFolderId;
-      if (defaultFolderId) {
+      if (defaultFolderId != null) {
         const msgs = await fetchMessages(defaultFolderId);
         store.setMessages(msgs);
       }

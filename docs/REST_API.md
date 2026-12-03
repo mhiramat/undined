@@ -142,15 +142,25 @@ Real-time SSE notification stream broadcasting state invalidations to web client
 ## 4. Mailbox / Folder Endpoints
 
 ### `GET /api/folders`
-Lists all mailboxes indexed in SQLite and Maildir storage.
+Lists all mailboxes indexed in SQLite and Maildir storage, prepended by the dynamic **`Replies to Me`** virtual folder (`id: -1`, `is_virtual: true`).
 
 - **Response `200 OK`**:
   ```json
   [
     {
+      "id": -1,
+      "name": "Replies to Me",
+      "last_synced_uid": 0,
+      "sync_enabled": false,
+      "is_imap": false,
+      "is_virtual": true,
+      "unread_count": 1,
+      "total_count": 3
+    },
+    {
       "id": 1,
       "name": "INBOX",
-      "sync_enabled": 1,
+      "sync_enabled": true,
       "is_imap": true,
       "unread_count": 5,
       "total_count": 120
@@ -234,15 +244,16 @@ Cancels an ongoing IMAP summary sync.
 ## 5. Message Management Endpoints
 
 ### `GET /api/messages`
-Lists message summaries with support for sorting, folder filtering, and pagination.
+Lists message summaries with support for sorting, folder filtering (including virtual folder `folder_id=-1` for `Replies to Me`), and pagination.
 
 - **Query Parameters**:
-  - `folder_id` (optional, integer): Filter by folder ID.
+  - `folder_id` (optional, integer): Filter by folder ID (`-1` selects the virtual `Replies to Me` subtrees).
   - `limit` (optional, integer, $\ge 1$): Maximum messages to return.
   - `offset` (optional, integer, $\ge 0$, default `0`): Pagination offset.
   - `threaded` (optional, boolean, default `true`): Whether messages should be ordered for thread hierarchy.
-  - `sort_by` (optional, string, default `"date"`): Sort key (`"date"`, `"subject"`, `"from"`).
+  - `sort_by` (optional, string, default `"date"`): Sort key (`"date"`, `"subject"`, `"from"`, `"tag"`).
   - `sort_order` (optional, string, default `"desc"`): Sort direction (`"asc"`, `"desc"`).
+- **Virtual Folder Notes (`folder_id=-1`)**: Each returned message retains its real `folder_id` / `folder_name`, includes `is_from_me` when authored by the configured user (or sourced from `Sent`), and guarantees non-null `tags` slices.
 - **Response `200 OK`**:
   ```json
   [

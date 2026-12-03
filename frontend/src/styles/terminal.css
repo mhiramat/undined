@@ -207,6 +207,24 @@ body.undine-app {
   flex: 1;
 }
 
+.virtual-folder-list {
+  flex: 0 0 auto;
+  padding: 6px 0;
+}
+
+.virtual-folder-icon {
+  margin-right: 6px;
+  color: var(--accent-blue);
+  font-size: 12px;
+}
+
+.folder-section-divider {
+  height: 1px;
+  background-color: var(--border-color);
+  margin: 2px 12px;
+  flex-shrink: 0;
+}
+
 .folder-item {
   display: flex;
   align-items: center;

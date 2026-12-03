@@ -25,6 +25,7 @@ import {
   EVENT_SUMMARY_ERROR_UPDATED,
   EVENT_WIDTH_RESIZED,
   FOLDER_B4_IMPORTS,
+  VIRTUAL_FOLDER_ID_REPLIES_TO_ME,
 } from "./constants.js";
 
 class UndineDStore {
@@ -186,11 +187,21 @@ class UndineDStore {
   setFolders(folders) {
     this.state.folders = folders;
     if (this.state.selectedFolderId === null && folders.length > 0) {
-      // Default to first sync_enabled folder or b4-imports or first folder
-      const defFolder = folders.find((f) => f.sync_enabled) || folders.find((f) => f.name === FOLDER_B4_IMPORTS) || folders[0];
+      const realFolders = folders.filter((f) => !f.is_virtual);
+      // Default to first sync_enabled real folder or b4-imports or first real folder
+      const defFolder =
+        realFolders.find((f) => f.sync_enabled) ||
+        realFolders.find((f) => f.name === FOLDER_B4_IMPORTS) ||
+        realFolders[0] ||
+        folders[0];
       this.state.selectedFolderId = defFolder.id;
     }
     this.notify(EVENT_FOLDERS_UPDATED, folders);
+  }
+
+  isSelectedFolderVirtual() {
+    const f = (this.state.folders || []).find((x) => x.id === this.state.selectedFolderId);
+    return Boolean(f && f.is_virtual) || this.state.selectedFolderId === VIRTUAL_FOLDER_ID_REPLIES_TO_ME;
   }
 
   loadCollapsedThreadIds() {
@@ -568,7 +579,11 @@ class UndineDStore {
     if (this.state.selectedFolderId != null && Array.isArray(this.state.folders)) {
       const folder = this.state.folders.find((f) => f.id === this.state.selectedFolderId);
       if (folder) {
-        folder.unread_count = this.state.rawMessages.filter((m) => !m.is_read).length;
+        if (folder.is_virtual || folder.id === VIRTUAL_FOLDER_ID_REPLIES_TO_ME) {
+          folder.unread_count = this.state.rawMessages.filter((m) => !m.is_from_me && !m.is_read).length;
+        } else {
+          folder.unread_count = this.state.rawMessages.filter((m) => !m.is_read).length;
+        }
         this.notify(EVENT_FOLDERS_UPDATED, this.state.folders);
       }
     }
@@ -794,20 +809,35 @@ class UndineDStore {
       this.state.activeMessageDetail.message.is_read = isRead ? 1 : 0;
     }
 
-    // Immediately update folder unread count
+    // Immediately update folder unread count(s)
     const folderId = (rawMsg && rawMsg.folder_id) || this.state.selectedFolderId;
-    if (folderId != null && Array.isArray(this.state.folders)) {
-      const folder = this.state.folders.find((f) => f.id === folderId);
-      if (folder) {
-        if (this.state.selectedFolderId === folderId && this.state.rawMessages.length > 0) {
-          folder.unread_count = this.state.rawMessages.filter((m) => !m.is_read).length;
-        } else if (prevRead !== null && prevRead !== Boolean(isRead)) {
-          if (isRead) {
-            folder.unread_count = Math.max(0, (folder.unread_count || 0) - 1);
-          } else {
-            folder.unread_count = (folder.unread_count || 0) + 1;
+    if (Array.isArray(this.state.folders)) {
+      let updatedFolderCount = false;
+      if (folderId != null) {
+        const folder = this.state.folders.find((f) => f.id === folderId);
+        if (folder) {
+          if (this.state.selectedFolderId === folderId && this.state.rawMessages.length > 0) {
+            folder.unread_count = this.state.rawMessages.filter((m) => !m.is_read).length;
+          } else if (prevRead !== null && prevRead !== Boolean(isRead)) {
+            if (isRead) {
+              folder.unread_count = Math.max(0, (folder.unread_count || 0) - 1);
+            } else {
+              folder.unread_count = (folder.unread_count || 0) + 1;
+            }
           }
+          updatedFolderCount = true;
         }
+      }
+      if (this.state.selectedFolderId === VIRTUAL_FOLDER_ID_REPLIES_TO_ME) {
+        const virtualFolder = this.state.folders.find(
+          (f) => f.id === VIRTUAL_FOLDER_ID_REPLIES_TO_ME || f.is_virtual
+        );
+        if (virtualFolder) {
+          virtualFolder.unread_count = this.state.rawMessages.filter((m) => !m.is_from_me && !m.is_read).length;
+          updatedFolderCount = true;
+        }
+      }
+      if (updatedFolderCount) {
         this.notify(EVENT_FOLDERS_UPDATED, this.state.folders);
       }
     }

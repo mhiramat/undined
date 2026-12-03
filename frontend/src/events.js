@@ -37,8 +37,8 @@ export class NotificationChannel {
         this.store.setFolders(folders);
         const currentFolderId = this.store.getState().selectedFolderId;
         const currentFolder = this.store.getState().folders.find((f) => f.id === currentFolderId);
-        if (!targetFolder || (currentFolder && currentFolder.name === targetFolder)) {
-          if (currentFolderId) {
+        if (!targetFolder || (currentFolder && (currentFolder.name === targetFolder || currentFolder.is_virtual))) {
+          if (currentFolderId != null) {
             const msgs = await fetchMessages(currentFolderId);
             this.store.setMessages(msgs);
           }
@@ -54,7 +54,7 @@ export class NotificationChannel {
         const folders = await fetchFolders();
         this.store.setFolders(folders);
         const currentFolderId = this.store.getState().selectedFolderId;
-        if (currentFolderId) {
+        if (currentFolderId != null) {
           const msgs = await fetchMessages(currentFolderId);
           this.store.setMessages(msgs);
         }
