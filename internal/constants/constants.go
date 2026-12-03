@@ -26,8 +26,10 @@ const (
 	SessionCookieName     = "undine_session"
 	PIDFileName           = "undined.pid"
 	BrowserProfileDirName = "browser-profile"
-	AppWMClass            = "undined"
-	DesktopEntryName      = "undined.desktop"
+	// AppWMClass matches Chromium's Ozone/Wayland --app app_id format (chrome-<host>__-Default)
+	// and is also passed via --class so X11/XWayland and Wayland map to StartupWMClass consistently.
+	AppWMClass       = "chrome-127.0.0.1__-Default"
+	DesktopEntryName = "undined.desktop"
 
 	// Default Paths (unexpanded)
 	DefaultConfigDir     = "~/.config/undined"

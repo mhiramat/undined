@@ -16,6 +16,7 @@ ICON_SVG_SRC="$PROJECT_ROOT/frontend/favicon.svg"
 
 BIN_PATH=""
 BROWSER_CMD=""
+WM_CLASS=""
 DATA_DIR="${XDG_DATA_HOME:-$HOME/.local/share}"
 UNINSTALL=false
 QUIET=false
@@ -29,6 +30,7 @@ Install or remove the UndineD Linux .desktop launcher and application icons.
 Options:
   --bin <path>       Path to the undined executable (default: repo bin/undined or PATH)
   --browser <cmd>    Browser binary to pass via --browser (e.g. google-chrome, chromium)
+  --wm-class <cls>   Override StartupWMClass (default: chrome-127.0.0.1__-Default)
   --data-dir <dir>   Target XDG data directory (default: \${XDG_DATA_HOME:-~/.local/share})
   --uninstall        Remove installed .desktop entry and application icons
   -q, --quiet        Suppress informational output
@@ -92,6 +94,18 @@ while [[ $# -gt 0 ]]; do
                 exit 1
             fi
             BROWSER_CMD="$2"
+            shift 2
+            ;;
+        --wm-class)
+            if [[ -z "${2:-}" || -z "${2//[[:space:]]/}" ]]; then
+                echo "Error: --wm-class requires a non-empty class string" >&2
+                exit 1
+            fi
+            if [[ "$2" =~ [[:cntrl:]] || "$2" == *\\* ]]; then
+                echo "Error: --wm-class must not contain control characters or backslashes" >&2
+                exit 1
+            fi
+            WM_CLASS="$2"
             shift 2
             ;;
         --data-dir)
@@ -201,6 +215,10 @@ section=""
         fi
         if [[ "$section" == "[Desktop Entry]" && "$line" == Exec=* ]]; then
             printf 'Exec=%s\n' "$exec_line"
+            continue
+        fi
+        if [[ -n "$WM_CLASS" && "$section" == "[Desktop Entry]" && "$line" == StartupWMClass=* ]]; then
+            printf 'StartupWMClass=%s\n' "$WM_CLASS"
             continue
         fi
         if [[ "$section" == "[Desktop Action Quit]" && "$line" == Exec=* ]]; then

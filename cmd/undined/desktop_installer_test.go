@@ -9,6 +9,16 @@ import (
 	"testing"
 )
 
+func validateDesktopFile(t *testing.T, path string) {
+	t.Helper()
+	if validator, lookErr := exec.LookPath("desktop-file-validate"); lookErr == nil {
+		cmd := exec.Command(validator, path)
+		if out, valErr := cmd.CombinedOutput(); valErr != nil {
+			t.Fatalf("desktop-file-validate %s failed: %v\n%s", path, valErr, string(out))
+		}
+	}
+}
+
 func TestDesktopTemplateValidation(t *testing.T) {
 	root, err := findProjectRoot()
 	if err != nil {
@@ -28,7 +38,7 @@ func TestDesktopTemplateValidation(t *testing.T) {
 		"Name=UndineD",
 		"Exec=undined --daemon --open-app",
 		"Icon=undined",
-		"StartupWMClass=undined",
+		"StartupWMClass=chrome-127.0.0.1__-Default",
 		"Actions=Quit;",
 		"[Desktop Action Quit]",
 		"Exec=undined --quit",
@@ -38,12 +48,7 @@ func TestDesktopTemplateValidation(t *testing.T) {
 		}
 	}
 
-	if validator, lookErr := exec.LookPath("desktop-file-validate"); lookErr == nil {
-		cmd := exec.Command(validator, templatePath)
-		if out, valErr := cmd.CombinedOutput(); valErr != nil {
-			t.Fatalf("desktop-file-validate %s failed: %v\n%s", templatePath, valErr, string(out))
-		}
-	}
+	validateDesktopFile(t, templatePath)
 }
 
 func TestDesktopInstallerHelpAndPermissions(t *testing.T) {
@@ -66,7 +71,7 @@ func TestDesktopInstallerHelpAndPermissions(t *testing.T) {
 	if err != nil {
 		t.Fatalf("%s --help failed: %v\n%s", scriptPath, err, string(out))
 	}
-	for _, want := range []string{"--bin", "--browser", "--data-dir", "--uninstall"} {
+	for _, want := range []string{"--bin", "--browser", "--wm-class", "--data-dir", "--uninstall"} {
 		if !strings.Contains(string(out), want) {
 			t.Errorf("--help output missing %q:\n%s", want, string(out))
 		}
@@ -145,7 +150,7 @@ func TestDesktopInstallerInstallAndUninstall(t *testing.T) {
 	for _, want := range []string{
 		"Exec=" + expectedBinArg + " --daemon --open-app --browser google-chrome",
 		"Icon=undined",
-		"StartupWMClass=undined",
+		"StartupWMClass=chrome-127.0.0.1__-Default",
 		"[Desktop Action Quit]",
 		"Exec=" + expectedBinArg + " --quit",
 	} {
@@ -154,12 +159,7 @@ func TestDesktopInstallerInstallAndUninstall(t *testing.T) {
 		}
 	}
 
-	if validator, lookErr := exec.LookPath("desktop-file-validate"); lookErr == nil {
-		cmd := exec.Command(validator, desktopTarget)
-		if out, valErr := cmd.CombinedOutput(); valErr != nil {
-			t.Fatalf("desktop-file-validate %s failed: %v\n%s", desktopTarget, valErr, string(out))
-		}
-	}
+	validateDesktopFile(t, desktopTarget)
 
 	uninstallCmd := exec.Command(scriptPath, "--data-dir", dataDir, "--uninstall", "--quiet")
 	if out, err := uninstallCmd.CombinedOutput(); err != nil {
@@ -217,10 +217,37 @@ func TestDesktopInstallerEscapingAndRelativeDataDir(t *testing.T) {
 		t.Errorf("desktop file Exec mismatch:\ngot:\n%s\nwant substring:\n%s", text, wantExec)
 	}
 
-	if validator, lookErr := exec.LookPath("desktop-file-validate"); lookErr == nil {
-		cmd := exec.Command(validator, desktopTarget)
-		if out, valErr := cmd.CombinedOutput(); valErr != nil {
-			t.Fatalf("desktop-file-validate %s failed: %v\n%s", desktopTarget, valErr, string(out))
+	validateDesktopFile(t, desktopTarget)
+
+	// Verify --wm-class override and validation
+	customDataDir := filepath.Join(tmpDir, "custom-wmclass-share")
+	wmCmd := exec.Command(scriptPath,
+		"--data-dir", customDataDir,
+		"--bin", fakeBin,
+		"--wm-class", "chrome-localhost__-Default",
+		"--quiet",
+	)
+	if out, err := wmCmd.CombinedOutput(); err != nil {
+		t.Fatalf("install_desktop.sh --wm-class failed: %v\n%s", err, string(out))
+	}
+	wmDesktop := filepath.Join(customDataDir, "applications", "undined.desktop")
+	wmData, err := os.ReadFile(wmDesktop)
+	if err != nil {
+		t.Fatalf("ReadFile %s failed: %v", wmDesktop, err)
+	}
+	if !strings.Contains(string(wmData), "StartupWMClass=chrome-localhost__-Default\n") {
+		t.Errorf("expected overridden StartupWMClass in:\n%s", string(wmData))
+	}
+	validateDesktopFile(t, wmDesktop)
+
+	for _, badClass := range []string{"", "   ", "bad\nExec=evil", "bad\r", "bad\tclass", `bad\escape`} {
+		badDataDir := t.TempDir()
+		badWMCmd := exec.Command(scriptPath, "--data-dir", badDataDir, "--bin", fakeBin, "--wm-class", badClass)
+		out, err := badWMCmd.CombinedOutput()
+		if err == nil {
+			t.Errorf("expected error for invalid --wm-class %q, got success:\n%s", badClass, string(out))
+		} else if !strings.Contains(string(out), "--wm-class") {
+			t.Errorf("error for invalid --wm-class %q missing option name:\n%s", badClass, string(out))
 		}
 	}
 }

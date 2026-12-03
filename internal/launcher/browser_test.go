@@ -143,7 +143,7 @@ func TestBuildArgs(t *testing.T) {
 	gotWithProfile := BuildArgs(url, true, profileDir)
 	wantWithProfile := []string{
 		"--app=" + url,
-		"--class=undined",
+		"--class=chrome-127.0.0.1__-Default",
 		"--user-data-dir=" + profileDir,
 		"--no-first-run",
 		"--no-default-browser-check",
@@ -155,7 +155,7 @@ func TestBuildArgs(t *testing.T) {
 	gotNoProfile := BuildArgs(url, true, "  ")
 	wantNoProfile := []string{
 		"--app=" + url,
-		"--class=undined",
+		"--class=chrome-127.0.0.1__-Default",
 	}
 	if !reflect.DeepEqual(gotNoProfile, wantNoProfile) {
 		t.Errorf("BuildArgs(chromium without profile) = %v, want %v", gotNoProfile, wantNoProfile)
@@ -278,7 +278,7 @@ func TestOpenAppWindow_ProfileAndEnv(t *testing.T) {
 	if gotEnv != "undined.desktop" {
 		t.Fatalf("CHROME_DESKTOP = %q, want %q", gotEnv, "undined.desktop")
 	}
-	if !strings.Contains(gotArgs, "--class=undined") || !strings.Contains(gotArgs, "--user-data-dir="+profileDir) {
+	if !strings.Contains(gotArgs, "--class=chrome-127.0.0.1__-Default") || !strings.Contains(gotArgs, "--user-data-dir="+profileDir) {
 		t.Fatalf("unexpected args:\n%s", gotArgs)
 	}
 

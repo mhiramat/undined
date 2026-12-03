@@ -279,8 +279,8 @@ poll_interval_seconds = 3600
 	if !strings.HasPrefix(lines[0], fmt.Sprintf("--app=http://127.0.0.1:%d/?bootstrap=", port)) {
 		t.Fatalf("unexpected --app argument: %q", lines[0])
 	}
-	if lines[1] != "--class=undined" {
-		t.Fatalf("unexpected second argument: %q, want --class=undined", lines[1])
+	if lines[1] != "--class=chrome-127.0.0.1__-Default" {
+		t.Fatalf("unexpected second argument: %q, want --class=chrome-127.0.0.1__-Default", lines[1])
 	}
 	if lines[2] != "--user-data-dir="+expectedProfileDir {
 		t.Fatalf("unexpected third argument: %q, want --user-data-dir=%s", lines[2], expectedProfileDir)
@@ -434,8 +434,8 @@ poll_interval_seconds = 3600
 	if len(lines2) != 5 {
 		t.Fatalf("browser argument count on reopen = %d, want 5: %q", len(lines2), lines2)
 	}
-	if lines2[1] != "--class=undined" {
-		t.Fatalf("second argument on reopen = %q, want --class=undined", lines2[1])
+	if lines2[1] != "--class=chrome-127.0.0.1__-Default" {
+		t.Fatalf("second argument on reopen = %q, want --class=chrome-127.0.0.1__-Default", lines2[1])
 	}
 	if lines2[2] != "--user-data-dir="+expectedProfileDir {
 		t.Fatalf("third argument on reopen = %q, want --user-data-dir=%s", lines2[2], expectedProfileDir)

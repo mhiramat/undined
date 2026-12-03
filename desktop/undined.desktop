@@ -10,7 +10,7 @@ Terminal=false
 Categories=Network;Email;
 Keywords=email;mail;lkml;kernel;patch;mua;git;b4;
 StartupNotify=true
-StartupWMClass=undined
+StartupWMClass=chrome-127.0.0.1__-Default
 Actions=Quit;
 
 [Desktop Action Quit]
