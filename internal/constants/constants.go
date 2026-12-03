@@ -18,13 +18,16 @@ const (
 	EnvXDGCacheHome       = "XDG_CACHE_HOME"
 
 	// File and Path Names
-	ConfigFileName    = "config.toml"
-	ConfigExampleName = "config.toml.example"
-	LogFileName       = "undined.log"
-	DBFileName        = "undined.db"
-	AuthTokenFileName = "auth_token"
-	SessionCookieName = "undine_session"
-	PIDFileName       = "undined.pid"
+	ConfigFileName        = "config.toml"
+	ConfigExampleName     = "config.toml.example"
+	LogFileName           = "undined.log"
+	DBFileName            = "undined.db"
+	AuthTokenFileName     = "auth_token"
+	SessionCookieName     = "undine_session"
+	PIDFileName           = "undined.pid"
+	BrowserProfileDirName = "browser-profile"
+	AppWMClass            = "undined"
+	DesktopEntryName      = "undined.desktop"
 
 	// Default Paths (unexpanded)
 	DefaultConfigDir     = "~/.config/undined"

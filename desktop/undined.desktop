@@ -10,7 +10,7 @@ Terminal=false
 Categories=Network;Email;
 Keywords=email;mail;lkml;kernel;patch;mua;git;b4;
 StartupNotify=true
-StartupWMClass=UndineMail
+StartupWMClass=undined
 Actions=Quit;
 
 [Desktop Action Quit]

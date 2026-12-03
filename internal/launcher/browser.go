@@ -5,10 +5,13 @@ import (
 	"errors"
 	"fmt"
 	"net/url"
+	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
 	"syscall"
+
+	"undined-go/internal/constants"
 )
 
 // chromiumCandidates is the priority-ordered list of Chromium-family browsers
@@ -24,8 +27,11 @@ var chromiumCandidates = []string{
 }
 
 // OpenAppWindow launches targetURL in a standalone browser app window.
+// When userDataDir is non-empty and the resolved browser is Chromium-based,
+// it initializes an isolated 0700 profile directory and sets CHROME_DESKTOP
+// so desktop docks bind the window to the application's .desktop launcher.
 // If no Chromium-based browser is found, it falls back to xdg-open.
-func OpenAppWindow(targetURL, preferredBrowser string) error {
+func OpenAppWindow(targetURL, preferredBrowser, userDataDir string) error {
 	targetURL = strings.TrimSpace(targetURL)
 	parsed, err := url.Parse(targetURL)
 	if err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.Host == "" {
@@ -37,8 +43,21 @@ func OpenAppWindow(targetURL, preferredBrowser string) error {
 		return err
 	}
 
-	args := BuildArgs(targetURL, isChromium)
+	rawProfile := strings.TrimSpace(userDataDir)
+	profileDir := ""
+	if isChromium && rawProfile != "" {
+		cleaned, err := ensureProfileDir(rawProfile)
+		if err != nil {
+			return err
+		}
+		profileDir = cleaned
+	}
+
+	args := BuildArgs(targetURL, isChromium, profileDir)
 	cmd := exec.Command(bin, args...)
+	if isChromium {
+		cmd.Env = withEnvVar(os.Environ(), "CHROME_DESKTOP", constants.DesktopEntryName)
+	}
 
 	// Detach from daemon's process group so Ctrl+C / SIGINT on undined
 	// does not unexpectedly terminate the user's browser session.
@@ -57,6 +76,53 @@ func OpenAppWindow(targetURL, preferredBrowser string) error {
 	}()
 
 	return nil
+}
+
+func ensureProfileDir(profileDir string) (string, error) {
+	cleaned := filepath.Clean(strings.TrimSpace(profileDir))
+	if cleaned == "" || cleaned == "." || cleaned == ".." || cleaned == filepath.Dir(cleaned) {
+		return "", fmt.Errorf("invalid browser profile directory %q", profileDir)
+	}
+	parent := filepath.Dir(cleaned)
+	if err := os.MkdirAll(parent, 0700); err != nil {
+		return "", fmt.Errorf("create browser profile parent directory %q: %w", parent, err)
+	}
+	if err := os.Mkdir(cleaned, 0700); err != nil && !errors.Is(err, os.ErrExist) {
+		return "", fmt.Errorf("create browser profile directory %q: %w", cleaned, err)
+	}
+	info, err := os.Lstat(cleaned)
+	if err != nil {
+		return "", fmt.Errorf("inspect browser profile directory %q: %w", cleaned, err)
+	}
+	if info.Mode()&os.ModeSymlink != 0 {
+		return "", fmt.Errorf("browser profile path %q must not be a symlink", cleaned)
+	}
+	if !info.IsDir() {
+		return "", fmt.Errorf("browser profile path %q exists and is not a directory", cleaned)
+	}
+	if info.Mode().Perm()&0077 != 0 {
+		if err := os.Chmod(cleaned, 0700); err != nil {
+			return "", fmt.Errorf("tighten permissions on browser profile directory %q: %w", cleaned, err)
+		}
+	}
+	return cleaned, nil
+}
+
+func withEnvVar(env []string, key, value string) []string {
+	if key == "" || strings.ContainsAny(key, "=\x00") || strings.ContainsRune(value, '\x00') {
+		out := make([]string, len(env))
+		copy(out, env)
+		return out
+	}
+	prefix := key + "="
+	out := make([]string, 0, len(env)+1)
+	for _, entry := range env {
+		if strings.HasPrefix(entry, prefix) {
+			continue
+		}
+		out = append(out, entry)
+	}
+	return append(out, prefix+value)
 }
 
 // ResolveBrowser locates the browser binary and reports whether it supports
@@ -89,14 +155,22 @@ func ResolveBrowser(preferred string, lookPath func(string) (string, error)) (st
 }
 
 // BuildArgs constructs the command-line arguments for the target browser.
-func BuildArgs(targetURL string, isChromium bool) []string {
-	if isChromium {
-		return []string{
-			"--app=" + targetURL,
-			"--class=UndineMail",
-		}
+func BuildArgs(targetURL string, isChromium bool, userDataDir string) []string {
+	if !isChromium {
+		return []string{targetURL}
 	}
-	return []string{targetURL}
+	args := []string{
+		"--app=" + targetURL,
+		"--class=" + constants.AppWMClass,
+	}
+	if profileDir := strings.TrimSpace(userDataDir); profileDir != "" {
+		args = append(args,
+			"--user-data-dir="+profileDir,
+			"--no-first-run",
+			"--no-default-browser-check",
+		)
+	}
+	return args
 }
 
 // IsChromiumBinary reports whether the executable basename belongs to the Chromium family.

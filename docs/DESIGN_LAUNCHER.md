@@ -6,7 +6,7 @@ This document specifies the design and implementation of an integrated desktop a
 
 ### **Design Goals**
 
-1. **One-Command Standalone UX**: Running `./bin/undined --open-app` starts the daemon and immediately opens the Web UI in an isolated application window (`--class=UndineMail`) separated from regular browser windows in desktop docks and taskbars.  
+1. **One-Command Standalone UX**: Running `./bin/undined --open-app` starts the daemon and immediately opens the Web UI in an isolated application window (`--class=undined`, `CHROME_DESKTOP=undined.desktop`, and `--user-data-dir=<data_dir>/browser-profile`) separated from regular browser windows in desktop docks and taskbars.
 2. **Multi-User Security (`/proc/<pid>/cmdline` Hardening)**: Never pass the persistent `auth_token` on the browser's command line. Instead, mint a short-lived, single-use **One-Time Bootstrap Token** in memory so other local users inspecting `ps aux` or `/proc/<pid>/cmdline` cannot hijack persistent access.  
 3. **100% Backward Compatibility**: Preserve all existing authentication entry points (`/?token=<auth_token>` and `Authorization: Bearer <auth_token>`) and session cookie semantics without altering REST API or SSE behavior.  
 4. **Zero External Dependencies**: Implement entirely with the Go standard library (`crypto/rand`, `net`, `os/exec`, `sync`, `syscall`, `time`).
@@ -212,14 +212,17 @@ var chromiumCandidates = []string{
 
 // OpenAppWindow launches targetURL in a standalone browser app window.
 // If no Chromium-based browser is found, it falls back to xdg-open.
-func OpenAppWindow(targetURL string, preferredBrowser string) error {
+func OpenAppWindow(targetURL, preferredBrowser, userDataDir string) error {
 	bin, isChromium, err := ResolveBrowser(preferredBrowser, exec.LookPath)
 	if err != nil {
 		return err
 	}
 
-	args := BuildArgs(targetURL, isChromium)
+	args := BuildArgs(targetURL, isChromium, userDataDir)
 	cmd := exec.Command(bin, args...)
+	if isChromium {
+		cmd.Env = withEnvVar(os.Environ(), "CHROME_DESKTOP", "undined.desktop")
+	}
 
 	// Detach from daemon's process group so Ctrl+C / SIGINT on undined
 	// does not unexpectedly kill the user's browser session.
@@ -266,12 +269,20 @@ func ResolveBrowser(preferred string, lookPath func(string) (string, error)) (st
 }
 
 // BuildArgs constructs the command-line arguments for the target browser.
-func BuildArgs(targetURL string, isChromium bool) []string {
+func BuildArgs(targetURL string, isChromium bool, userDataDir string) []string {
 	if isChromium {
-		return []string{
+		args := []string{
 			"--app=" + targetURL,
-			"--class=UndineMail",
+			"--class=undined",
 		}
+		if userDataDir != "" {
+			args = append(args,
+				"--user-data-dir="+userDataDir,
+				"--no-first-run",
+				"--no-default-browser-check",
+			)
+		}
+		return args
 	}
 	return []string{targetURL}
 }
@@ -300,7 +311,7 @@ Execute the following tasks sequentially, running make test after each step:
   * Explicit preferredBrowser override (both Chromium-based paths like /usr/bin/chromium and non-Chromium commands like firefox).  
   * Fallback to xdg-open when no Chromium browser is installed.  
   * Error handling when configured browser or fallback is missing.  
-  * BuildArgs output verification (--app=... and \--class=UndineMail for Chromium; URL-only for non-Chromium).
+  * BuildArgs output verification (--app=..., \--class=undined, \--user-data-dir=..., \--no-first-run, and \--no-default-browser-check for Chromium; URL-only for non-Chromium).
 
 ### **Step 2: Implement BootstrapStore & Auth Middleware Support**
 

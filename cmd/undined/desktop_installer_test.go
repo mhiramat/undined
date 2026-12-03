@@ -28,7 +28,7 @@ func TestDesktopTemplateValidation(t *testing.T) {
 		"Name=UndineD",
 		"Exec=undined --daemon --open-app",
 		"Icon=undined",
-		"StartupWMClass=UndineMail",
+		"StartupWMClass=undined",
 		"Actions=Quit;",
 		"[Desktop Action Quit]",
 		"Exec=undined --quit",
@@ -145,7 +145,7 @@ func TestDesktopInstallerInstallAndUninstall(t *testing.T) {
 	for _, want := range []string{
 		"Exec=" + expectedBinArg + " --daemon --open-app --browser google-chrome",
 		"Icon=undined",
-		"StartupWMClass=UndineMail",
+		"StartupWMClass=undined",
 		"[Desktop Action Quit]",
 		"Exec=" + expectedBinArg + " --quit",
 	} {

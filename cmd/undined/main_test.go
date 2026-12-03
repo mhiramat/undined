@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"undined-go/internal/config"
+	"undined-go/internal/constants"
 	"undined-go/internal/process"
 )
 
@@ -537,5 +538,32 @@ func TestRequestBootstrapToken(t *testing.T) {
 
 	if _, err := requestBootstrapToken(ts.URL+"/redirect", expectedToken, ts.Client()); err == nil {
 		t.Error("requestBootstrapToken(redirect) = nil error, want redirect failure")
+	}
+}
+
+func TestResolveBrowserProfileDir(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+
+	// Nil config falls back to expanded DefaultDataDir + browser-profile
+	wantDefault := filepath.Join(home, ".local", "share", "undined", constants.BrowserProfileDirName)
+	if got := resolveBrowserProfileDir(nil); got != wantDefault {
+		t.Errorf("resolveBrowserProfileDir(nil) = %q, want %q", got, wantDefault)
+	}
+
+	// Whitespace-padded tilde path trims before ExpandPath
+	cfgTilde := &config.Config{}
+	cfgTilde.General.DataDir = "  ~/custom-undined  "
+	wantTilde := filepath.Join(home, "custom-undined", constants.BrowserProfileDirName)
+	if got := resolveBrowserProfileDir(cfgTilde); got != wantTilde {
+		t.Errorf("resolveBrowserProfileDir(padded tilde) = %q, want %q", got, wantTilde)
+	}
+
+	// Relative DataDir resolves to an absolute path
+	cfgRel := &config.Config{}
+	cfgRel.General.DataDir = "rel-data"
+	gotRel := resolveBrowserProfileDir(cfgRel)
+	if !filepath.IsAbs(gotRel) || filepath.Base(gotRel) != constants.BrowserProfileDirName {
+		t.Errorf("resolveBrowserProfileDir(relative) = %q, want absolute ending in %s", gotRel, constants.BrowserProfileDirName)
 	}
 }

@@ -2,8 +2,13 @@ package launcher
 
 import (
 	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
 	"reflect"
+	"strings"
 	"testing"
+	"time"
 )
 
 func mockLookPath(available map[string]string) func(string) (string, error) {
@@ -133,20 +138,163 @@ func TestResolveBrowser_PreferredOverride(t *testing.T) {
 
 func TestBuildArgs(t *testing.T) {
 	url := "http://127.0.0.1:8080/?bootstrap=deadbeef"
+	profileDir := filepath.Join(t.TempDir(), "browser-profile")
 
-	gotChromium := BuildArgs(url, true)
-	wantChromium := []string{
+	gotWithProfile := BuildArgs(url, true, profileDir)
+	wantWithProfile := []string{
 		"--app=" + url,
-		"--class=UndineMail",
+		"--class=undined",
+		"--user-data-dir=" + profileDir,
+		"--no-first-run",
+		"--no-default-browser-check",
 	}
-	if !reflect.DeepEqual(gotChromium, wantChromium) {
-		t.Errorf("BuildArgs(chromium) = %v, want %v", gotChromium, wantChromium)
+	if !reflect.DeepEqual(gotWithProfile, wantWithProfile) {
+		t.Errorf("BuildArgs(chromium with profile) = %v, want %v", gotWithProfile, wantWithProfile)
 	}
 
-	gotFallback := BuildArgs(url, false)
+	gotNoProfile := BuildArgs(url, true, "  ")
+	wantNoProfile := []string{
+		"--app=" + url,
+		"--class=undined",
+	}
+	if !reflect.DeepEqual(gotNoProfile, wantNoProfile) {
+		t.Errorf("BuildArgs(chromium without profile) = %v, want %v", gotNoProfile, wantNoProfile)
+	}
+
+	gotFallback := BuildArgs(url, false, profileDir)
 	wantFallback := []string{url}
 	if !reflect.DeepEqual(gotFallback, wantFallback) {
 		t.Errorf("BuildArgs(fallback) = %v, want %v", gotFallback, wantFallback)
+	}
+}
+
+func TestWithEnvVar(t *testing.T) {
+	base := []string{"DISPLAY=:0", "CHROME_DESKTOP=google-chrome.desktop", "LANG=C.UTF-8"}
+	got := withEnvVar(base, "CHROME_DESKTOP", "undined.desktop")
+	want := []string{"DISPLAY=:0", "LANG=C.UTF-8", "CHROME_DESKTOP=undined.desktop"}
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("withEnvVar replace = %v, want %v", got, want)
+	}
+
+	added := withEnvVar([]string{"DISPLAY=:0"}, "CHROME_DESKTOP", "undined.desktop")
+	wantAdded := []string{"DISPLAY=:0", "CHROME_DESKTOP=undined.desktop"}
+	if !reflect.DeepEqual(added, wantAdded) {
+		t.Errorf("withEnvVar append = %v, want %v", added, wantAdded)
+	}
+
+	if invalid := withEnvVar([]string{"DISPLAY=:0"}, "BAD=KEY", "val"); !reflect.DeepEqual(invalid, []string{"DISPLAY=:0"}) {
+		t.Errorf("withEnvVar invalid key = %v, want unchanged", invalid)
+	}
+}
+
+func TestEnsureProfileDir(t *testing.T) {
+	tmpDir := t.TempDir()
+	profileDir := filepath.Join(tmpDir, "browser-profile")
+
+	got, err := ensureProfileDir(profileDir)
+	if err != nil {
+		t.Fatalf("ensureProfileDir new dir failed: %v", err)
+	}
+	if got != profileDir {
+		t.Errorf("ensureProfileDir returned %q, want %q", got, profileDir)
+	}
+	info, err := os.Lstat(profileDir)
+	if err != nil {
+		t.Fatalf("Lstat profileDir failed: %v", err)
+	}
+	if !info.IsDir() || info.Mode().Perm() != 0700 {
+		t.Errorf("profileDir mode = %#o IsDir=%v, want 0700 dir", info.Mode().Perm(), info.IsDir())
+	}
+
+	// Over-permissive existing directory must be tightened to 0700.
+	if err := os.Chmod(profileDir, 0755); err != nil {
+		t.Fatalf("Chmod 0755 failed: %v", err)
+	}
+	if _, err := ensureProfileDir(profileDir); err != nil {
+		t.Fatalf("ensureProfileDir existing permissive dir failed: %v", err)
+	}
+	if infoAfter, err := os.Lstat(profileDir); err != nil || infoAfter.Mode().Perm() != 0700 {
+		t.Errorf("profileDir after harden = (%v, %v), want 0700", infoAfter, err)
+	}
+
+	// Regular file must be rejected.
+	filePath := filepath.Join(tmpDir, "not-a-dir")
+	if err := os.WriteFile(filePath, []byte("x"), 0600); err != nil {
+		t.Fatalf("WriteFile failed: %v", err)
+	}
+	if _, err := ensureProfileDir(filePath); err == nil || !strings.Contains(err.Error(), "not a directory") {
+		t.Errorf("ensureProfileDir on regular file = %v, want not-a-directory error", err)
+	}
+
+	// Symlink (including with trailing slash) must be rejected.
+	linkPath := filepath.Join(tmpDir, "symlink-profile")
+	if err := os.Symlink(profileDir, linkPath); err != nil {
+		t.Fatalf("Symlink failed: %v", err)
+	}
+	if _, err := ensureProfileDir(linkPath); err == nil || !strings.Contains(err.Error(), "symlink") {
+		t.Errorf("ensureProfileDir on symlink = %v, want symlink error", err)
+	}
+	if _, err := ensureProfileDir(linkPath + string(os.PathSeparator)); err == nil || !strings.Contains(err.Error(), "symlink") {
+		t.Errorf("ensureProfileDir on symlink with trailing slash = %v, want symlink error", err)
+	}
+
+	// Degenerate paths must be rejected.
+	for _, bad := range []string{"", ".", "..", string(os.PathSeparator)} {
+		if _, err := ensureProfileDir(bad); err == nil {
+			t.Errorf("ensureProfileDir(%q) = nil error, want error", bad)
+		}
+	}
+}
+
+func TestOpenAppWindow_ProfileAndEnv(t *testing.T) {
+	tmpDir := t.TempDir()
+	argsOut := filepath.Join(tmpDir, "args.txt")
+	envOut := filepath.Join(tmpDir, "env.txt")
+	chromeBin := filepath.Join(tmpDir, "chromium")
+	script := fmt.Sprintf("#!/bin/sh\nprintf '%%s\\n' \"$@\" > %q\nprintf '%%s' \"$CHROME_DESKTOP\" > %q\nmv %q %q\nmv %q %q\n",
+		argsOut+".tmp", envOut+".tmp", argsOut+".tmp", argsOut, envOut+".tmp", envOut)
+	if err := os.WriteFile(chromeBin, []byte(script), 0755); err != nil {
+		t.Fatalf("WriteFile mock chromium failed: %v", err)
+	}
+
+	t.Setenv("CHROME_DESKTOP", "other.desktop")
+	profileDir := filepath.Join(tmpDir, "browser-profile")
+	if err := OpenAppWindow("http://127.0.0.1:8080/?bootstrap=nonce", chromeBin, profileDir); err != nil {
+		t.Fatalf("OpenAppWindow chromium failed: %v", err)
+	}
+
+	deadline := time.Now().Add(3 * time.Second)
+	var gotArgs, gotEnv string
+	for time.Now().Before(deadline) {
+		ab, errA := os.ReadFile(argsOut)
+		eb, errE := os.ReadFile(envOut)
+		if errA == nil && errE == nil {
+			gotArgs = string(ab)
+			gotEnv = string(eb)
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if gotEnv != "undined.desktop" {
+		t.Fatalf("CHROME_DESKTOP = %q, want %q", gotEnv, "undined.desktop")
+	}
+	if !strings.Contains(gotArgs, "--class=undined") || !strings.Contains(gotArgs, "--user-data-dir="+profileDir) {
+		t.Fatalf("unexpected args:\n%s", gotArgs)
+	}
+
+	// Non-Chromium browser must skip ensureProfileDir cleanly.
+	firefoxBin := filepath.Join(tmpDir, "firefox")
+	ffOut := filepath.Join(tmpDir, "ff.txt")
+	ffScript := fmt.Sprintf("#!/bin/sh\nprintf '%%s\\n' \"$@\" > %q\n", ffOut)
+	if err := os.WriteFile(firefoxBin, []byte(ffScript), 0755); err != nil {
+		t.Fatalf("WriteFile mock firefox failed: %v", err)
+	}
+	nonExistentFileAsProfile := filepath.Join(tmpDir, "not-a-dir-file")
+	if err := os.WriteFile(nonExistentFileAsProfile, []byte("x"), 0600); err != nil {
+		t.Fatalf("WriteFile failed: %v", err)
+	}
+	if err := OpenAppWindow("http://127.0.0.1:8080/?bootstrap=nonce", firefoxBin, nonExistentFileAsProfile); err != nil {
+		t.Fatalf("OpenAppWindow non-chromium unexpectedly failed: %v", err)
 	}
 }
 
@@ -184,7 +332,7 @@ func TestOpenAppWindow_InvalidURLs(t *testing.T) {
 		"http://",
 	}
 	for _, raw := range invalidURLs {
-		if err := OpenAppWindow(raw, ""); err == nil {
+		if err := OpenAppWindow(raw, "", ""); err == nil {
 			t.Errorf("OpenAppWindow(%q) = nil error, want validation error", raw)
 		}
 	}

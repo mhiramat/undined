@@ -421,11 +421,11 @@ To launch UndineD directly into a dedicated, chromeless desktop application wind
 
 **Security & Window Isolation**:
 - `--open-app` never places the persistent `auth_token` in `/proc/<pid>/cmdline`. Instead, UndineD mints an in-memory **256-bit single-use bootstrap token** (30s TTL) and opens `http://127.0.0.1:<port>/?bootstrap=<nonce>`. On first visit, the token is atomically consumed, exchanged for the `HttpOnly; SameSite=Strict` session cookie, and any replay returns `401 Unauthorized`.
-- Chromium-family browsers (`google-chrome`, `google-chrome-stable`, `chromium`, `chromium-browser`, `brave-browser`, `microsoft-edge`, `microsoft-edge-stable`) are launched with `--app=<url>` and `--class=UndineMail`; if none are found, UndineD falls back to `xdg-open`.
+- Chromium-family browsers (`google-chrome`, `google-chrome-stable`, `chromium`, `chromium-browser`, `brave-browser`, `microsoft-edge`, `microsoft-edge-stable`) are launched with an isolated profile (`--user-data-dir=<data_dir>/browser-profile`, `--no-first-run`, `--no-default-browser-check`), `--app=<url>`, `--class=undined`, and `CHROME_DESKTOP=undined.desktop` so desktop docks bind the running window to the UndineD launcher icon; if none are found, UndineD falls back to `xdg-open`.
 - Clicking the desktop launcher (`--daemon --open-app`) while UndineD is already running reads the `0600` `auth_token`, requests a fresh single-use nonce via Bearer-authenticated `POST /api/auth/bootstrap`, and opens a new app window without starting a duplicate daemon.
 
 #### Linux Desktop Entry & Application Icon Installation
-UndineD includes a Freedesktop launcher template ([`desktop/undined.desktop`](desktop/undined.desktop)), PWA Web Manifest (`/manifest.webmanifest`), and an automated installer ([`scripts/install_desktop.sh`](scripts/install_desktop.sh)) that installs `frontend/icon.png` (512x512) and `frontend/favicon.svg` (scalable) as `Icon=undined` with `StartupWMClass=UndineMail`:
+UndineD includes a Freedesktop launcher template ([`desktop/undined.desktop`](desktop/undined.desktop)), PWA Web Manifest (`/manifest.webmanifest`), and an automated installer ([`scripts/install_desktop.sh`](scripts/install_desktop.sh)) that installs `frontend/icon.png` (512x512) and `frontend/favicon.svg` (scalable) as `Icon=undined` with `StartupWMClass=undined`:
 ```bash
 # Build UndineD and install .desktop entry + icons to ~/.local/share
 make build && make install-desktop

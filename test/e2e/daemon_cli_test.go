@@ -207,11 +207,12 @@ func TestE2E_OpenAppBootstrapLauncher(t *testing.T) {
 		}
 	}
 
-	// Create mock Chromium executable recording CLI args atomically.
+	// Create mock Chromium executable recording CLI args and CHROME_DESKTOP env atomically.
 	mockBrowserPath := filepath.Join(workspaceDir, "chromium")
 	argsOutPath := filepath.Join(workspaceDir, "browser_args.txt")
-	mockScript := fmt.Sprintf("#!/bin/sh\nprintf '%%s\\n' \"$@\" > %q\nmv %q %q\n",
-		argsOutPath+".tmp", argsOutPath+".tmp", argsOutPath)
+	envOutPath := filepath.Join(workspaceDir, "browser_desktop_env.txt")
+	mockScript := fmt.Sprintf("#!/bin/sh\nprintf '%%s\\n' \"$@\" > %q\nprintf '%%s' \"$CHROME_DESKTOP\" > %q\nmv %q %q\nmv %q %q\n",
+		argsOutPath+".tmp", envOutPath+".tmp", envOutPath+".tmp", envOutPath, argsOutPath+".tmp", argsOutPath)
 	if err := os.WriteFile(mockBrowserPath, []byte(mockScript), 0755); err != nil {
 		t.Fatalf("write mock chromium script failed: %v", err)
 	}
@@ -270,15 +271,29 @@ poll_interval_seconds = 3600
 		t.Fatalf("mock browser was not invoked within timeout: %v", err)
 	}
 
+	expectedProfileDir := filepath.Join(workspaceDir, "browser-profile")
 	lines := strings.Split(strings.TrimSpace(string(argsRaw)), "\n")
-	if len(lines) != 2 {
-		t.Fatalf("expected 2 browser arguments, got %d: %q", len(lines), lines)
+	if len(lines) != 5 {
+		t.Fatalf("expected 5 browser arguments, got %d: %q", len(lines), lines)
 	}
 	if !strings.HasPrefix(lines[0], fmt.Sprintf("--app=http://127.0.0.1:%d/?bootstrap=", port)) {
 		t.Fatalf("unexpected --app argument: %q", lines[0])
 	}
-	if lines[1] != "--class=UndineMail" {
-		t.Fatalf("unexpected second argument: %q, want --class=UndineMail", lines[1])
+	if lines[1] != "--class=undined" {
+		t.Fatalf("unexpected second argument: %q, want --class=undined", lines[1])
+	}
+	if lines[2] != "--user-data-dir="+expectedProfileDir {
+		t.Fatalf("unexpected third argument: %q, want --user-data-dir=%s", lines[2], expectedProfileDir)
+	}
+	if lines[3] != "--no-first-run" || lines[4] != "--no-default-browser-check" {
+		t.Fatalf("unexpected Chromium startup flags: %q", lines[3:])
+	}
+	profileInfo, profileErr := os.Lstat(expectedProfileDir)
+	if profileErr != nil || !profileInfo.IsDir() || profileInfo.Mode().Perm() != 0700 {
+		t.Fatalf("browser-profile dir state = (%v, %v), want 0700 dir", profileInfo, profileErr)
+	}
+	if envBytes, envErr := os.ReadFile(envOutPath); envErr != nil || string(envBytes) != "undined.desktop" {
+		t.Fatalf("CHROME_DESKTOP env = (%q, %v), want %q", string(envBytes), envErr, "undined.desktop")
 	}
 
 	bootstrapURL := strings.TrimPrefix(lines[0], "--app=")
@@ -382,6 +397,9 @@ poll_interval_seconds = 3600
 	if err := os.Remove(argsOutPath); err != nil {
 		t.Fatalf("failed to remove first browser args file: %v", err)
 	}
+	if err := os.Remove(envOutPath); err != nil {
+		t.Fatalf("failed to remove first browser env file: %v", err)
+	}
 	reopenCmd := exec.Command(binPath, "--daemon", "--open-app", "--browser", mockBrowserPath, "-C", configPath)
 	reopenOut, reopenErr := reopenCmd.CombinedOutput()
 	if reopenErr != nil {
@@ -413,11 +431,20 @@ poll_interval_seconds = 3600
 	}
 
 	lines2 := strings.Split(strings.TrimSpace(string(argsRaw2)), "\n")
-	if len(lines2) != 2 {
-		t.Fatalf("browser argument count on reopen = %d, want 2: %q", len(lines2), lines2)
+	if len(lines2) != 5 {
+		t.Fatalf("browser argument count on reopen = %d, want 5: %q", len(lines2), lines2)
 	}
-	if lines2[1] != "--class=UndineMail" {
-		t.Fatalf("second argument on reopen = %q, want --class=UndineMail", lines2[1])
+	if lines2[1] != "--class=undined" {
+		t.Fatalf("second argument on reopen = %q, want --class=undined", lines2[1])
+	}
+	if lines2[2] != "--user-data-dir="+expectedProfileDir {
+		t.Fatalf("third argument on reopen = %q, want --user-data-dir=%s", lines2[2], expectedProfileDir)
+	}
+	if lines2[3] != "--no-first-run" || lines2[4] != "--no-default-browser-check" {
+		t.Fatalf("unexpected Chromium startup flags on reopen: %q", lines2[3:])
+	}
+	if envBytes2, envErr2 := os.ReadFile(envOutPath); envErr2 != nil || string(envBytes2) != "undined.desktop" {
+		t.Fatalf("CHROME_DESKTOP env on reopen = (%q, %v), want %q", string(envBytes2), envErr2, "undined.desktop")
 	}
 	bootstrapURL2 := strings.TrimPrefix(lines2[0], "--app=")
 	nonce2 := strings.TrimPrefix(bootstrapURL2, fmt.Sprintf("http://127.0.0.1:%d/?bootstrap=", port))

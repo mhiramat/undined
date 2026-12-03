@@ -196,6 +196,34 @@ func requestBootstrapToken(baseURL, authToken string, client *http.Client) (stri
 	return nonce, nil
 }
 
+func resolveDataDir(cfg *config.Config) string {
+	dataDir := constants.DefaultDataDir
+	if cfg != nil {
+		if trimmed := strings.TrimSpace(cfg.General.DataDir); trimmed != "" {
+			dataDir = trimmed
+		}
+	}
+	expanded := config.ExpandPath(dataDir)
+	if abs, err := filepath.Abs(expanded); err == nil {
+		return abs
+	}
+	return filepath.Clean(expanded)
+}
+
+func resolveBrowserProfileDir(cfg *config.Config) string {
+	return filepath.Join(resolveDataDir(cfg), constants.BrowserProfileDirName)
+}
+
+func launchAppWindow(cfg *config.Config, browserFlag, hostPort, nonce string) error {
+	targetURL := fmt.Sprintf("http://%s/?bootstrap=%s", hostPort, url.QueryEscape(nonce))
+	var cfgBrowser string
+	if cfg != nil {
+		cfgBrowser = cfg.General.BrowserCmd
+	}
+	preferredBrowser := config.ExpandPath(effectiveBrowserCmd(browserFlag, cfgBrowser))
+	return launcher.OpenAppWindow(targetURL, preferredBrowser, resolveBrowserProfileDir(cfg))
+}
+
 func openExistingDaemonAppWindow(cfg *config.Config, browserFlag string) error {
 	if cfg == nil {
 		return errors.New("configuration must not be nil")
@@ -203,12 +231,7 @@ func openExistingDaemonAppWindow(cfg *config.Config, browserFlag string) error {
 	if cfg.General.Port <= 0 {
 		return fmt.Errorf("cannot target running daemon on invalid configured port %d (pass --port to override)", cfg.General.Port)
 	}
-	dataDir := cfg.General.DataDir
-	if dataDir == "" {
-		dataDir = constants.DefaultDataDir
-	}
-	dataDir = config.ExpandPath(dataDir)
-	tokenPath := filepath.Join(dataDir, constants.AuthTokenFileName)
+	tokenPath := filepath.Join(resolveDataDir(cfg), constants.AuthTokenFileName)
 	authToken, err := readAuthTokenFile(tokenPath)
 	if err != nil {
 		return err
@@ -220,9 +243,7 @@ func openExistingDaemonAppWindow(cfg *config.Config, browserFlag string) error {
 		return err
 	}
 
-	targetURL := fmt.Sprintf("http://%s/?bootstrap=%s", launchHostPort, url.QueryEscape(nonce))
-	preferredBrowser := config.ExpandPath(effectiveBrowserCmd(browserFlag, cfg.General.BrowserCmd))
-	return launcher.OpenAppWindow(targetURL, preferredBrowser)
+	return launchAppWindow(cfg, browserFlag, launchHostPort, nonce)
 }
 
 func reopenRunningAppOrExit(pid int, cfg *config.Config, browserFlag string) {
@@ -735,12 +756,8 @@ func main() {
 		nonce, issueErr := apiServer.Bootstrap.Issue(api.DefaultBootstrapTTL)
 		if issueErr != nil {
 			log.Printf("Warning: failed to generate bootstrap token for --open-app: %v", issueErr)
-		} else {
-			targetURL := fmt.Sprintf("http://%s/?bootstrap=%s", launchHostPort, nonce)
-			preferredBrowser := config.ExpandPath(effectiveBrowserCmd(browserFlag, cfg.General.BrowserCmd))
-			if launchErr := launcher.OpenAppWindow(targetURL, preferredBrowser); launchErr != nil {
-				log.Printf("Warning: failed to open desktop app window: %v", launchErr)
-			}
+		} else if launchErr := launchAppWindow(cfg, browserFlag, launchHostPort, nonce); launchErr != nil {
+			log.Printf("Warning: failed to open desktop app window: %v", launchErr)
 		}
 	}
 
