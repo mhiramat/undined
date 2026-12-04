@@ -5,6 +5,7 @@ import {
   wrapCommentText,
   wrapReplyBodyComments,
   autoWrapEditorLine,
+  insertOrReplaceSignature,
 } from "../frontend/src/components/InternalEditor.js";
 
 test("EditorHistory: initial state has no undo or redo", () => {
@@ -301,5 +302,102 @@ test("wrapCommentText & wrapReplyBodyComments: preserve tag lines and URLs", () 
   const wrappedReply = wrapReplyBodyComments(replyBody, 75);
   assert.ok(wrappedReply.includes(fixesLine));
   assert.ok(wrappedReply.includes(linkLine));
+});
+
+test("insertOrReplaceSignature: inserts signature when absent", () => {
+  const sig = "Kernel Developer\nhttps://example.com";
+
+  // Empty body matches openNewMessage format
+  const emptyRes = insertOrReplaceSignature("", sig);
+  assert.deepEqual(emptyRes, {
+    value: `\n\n-- \n${sig}\n`,
+    replaced: false,
+    changed: true,
+  });
+
+  // Body without trailing newline
+  const plainRes = insertOrReplaceSignature("Hello,\n\nLooks good to me.", sig);
+  assert.deepEqual(plainRes, {
+    value: `Hello,\n\nLooks good to me.\n\n-- \n${sig}\n`,
+    replaced: false,
+    changed: true,
+  });
+
+  // Body with excess trailing newlines is normalized to a single blank line before "-- "
+  const trailingRes = insertOrReplaceSignature("Hello,\n\nThanks!\n\n\n", sig);
+  assert.deepEqual(trailingRes, {
+    value: `Hello,\n\nThanks!\n\n-- \n${sig}\n`,
+    replaced: false,
+    changed: true,
+  });
+});
+
+test("insertOrReplaceSignature: replaces existing trailing signature", () => {
+  const newSig = "Kernel Developer\nhttps://example.com";
+
+  // Standard "-- " signature replaced
+  const replaced = insertOrReplaceSignature(
+    "Hello,\n\nThanks!\n\n-- \nOld Signature\nLine 2\n",
+    newSig
+  );
+  assert.deepEqual(replaced, {
+    value: `Hello,\n\nThanks!\n\n-- \n${newSig}\n`,
+    replaced: true,
+    changed: true,
+  });
+
+  // Bare "--" separator or truncated signature below "-- "
+  const bare = insertOrReplaceSignature("Hello!\n\n--\n", newSig);
+  assert.deepEqual(bare, {
+    value: `Hello!\n\n-- \n${newSig}\n`,
+    replaced: true,
+    changed: true,
+  });
+
+  // Already identical signature reports changed: false
+  const same = insertOrReplaceSignature(`Hello!\n\n-- \n${newSig}\n`, newSig);
+  assert.deepEqual(same, {
+    value: `Hello!\n\n-- \n${newSig}\n`,
+    replaced: true,
+    changed: false,
+  });
+
+  // Body starting directly with a signature block
+  const sigOnly = insertOrReplaceSignature("-- \nOld Sig\n", newSig);
+  assert.deepEqual(sigOnly, {
+    value: `\n\n-- \n${newSig}\n`,
+    replaced: true,
+    changed: true,
+  });
+});
+
+test("insertOrReplaceSignature: preserves quoted signatures, patch separators, and handles empty sig", () => {
+  const sig = "Kernel Developer\r\nhttps://example.com\r\n";
+  const normalizedSig = "Kernel Developer\nhttps://example.com";
+
+  // Quoted "> -- " must not be treated as the author's signature
+  const quoted = "> Some text\n> \n> -- \n> Original Author\n\nMy reply.";
+  const quotedRes = insertOrReplaceSignature(quoted, sig);
+  assert.deepEqual(quotedRes, {
+    value: `${quoted}\n\n-- \n${normalizedSig}\n`,
+    replaced: false,
+    changed: true,
+  });
+
+  // Patch "---" diff separator must not be treated as a signature delimiter
+  const patchBody = "Patch summary\n---\n a.c | 1 +\ndiff --git a/a.c b/a.c\n--- a/a.c\n+++ b/a.c";
+  const patchRes = insertOrReplaceSignature(patchBody, sig);
+  assert.deepEqual(patchRes, {
+    value: `${patchBody}\n\n-- \n${normalizedSig}\n`,
+    replaced: false,
+    changed: true,
+  });
+
+  // Empty/whitespace configured signature is a no-op
+  assert.deepEqual(insertOrReplaceSignature("Hello", "   \n"), {
+    value: "Hello",
+    replaced: false,
+    changed: false,
+  });
 });
 

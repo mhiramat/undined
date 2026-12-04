@@ -203,6 +203,9 @@ export function openInternalEditor({
         <button type="button" class="composer-tag-btn" id="btn-erase-after-cursor" title="Erase text lines after cursor, keeping signature (Ctrl+K)">
           ✂️ Erase after cursor
         </button>
+        <button type="button" class="composer-tag-btn" id="btn-insert-signature" title="Insert or replace configured signature at end of message">
+          ✍️ Signature
+        </button>
         <span class="composer-toolbar-separator"></span>
         <button type="button" class="composer-tag-btn" id="btn-comp-attach" title="Attach MIME-encoded file(s) (or drag & drop files onto editor)">
           📎 Attach File
@@ -273,6 +276,7 @@ export function openInternalEditor({
   const insertAckedBtn = modalEl.querySelector("#btn-insert-acked");
   const insertReviewedBtn = modalEl.querySelector("#btn-insert-reviewed");
   const eraseAfterCursorBtn = modalEl.querySelector("#btn-erase-after-cursor");
+  const insertSignatureBtn = modalEl.querySelector("#btn-insert-signature");
   const undoBtn = modalEl.querySelector("#btn-comp-undo");
   const redoBtn = modalEl.querySelector("#btn-comp-redo");
   const attachBtn = modalEl.querySelector("#btn-comp-attach");
@@ -578,9 +582,52 @@ export function openInternalEditor({
     }
   }
 
+  async function insertSignature() {
+    let cfg = store.getState().config;
+    if (!cfg || !cfg.signature || !String(cfg.signature).trim()) {
+      try {
+        const freshCfg = await fetchConfig();
+        if (freshCfg) {
+          store.setConfig(freshCfg);
+          cfg = freshCfg;
+        }
+      } catch (err) {
+        console.warn("Could not refresh config for signature:", err);
+      }
+    }
+
+    const sig = cfg?.signature;
+    if (!sig || !String(sig).trim()) {
+      showToast("No signature configured (check smtp.signature_file)", "warning");
+      bodyTextarea.focus();
+      return;
+    }
+
+    bodyTextarea.focus();
+    const prevStart = bodyTextarea.selectionStart;
+    const prevEnd = bodyTextarea.selectionEnd;
+    const result = insertOrReplaceSignature(bodyTextarea.value, sig);
+
+    if (!result.changed) {
+      showToast("Signature is already up to date", "info");
+      return;
+    }
+
+    bodyTextarea.value = result.value;
+    const newStart = Math.min(prevStart, result.value.length);
+    const newEnd = Math.min(prevEnd, result.value.length);
+    bodyTextarea.setSelectionRange(newStart, newEnd);
+
+    history.record(bodyTextarea.value, newStart, newEnd, "signature", true);
+    updateCursorPos();
+    updateUndoRedoUI();
+    showToast(result.replaced ? "Replaced signature" : "Inserted signature", "info");
+  }
+
   insertAckedBtn?.addEventListener("click", () => insertTag("Acked-by"));
   insertReviewedBtn?.addEventListener("click", () => insertTag("Reviewed-by"));
   eraseAfterCursorBtn?.addEventListener("click", eraseLinesAfterCursor);
+  insertSignatureBtn?.addEventListener("click", insertSignature);
 
   // Key listener on modal for Alt+A, Alt+R, Ctrl+K, and Ctrl+Z / Ctrl+Y
   modalEl.addEventListener("keydown", (e) => {
@@ -1753,6 +1800,50 @@ export function findEraseRange(val, start) {
   }
 
   return { end, sigFound: true };
+}
+
+/**
+ * Insert the configured signature at the end of an email body, or replace an
+ * existing trailing signature separated by an unquoted "-- " / "--" line.
+ * Returns { value: string, replaced: boolean, changed: boolean }.
+ */
+export function insertOrReplaceSignature(val, signature) {
+  const text = typeof val === "string" ? val : "";
+  const sigText = typeof signature === "string"
+    ? signature.replace(/\r\n/g, "\n").replace(/\n+$/, "")
+    : "";
+
+  if (!sigText.trim()) {
+    return { value: text, replaced: false, changed: false };
+  }
+
+  // Search for the last unquoted signature separator line ("-- " per RFC 3676, or "--")
+  const regex = /(?:^|\n)--[ \t]*(?:\r?\n|$)/g;
+  let match;
+  let lastSigIndex = -1;
+
+  while ((match = regex.exec(text)) !== null) {
+    lastSigIndex = match.index + (match[0].startsWith("\n") ? 1 : 0);
+  }
+
+  const formattedSig = `-- \n${sigText}\n`;
+  let newVal;
+  let replaced = false;
+
+  if (lastSigIndex !== -1) {
+    replaced = true;
+    const beforeSig = text.slice(0, lastSigIndex).replace(/(?:\r?\n)+$/, "");
+    newVal = beforeSig.length > 0 ? `${beforeSig}\n\n${formattedSig}` : `\n\n${formattedSig}`;
+  } else {
+    const trimmedBody = text.replace(/(?:\r?\n)+$/, "");
+    newVal = trimmedBody.length > 0 ? `${trimmedBody}\n\n${formattedSig}` : `\n\n${formattedSig}`;
+  }
+
+  return {
+    value: newVal,
+    replaced,
+    changed: newVal !== text,
+  };
 }
 
 function escapeHtml(str) {
