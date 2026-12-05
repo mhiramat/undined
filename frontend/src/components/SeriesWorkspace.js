@@ -22,6 +22,8 @@ import {
   updateSeriesItem,
 } from "../api.js";
 import { escapeAttr, linkifyUrls } from "../linkify.js";
+import { setupAddressAutocomplete } from "../addressAutocomplete.js";
+import { attachPlainTextEditor, renderEditorToolbarHtml } from "../editorCore.js";
 import { store } from "../store.js";
 
 function showToast(message, type = "info") {
@@ -371,11 +373,17 @@ export async function renderSeriesWorkspace(container, seriesId, stateRef = {}) 
           <div class="series-shared-headers">
             <label class="series-field">
               <span>To:</span>
-              <input type="text" id="series-to-input" value="${escapeHtml((detail.to_addrs || []).join(", "))}" ${isBusy ? "disabled" : ""} />
+              <div class="composer-input-wrapper">
+                <input type="text" id="series-to-input" value="${escapeHtml((detail.to_addrs || []).join(", "))}" autocomplete="off" ${isBusy ? "disabled" : ""} />
+                <div class="composer-autocomplete-dropdown" id="series-to-autocomplete" style="display: none;"></div>
+              </div>
             </label>
             <label class="series-field">
               <span>Cc:</span>
-              <input type="text" id="series-cc-input" value="${escapeHtml((detail.cc_addrs || []).join(", "))}" ${isBusy ? "disabled" : ""} />
+              <div class="composer-input-wrapper">
+                <input type="text" id="series-cc-input" value="${escapeHtml((detail.cc_addrs || []).join(", "))}" autocomplete="off" ${isBusy ? "disabled" : ""} />
+                <div class="composer-autocomplete-dropdown" id="series-cc-autocomplete" style="display: none;"></div>
+              </div>
             </label>
             <div class="series-field-row">
               <label class="series-field" style="flex: 1;">
@@ -466,7 +474,7 @@ export async function renderSeriesWorkspace(container, seriesId, stateRef = {}) 
               ` : ""}
 
               ${editMode && activeItem.status !== "sent" ? `
-                <div class="series-editor-form">
+                <div class="series-editor-form" id="series-editor-form">
                   <label class="series-field">
                     <span>Subject:</span>
                     <input type="text" id="series-item-subject-input" value="${escapeHtml(activeItem.subject)}" />
@@ -474,16 +482,40 @@ export async function renderSeriesWorkspace(container, seriesId, stateRef = {}) 
                   <div class="series-field-row">
                     <label class="series-field" style="flex: 1;">
                       <span>Extra To:</span>
-                      <input type="text" id="series-item-extra-to" value="${escapeHtml((activeItem.extra_to || []).join(", "))}" />
+                      <div class="composer-input-wrapper">
+                        <input type="text" id="series-item-extra-to" value="${escapeHtml((activeItem.extra_to || []).join(", "))}" autocomplete="off" />
+                        <div class="composer-autocomplete-dropdown" id="series-item-extra-to-autocomplete" style="display: none;"></div>
+                      </div>
                     </label>
                     <label class="series-field" style="flex: 1;">
                       <span>Extra Cc:</span>
-                      <input type="text" id="series-item-extra-cc" value="${escapeHtml((activeItem.extra_cc || []).join(", "))}" />
+                      <div class="composer-input-wrapper">
+                        <input type="text" id="series-item-extra-cc" value="${escapeHtml((activeItem.extra_cc || []).join(", "))}" autocomplete="off" />
+                        <div class="composer-autocomplete-dropdown" id="series-item-extra-cc-autocomplete" style="display: none;"></div>
+                      </div>
                     </label>
                   </div>
+                  ${renderEditorToolbarHtml({
+                    ids: {
+                      erase: "btn-series-erase-after-cursor",
+                      signature: "btn-series-insert-signature",
+                      wrapToggle: "btn-series-wrap-toggle",
+                      undo: "btn-series-undo",
+                      redo: "btn-series-redo",
+                    },
+                    showTags: false,
+                    showAttach: false,
+                    autoWrapEnabled: stateRef.autoWrapEnabled !== false,
+                  })}
                   <textarea id="series-item-body-textarea" class="series-plain-textarea" spellcheck="false">${escapeHtml(activeItem.body || "")}</textarea>
                   <div class="series-editor-footer">
-                    <span class="series-editor-hint">Strict 8-bit UTF-8 · Tab inserts literal \\t · Zero auto-wrapping</span>
+                    <div class="series-editor-status">
+                      <span class="composer-pos-indicator" id="series-cursor-pos">Ln 1, Col 1</span>
+                      <span class="composer-sep">·</span>
+                      <span class="composer-tab-indicator">Tab Size: 8</span>
+                      <span class="composer-sep">·</span>
+                      <span class="series-editor-hint">Strict 8-bit UTF-8 · Diff hunks preserved · Ctrl+Z/Y: Undo/Redo · Ctrl+K: Erase · Ctrl+Enter: Save</span>
+                    </div>
                     <button type="button" class="action-btn primary" id="btn-series-save-item">💾 Save Item</button>
                   </div>
                 </div>
@@ -496,10 +528,48 @@ export async function renderSeriesWorkspace(container, seriesId, stateRef = {}) 
       </div>
     `;
 
+    function isItemEditDirty() {
+      if (!editMode || !activeItem) return false;
+      const subjEl = container.querySelector("#series-item-subject-input");
+      const extraToEl = container.querySelector("#series-item-extra-to");
+      const extraCcEl = container.querySelector("#series-item-extra-cc");
+      const bodyEl = container.querySelector("#series-item-body-textarea");
+      if (!bodyEl) return false;
+      const origSubj = String(activeItem.subject || "");
+      const origExtraTo = (activeItem.extra_to || []).join(", ");
+      const origExtraCc = (activeItem.extra_cc || []).join(", ");
+      const origBody = String(activeItem.body || "");
+      return (
+        (subjEl ? subjEl.value : origSubj) !== origSubj ||
+        (extraToEl ? extraToEl.value : origExtraTo) !== origExtraTo ||
+        (extraCcEl ? extraCcEl.value : origExtraCc) !== origExtraCc ||
+        bodyEl.value !== origBody
+      );
+    }
+
+    function confirmDiscardItemEdits() {
+      if (!isItemEditDirty()) return true;
+      if (typeof confirm !== "function") return true;
+      return confirm("You have unsaved changes to this item. Discard changes?");
+    }
+
+    // Wire address autocomplete on shared headers
+    setupAddressAutocomplete(
+      container.querySelector("#series-to-input"),
+      container.querySelector("#series-to-autocomplete")
+    );
+    setupAddressAutocomplete(
+      container.querySelector("#series-cc-input"),
+      container.querySelector("#series-cc-autocomplete")
+    );
+
     // Wire item selection
     container.querySelectorAll(".series-patch-item").forEach((btn) => {
       btn.addEventListener("click", () => {
-        selectedSeqIndex = parseInt(btn.getAttribute("data-seq-index"), 10);
+        const nextIdx = parseInt(btn.getAttribute("data-seq-index"), 10);
+        if (nextIdx === selectedSeqIndex) return;
+        if (!confirmDiscardItemEdits()) return;
+        selectedSeqIndex = nextIdx;
         renderWorkspace();
       });
     });
@@ -507,6 +577,7 @@ export async function renderSeriesWorkspace(container, seriesId, stateRef = {}) 
     // Wire preview/edit toggles
     container.querySelector("#btn-series-mode-preview")?.addEventListener("click", () => {
       if (isBusy) return;
+      if (!confirmDiscardItemEdits()) return;
       editMode = false;
       renderWorkspace();
     });
@@ -526,6 +597,7 @@ export async function renderSeriesWorkspace(container, seriesId, stateRef = {}) 
         return;
       }
       if (editMode) {
+        if (!confirmDiscardItemEdits()) return;
         editMode = false;
       }
       if (tState.data) {
@@ -562,17 +634,79 @@ export async function renderSeriesWorkspace(container, seriesId, stateRef = {}) 
       renderWorkspace();
     });
 
-    // Wire literal Tab insertion in plain-text textarea
+    // Save individual item edit (reusable by button click and Ctrl+Enter)
+    async function saveCurrentItem() {
+      if (!activeItem) return;
+      const subject = (container.querySelector("#series-item-subject-input")?.value || "").trim();
+      const body = container.querySelector("#series-item-body-textarea")?.value || "";
+      const extraTo = parseAddressCSV(container.querySelector("#series-item-extra-to")?.value);
+      const extraCc = parseAddressCSV(container.querySelector("#series-item-extra-cc")?.value);
+      try {
+        const res = await updateSeriesItem(detail.series_id, activeItem.seq_index, {
+          subject,
+          body,
+          extra_to: extraTo,
+          extra_cc: extraCc,
+        });
+        editedIndices.add(activeItem.seq_index);
+        invalidateMessageDetailCache(activeItem.draft_msg_id);
+        invalidateMessageDetailCache(activeItem.rfc_message_id);
+        invalidateTranslationCache(activeItem.draft_msg_id);
+        invalidateTranslationCache(activeItem.rfc_message_id);
+        translationStates.delete(getItemTranslationKey(activeItem));
+        detail = await fetchSeriesDetail(detail.series_id);
+        const warnCount = Array.isArray(res?.warnings) ? res.warnings.length : 0;
+        if (warnCount > 0) {
+          showToast(`Saved item #${activeItem.seq_index} with ${warnCount} non-blocking warning(s).`, "info");
+        } else {
+          showToast(`Saved item #${activeItem.seq_index}.`, "success");
+        }
+        if (store.getState().selectedSeriesId === detail.series_id && stateRef.loadSeq === loadSeq) {
+          renderWorkspace();
+        }
+      } catch (err) {
+        showToast(err.message, "error");
+      }
+    }
+
+    // Wire shared plain-text editor core & item autocomplete in Edit mode
     const bodyTextarea = container.querySelector("#series-item-body-textarea");
     if (bodyTextarea) {
-      bodyTextarea.addEventListener("keydown", (e) => {
-        if (e.key === "Tab") {
-          e.preventDefault();
-          const start = bodyTextarea.selectionStart;
-          const end = bodyTextarea.selectionEnd;
-          bodyTextarea.value = bodyTextarea.value.substring(0, start) + "\t" + bodyTextarea.value.substring(end);
-          bodyTextarea.selectionStart = bodyTextarea.selectionEnd = start + 1;
-        }
+      const editorForm = container.querySelector("#series-editor-form");
+      const itemSubjectInput = container.querySelector("#series-item-subject-input");
+      const itemExtraToInput = container.querySelector("#series-item-extra-to");
+      const itemExtraCcInput = container.querySelector("#series-item-extra-cc");
+      const seriesWrapBtn = container.querySelector("#btn-series-wrap-toggle");
+
+      setupAddressAutocomplete(
+        itemExtraToInput,
+        container.querySelector("#series-item-extra-to-autocomplete")
+      );
+      setupAddressAutocomplete(
+        itemExtraCcInput,
+        container.querySelector("#series-item-extra-cc-autocomplete")
+      );
+
+      attachPlainTextEditor({
+        textarea: bodyTextarea,
+        rootEl: editorForm,
+        metaInputs: [itemSubjectInput, itemExtraToInput, itemExtraCcInput].filter(Boolean),
+        buttons: {
+          eraseBtn: container.querySelector("#btn-series-erase-after-cursor"),
+          signatureBtn: container.querySelector("#btn-series-insert-signature"),
+          wrapToggleBtn: seriesWrapBtn,
+          undoBtn: container.querySelector("#btn-series-undo"),
+          redoBtn: container.querySelector("#btn-series-redo"),
+        },
+        posIndicator: container.querySelector("#series-cursor-pos"),
+        initialValue: activeItem?.body || "",
+        autoWrapEnabled: stateRef.autoWrapEnabled !== false,
+        enableTags: false,
+        onAutoWrapToggle: (enabled) => {
+          stateRef.autoWrapEnabled = enabled;
+        },
+        onCtrlEnter: saveCurrentItem,
+        showToast,
       });
     }
 
@@ -606,40 +740,7 @@ export async function renderSeriesWorkspace(container, seriesId, stateRef = {}) 
       }
     });
 
-    // Save individual item edit
-    container.querySelector("#btn-series-save-item")?.addEventListener("click", async () => {
-      if (!activeItem) return;
-      const subject = (container.querySelector("#series-item-subject-input")?.value || "").trim();
-      const body = container.querySelector("#series-item-body-textarea")?.value || "";
-      const extraTo = parseAddressCSV(container.querySelector("#series-item-extra-to")?.value);
-      const extraCc = parseAddressCSV(container.querySelector("#series-item-extra-cc")?.value);
-      try {
-        const res = await updateSeriesItem(detail.series_id, activeItem.seq_index, {
-          subject,
-          body,
-          extra_to: extraTo,
-          extra_cc: extraCc,
-        });
-        editedIndices.add(activeItem.seq_index);
-        invalidateMessageDetailCache(activeItem.draft_msg_id);
-        invalidateMessageDetailCache(activeItem.rfc_message_id);
-        invalidateTranslationCache(activeItem.draft_msg_id);
-        invalidateTranslationCache(activeItem.rfc_message_id);
-        translationStates.delete(getItemTranslationKey(activeItem));
-        detail = await fetchSeriesDetail(detail.series_id);
-        const warnCount = Array.isArray(res?.warnings) ? res.warnings.length : 0;
-        if (warnCount > 0) {
-          showToast(`Saved item #${activeItem.seq_index} with ${warnCount} non-blocking warning(s).`, "info");
-        } else {
-          showToast(`Saved item #${activeItem.seq_index}.`, "success");
-        }
-        if (store.getState().selectedSeriesId === detail.series_id && stateRef.loadSeq === loadSeq) {
-          renderWorkspace();
-        }
-      } catch (err) {
-        showToast(err.message, "error");
-      }
-    });
+    container.querySelector("#btn-series-save-item")?.addEventListener("click", saveCurrentItem);
 
     // External editor launch
     container.querySelector("#btn-series-ext-editor")?.addEventListener("click", async () => {

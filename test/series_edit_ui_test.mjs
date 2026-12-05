@@ -420,3 +420,112 @@ test("renderSeriesWorkspace resets editMode and selectedSeqIndex when switching 
     store.selectSeries(null);
   }
 });
+
+test("SeriesWorkspace edit mode uses shared editor toolbar (no Acked/Reviewed), default-ON wrap with diff guard, and unsaved guard", async () => {
+  const origFetch = globalThis.fetch;
+  const origConfirm = globalThis.confirm;
+
+  const seriesDetail = {
+    series_id: "ser_unify",
+    series_key: "topic/unify:v1",
+    version: 1,
+    to_addrs: ["dev@example.com"],
+    cc_addrs: [],
+    status: "draft",
+    send_delay_sec: 2,
+    is_sending_now: false,
+    items: [
+      {
+        series_id: "ser_unify",
+        seq_index: 0,
+        is_cover_letter: true,
+        draft_msg_id: "501",
+        subject: "[PATCH 0/1] unify editor",
+        status: "draft",
+        body: "Initial cover text",
+      },
+      {
+        series_id: "ser_unify",
+        seq_index: 1,
+        is_cover_letter: false,
+        draft_msg_id: "502",
+        subject: "[PATCH 1/1] patch item",
+        status: "draft",
+        body: "Short log\n\ndiff --git a/a.c b/a.c\n+line\n",
+      },
+    ],
+  };
+
+  globalThis.fetch = async (url) => {
+    if (String(url).endsWith("/api/series/ser_unify")) {
+      return { ok: true, status: 200, json: async () => seriesDetail };
+    }
+    throw new Error(`Unexpected fetch: ${url}`);
+  };
+
+  let confirmCalls = 0;
+  let confirmResult = false;
+  globalThis.confirm = () => {
+    confirmCalls++;
+    return confirmResult;
+  };
+
+  try {
+    const container = createViewerMockContainer();
+    const stateRef = {};
+
+    store.selectSeries("ser_unify");
+    await renderSeriesWorkspace(container, "ser_unify", stateRef);
+    await container.querySelector("#btn-series-mode-edit").trigger("click");
+
+    // Shared toolbar without Acked-by/Reviewed-by, with Erase/Signature/Wrap:ON/Undo/Redo
+    assert.equal(container.innerHTML.includes('id="btn-insert-acked"'), false);
+    assert.equal(container.innerHTML.includes('id="btn-insert-reviewed"'), false);
+    assert.equal(container.innerHTML.includes('id="btn-series-erase-after-cursor"'), true);
+    assert.equal(container.innerHTML.includes('id="btn-series-insert-signature"'), true);
+    assert.equal(container.innerHTML.includes('id="btn-series-wrap-toggle"'), true);
+    assert.equal(container.innerHTML.includes("↩ Wrap: ON"), true);
+    assert.equal(container.innerHTML.includes('id="btn-series-undo"'), true);
+    assert.equal(container.innerHTML.includes('id="btn-series-redo"'), true);
+    assert.equal(container.innerHTML.includes('id="series-cursor-pos"'), true);
+
+    // Auto-wrap triggers on prose input when Wrap is ON
+    const textarea = container.querySelector("#series-item-body-textarea");
+    const overlongProse =
+      "This cover letter prose exceeds seventy-five columns and should wrap neatly here";
+    textarea.value = overlongProse;
+    textarea.selectionStart = overlongProse.length;
+    textarea.selectionEnd = overlongProse.length;
+    await textarea.trigger("input", { inputType: "insertText" });
+    assert.ok(textarea.value.includes("\n"), `Expected auto-wrap in series editor, got: ${textarea.value}`);
+
+    // Undo restores previous state
+    await container.querySelector("#btn-series-undo").trigger("click");
+    assert.equal(textarea.value, overlongProse);
+
+    // Toggle Wrap OFF -> typing overlong line does not wrap
+    await container.querySelector("#btn-series-wrap-toggle").trigger("click");
+    assert.equal(stateRef.autoWrapEnabled, false);
+    textarea.value = overlongProse + " extra";
+    textarea.selectionStart = textarea.value.length;
+    textarea.selectionEnd = textarea.value.length;
+    await textarea.trigger("input", { inputType: "insertText" });
+    assert.equal(textarea.value.includes("\n"), false);
+
+    // Unsaved edit guard blocks switching patch when confirm returns false
+    confirmResult = false;
+    await container.getPatchButton(1).trigger("click");
+    assert.equal(confirmCalls, 1);
+    assert.equal(stateRef.selectedSeqIndex, 0);
+
+    // Allowing discard switches to patch #1
+    confirmResult = true;
+    await container.getPatchButton(1).trigger("click");
+    assert.equal(confirmCalls, 2);
+    assert.equal(stateRef.selectedSeqIndex, 1);
+  } finally {
+    globalThis.fetch = origFetch;
+    globalThis.confirm = origConfirm;
+    store.selectSeries(null);
+  }
+});

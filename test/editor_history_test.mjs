@@ -6,6 +6,9 @@ import {
   wrapReplyBodyComments,
   autoWrapEditorLine,
   insertOrReplaceSignature,
+  isLineInPatchDiffRegion,
+  normalizeInReplyTo,
+  syncReferencesWithInReplyTo,
 } from "../frontend/src/components/InternalEditor.js";
 
 test("EditorHistory: initial state has no undo or redo", () => {
@@ -537,5 +540,77 @@ test("autoWrapEditorLine: does not join into blank or structural next lines", ()
     assert.equal(lines[1], "overflow");
     assert.equal(lines[2], nextLine);
   }
+});
+
+test("autoWrapEditorLine: preserves patch diff and diffstat regions while wrapping commit prose", () => {
+  const commitProse =
+    "This commit message explains a tracing probe fix that exceeds seventy-five columns here";
+  const diffstatLine =
+    " kernel/trace/trace_kprobe_very_long_filename_exceeding_seventy_five_columns.c | 12 ++++++------";
+  const diffCodeLine =
+    "+\tvery_long_kernel_function_call_inside_unified_diff_hunk(first_arg, second_arg, third_arg);";
+  const patchText = [
+    commitProse,
+    "",
+    "Signed-off-by: Kernel Developer <dev@kernel.org>",
+    "---",
+    diffstatLine,
+    " 1 file changed, 6 insertions(+), 6 deletions(-)",
+    "",
+    "diff --git a/kernel/trace/ftrace.c b/kernel/trace/ftrace.c",
+    "--- a/kernel/trace/ftrace.c",
+    "+++ b/kernel/trace/ftrace.c",
+    "@@ -10,6 +10,6 @@",
+    diffCodeLine,
+  ].join("\n");
+
+  // Commit prose above "---" wraps cleanly
+  const wrappedProse = autoWrapEditorLine(patchText, commitProse.length);
+  assert.ok(wrappedProse !== null, "Commit prose above diff must still auto-wrap");
+  assert.ok(wrappedProse.value.includes(diffCodeLine), "Diff hunk must stay untouched");
+
+  // Diffstat line must NOT wrap
+  const diffstatStart = patchText.indexOf(diffstatLine);
+  assert.equal(isLineInPatchDiffRegion(patchText, diffstatStart), true);
+  assert.equal(autoWrapEditorLine(patchText, diffstatStart + diffstatLine.length), null);
+
+  // Unified diff code line below "diff --git " must NOT wrap
+  const diffCodeStart = patchText.indexOf(diffCodeLine);
+  assert.equal(isLineInPatchDiffRegion(patchText, diffCodeStart), true);
+  assert.equal(autoWrapEditorLine(patchText, diffCodeStart + diffCodeLine.length), null);
+});
+
+test("normalizeInReplyTo & syncReferencesWithInReplyTo: handle inspection, edit, addition, and clear", () => {
+  assert.equal(normalizeInReplyTo("  abc@kernel.org  "), "<abc@kernel.org>");
+  assert.equal(normalizeInReplyTo("<abc@kernel.org>"), "<abc@kernel.org>");
+  assert.equal(normalizeInReplyTo("   "), "");
+
+  // Unchanged In-Reply-To preserves original References
+  assert.equal(
+    syncReferencesWithInReplyTo("<root@kernel.org> <parent@kernel.org>", "<parent@kernel.org>", "<parent@kernel.org>"),
+    "<root@kernel.org> <parent@kernel.org>"
+  );
+
+  // Clearing In-Reply-To clears References
+  assert.equal(
+    syncReferencesWithInReplyTo("<root@kernel.org> <parent@kernel.org>", "<parent@kernel.org>", ""),
+    ""
+  );
+
+  // Adding In-Reply-To on a new email initializes References
+  assert.equal(
+    syncReferencesWithInReplyTo("", "", "new-parent@kernel.org"),
+    "<new-parent@kernel.org>"
+  );
+
+  // Editing In-Reply-To appends new target without duplicating existing tokens
+  assert.equal(
+    syncReferencesWithInReplyTo("<root@kernel.org>", "<old@kernel.org>", "new@kernel.org"),
+    "<root@kernel.org> <new@kernel.org>"
+  );
+  assert.equal(
+    syncReferencesWithInReplyTo("<root@kernel.org> <new@kernel.org>", "<old@kernel.org>", "<new@kernel.org>"),
+    "<root@kernel.org> <new@kernel.org>"
+  );
 });
 

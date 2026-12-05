@@ -2196,6 +2196,34 @@ body.composer-standalone-body {
   color: #fff;
 }
 
+.composer-tag-btn.active {
+  border-color: var(--accent-blue);
+  color: var(--accent-blue);
+}
+
+.series-editor-form .composer-toolbar {
+  padding: 6px 8px;
+  border: 1px solid var(--border-color);
+  border-bottom: none;
+  border-radius: 4px 4px 0 0;
+}
+
+.series-editor-status {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.series-field .composer-input-wrapper {
+  flex: 1;
+  min-width: 0;
+}
+
+.series-field .composer-input-wrapper input {
+  width: 100%;
+}
+
 .composer-tag-btn:disabled {
   opacity: 0.4;
   cursor: not-allowed;
