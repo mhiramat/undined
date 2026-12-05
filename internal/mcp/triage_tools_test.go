@@ -806,3 +806,174 @@ func TestListRecentEmailsAndSearchEmailsFilters(t *testing.T) {
 		t.Errorf("expected folder_name=TODO, got %v", search[0]["folder_name"])
 	}
 }
+
+type mockMCPBodyFetcher struct {
+	calls int
+	fn    func(folderName string, folderID int64, imapUID uint32, messageDBID int64) (*database.Message, error)
+}
+
+func (m *mockMCPBodyFetcher) FetchAndHydrateMessage(folderName string, folderID int64, imapUID uint32, messageDBID int64) (*database.Message, error) {
+	m.calls++
+	if m.fn != nil {
+		return m.fn(folderName, folderID, imapUID, messageDBID)
+	}
+	return nil, errors.New("mock fetch error")
+}
+
+func TestMCPGetEmailAndThreadContextOptInHydrate(t *testing.T) {
+	srv, db, store, _, _ := setupTriageTestServer(t)
+	ctx := context.Background()
+
+	inboxFolder, err := db.GetOrCreateFolder("INBOX", true)
+	if err != nil {
+		t.Fatalf("GetOrCreateFolder(INBOX) failed: %v", err)
+	}
+
+	// Root message already hydrated locally in TODO.
+	indexRawMail(t, db, store, constants.FolderTODO,
+		"Message-ID: <hyd-root@kernel.org>\r\n"+
+			"From: Kernel Developer <dev@kernel.org>\r\n"+
+			"Subject: [PATCH] hydration root\r\n"+
+			"Date: Fri, 04 Dec 2026 10:00:00 +0000\r\n\r\n"+
+			"Root body already cached locally.\r\n")
+
+	// Reply 1: unhydrated IMAP header-only summary in INBOX.
+	var uid1 uint32 = 901
+	reply1ID, err := db.UpsertHeaderSummary(database.MessageRecord{
+		FolderID:         inboxFolder.ID,
+		IMAPUID:          &uid1,
+		MessageID:        "hyd-reply-1@example.com",
+		InReplyTo:        "hyd-root@kernel.org",
+		ReferencesHeader: "<hyd-root@kernel.org>",
+		FromName:         "Reviewer",
+		FromAddr:         "reviewer@example.com",
+		Subject:          "Re: [PATCH] hydration root",
+		Date:             "Fri, 04 Dec 2026 11:00:00 +0000",
+	})
+	if err != nil {
+		t.Fatalf("UpsertHeaderSummary(reply1) failed: %v", err)
+	}
+
+	// Reply 2: unhydrated IMAP summary whose fetch will fail (simulating expunged/network error).
+	var uid2 uint32 = 902
+	_, err = db.UpsertHeaderSummary(database.MessageRecord{
+		FolderID:         inboxFolder.ID,
+		IMAPUID:          &uid2,
+		MessageID:        "hyd-reply-2@example.com",
+		InReplyTo:        "hyd-root@kernel.org",
+		ReferencesHeader: "<hyd-root@kernel.org>",
+		FromName:         "Reviewer Two",
+		FromAddr:         "reviewer2@example.com",
+		Subject:          "Re: [PATCH] hydration root",
+		Date:             "Fri, 04 Dec 2026 12:00:00 +0000",
+	})
+	if err != nil {
+		t.Fatalf("UpsertHeaderSummary(reply2) failed: %v", err)
+	}
+
+	fetcher := &mockMCPBodyFetcher{
+		fn: func(folderName string, folderID int64, imapUID uint32, messageDBID int64) (*database.Message, error) {
+			if imapUID == uid1 {
+				if err := db.HydrateMessageBody(messageDBID, "", "Fetched reply 1 body via IMAP PEEK", false); err != nil {
+					return nil, err
+				}
+				return db.GetMessageByID(messageDBID)
+			}
+			return nil, fmt.Errorf("IMAP UID %d not found on server", imapUID)
+		},
+	}
+	srv.Messages.SetBodyFetcher(fetcher)
+
+	// 1. Default get_email (hydrate omitted / false) must remain local-cache-only.
+	rawDefault, err := srv.CallTool(ctx, "get_email", map[string]interface{}{
+		"message_id": "hyd-reply-1@example.com",
+	})
+	if err != nil {
+		t.Fatalf("get_email(default) failed: %v", err)
+	}
+	resDefault, ok := rawDefault.(map[string]interface{})
+	if !ok {
+		t.Fatalf("get_email(default) type = %T, want map[string]interface{}", rawDefault)
+	}
+	if resDefault["body_hydrated"] != false || fetcher.calls != 0 {
+		t.Fatalf("get_email(default) = (body_hydrated=%v, calls=%d), want (false, 0)", resDefault["body_hydrated"], fetcher.calls)
+	}
+
+	// 2. get_email(hydrate=true) fetches from IMAP and returns hydrated body.
+	rawHydrated, err := srv.CallTool(ctx, "get_email", map[string]interface{}{
+		"message_id": strconv.FormatInt(reply1ID, 10),
+		"hydrate":    true,
+	})
+	if err != nil {
+		t.Fatalf("get_email(hydrate=true) failed: %v", err)
+	}
+	resHydrated, ok := rawHydrated.(map[string]interface{})
+	if !ok {
+		t.Fatalf("get_email(hydrate=true) type = %T, want map[string]interface{}", rawHydrated)
+	}
+	if resHydrated["body_hydrated"] != true || resHydrated["body_plain"] != "Fetched reply 1 body via IMAP PEEK" {
+		t.Fatalf("get_email(hydrate=true) = %+v, want hydrated body", resHydrated)
+	}
+	if _, hasErr := resHydrated["hydration_error"]; hasErr {
+		t.Errorf("get_email(hydrate=true) unexpected hydration_error=%v", resHydrated["hydration_error"])
+	}
+	if fetcher.calls != 1 {
+		t.Errorf("fetcher.calls = %d, want 1", fetcher.calls)
+	}
+
+	// 3. get_email(hydrate=true) on failing UID surfaces hydration_error without losing metadata.
+	rawFail, err := srv.CallTool(ctx, "get_email", map[string]interface{}{
+		"message_id": "hyd-reply-2@example.com",
+		"hydrate":    true,
+	})
+	if err != nil {
+		t.Fatalf("get_email(hydrate=true, failing) returned RPC error: %v", err)
+	}
+	resFail, ok := rawFail.(map[string]interface{})
+	if !ok {
+		t.Fatalf("get_email(failing) type = %T, want map[string]interface{}", rawFail)
+	}
+	if resFail["found"] != true || resFail["body_hydrated"] != false {
+		t.Fatalf("get_email(failing) = (found=%v, body_hydrated=%v), want (true, false)", resFail["found"], resFail["body_hydrated"])
+	}
+	if errStr, ok := resFail["hydration_error"].(string); !ok || !strings.Contains(errStr, "902") {
+		t.Errorf("get_email(failing) hydration_error = %v, want substring %q", resFail["hydration_error"], "902")
+	}
+
+	// 4. get_thread_context(hydrate=true): skips already-hydrated root & reply1, attempts only reply2.
+	callsBeforeThread := fetcher.calls
+	threadRaw, err := srv.CallTool(ctx, "get_thread_context", map[string]interface{}{
+		"message_id":  "hyd-root@kernel.org",
+		"deduplicate": true,
+		"hydrate":     true,
+	})
+	if err != nil {
+		t.Fatalf("get_thread_context(hydrate=true) failed: %v", err)
+	}
+	threadEntries, ok := threadRaw.([]map[string]interface{})
+	if !ok {
+		t.Fatalf("get_thread_context type = %T, want []map[string]interface{}", threadRaw)
+	}
+	if len(threadEntries) != 3 {
+		t.Fatalf("len(threadEntries) = %d, want 3", len(threadEntries))
+	}
+	if fetcher.calls-callsBeforeThread != 1 {
+		t.Errorf("thread IMAP fetch count = %d, want 1 (only unhydrated reply2)", fetcher.calls-callsBeforeThread)
+	}
+	var foundReply1, foundReply2Err bool
+	for _, entry := range threadEntries {
+		switch entry["message_id"] {
+		case "hyd-reply-1@example.com":
+			if entry["body_hydrated"] == true && entry["body_plain"] == "Fetched reply 1 body via IMAP PEEK" {
+				foundReply1 = true
+			}
+		case "hyd-reply-2@example.com":
+			if errStr, ok := entry["hydration_error"].(string); ok && strings.Contains(errStr, "902") {
+				foundReply2Err = true
+			}
+		}
+	}
+	if !foundReply1 || !foundReply2Err {
+		t.Fatalf("get_thread_context(hydrate=true) entries = %+v, want hydrated reply1 and hydration_error on reply2", threadEntries)
+	}
+}

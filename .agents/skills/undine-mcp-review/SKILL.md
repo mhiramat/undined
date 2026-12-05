@@ -16,7 +16,7 @@ UndineD exposes an MCP server named `undine` that allows AI agents (such as Goog
 ### Core Safety Invariants: Zero SMTP Transmission, Zero Deletion/Move & Local-Cache-Only
 - **MCP tools MUST NEVER send email over SMTP.**
 - **MCP tools MUST NEVER delete/expunge emails or move them between folders.** Processed/superseded `TODO` items are marked via `$cl_5` tags rather than moved.
-- **Local-Cache-Only reads**: MCP read tools (`get_email`, `get_thread_context`, `list_threads`) MUST NEVER trigger on-demand IMAP `FETCH`. Uncached IMAP messages return `body_hydrated: false`.
+- **Local-Cache-Only reads by default (with opt-in `hydrate=true`)**: MCP read tools (`get_email`, `get_thread_context`, `list_threads`) use only the local SQLite/Maildir cache by default and return `body_hydrated: false` for uncached IMAP messages. To download uncached bodies on demand without altering unread (`\Seen`) status, pass `hydrate: true` to `get_email` or `get_thread_context` (capped at 20 uncached messages per `get_thread_context` call, using IMAP `BODY.PEEK[]`).
 - Agents may only read local archives, export `git am`-ready mbox files, post inline review comments, manage keyword tags (`update_email_tags`), update Patchwork metadata, and stage strict plain-text drafts into Maildir `Drafts` (and SQLite `patch_series_drafts` / `patch_series_items`).
 - Final human review, editing, and SMTP transmission happen exclusively through the UndineD Web UI.
 
@@ -101,7 +101,7 @@ Posts an inline review comment onto a patch email diff at a specified `FILE:LINE
 ### 3.2 `get_email`
 **Aliases**: `get_message`, `fetch_email`, `read_email`
 
-Finds a specific email by Message-ID (or database ID) and retrieves its metadata, tags, trailers, diffstat, and locally cached plaintext body. Strictly local-cache-only: reads local Maildir file if present, never issues on-demand IMAP `FETCH`.
+Finds a specific email by Message-ID (or database ID) and retrieves its metadata, tags, trailers, diffstat, and plaintext body. Uses the local Maildir/SQLite cache by default; pass `hydrate: true` to download an uncached body on demand from IMAP using `BODY.PEEK[]` (preserving unread status).
 
 #### Parameters:
 | Parameter | Type | Required | Default | Description |
@@ -109,6 +109,7 @@ Finds a specific email by Message-ID (or database ID) and retrieves its metadata
 | `message_id` | `str` | Yes | — | Canonical Message-ID (with or without angle brackets `<...>`), or numeric database ID. |
 | `id` | `str` | No | `None` | Alias for `message_id`. |
 | `include_diff` | `bool` | No | `true` | If `false`, strips unified diff hunks (`diff --git ...`) from `body_plain`, returning commit message, trailers, and diffstat only. |
+| `hydrate` | `bool` | No | `false` | If `true` and the body is not yet cached locally, fetches the full RFC822 message from IMAP via `BODY.PEEK[]` (without marking it read) and saves it into Maildir/SQLite. On failure, metadata is still returned with `body_hydrated: false` and `hydration_error`. |
 
 #### Returns:
 ```json
@@ -141,7 +142,7 @@ Finds a specific email by Message-ID (or database ID) and retrieves its metadata
 ---
 
 ### 3.3 `get_thread_context`
-Retrieves the thread conversation tree for a given message ID using locally cached bodies (no on-demand IMAP `FETCH`).
+Retrieves the thread conversation tree for a given message ID using locally cached bodies by default, with optional on-demand IMAP body hydration (`hydrate: true`).
 
 #### Parameters:
 | Parameter | Type | Required | Default | Description |
@@ -149,6 +150,7 @@ Retrieves the thread conversation tree for a given message ID using locally cach
 | `message_id` | `str` | Yes | — | Canonical Message-ID (with or without `<...>`) or numeric DB ID of any message in the target thread. |
 | `include_diff` | `bool` | No | `true` | If `false`, strips unified diff hunks from `body_plain` while keeping commit logs, trailers, and diffstat. |
 | `deduplicate` | `bool` | No | `true` | If `true`, merges duplicate copies of the same `Message-ID` across folders, preferring hydrated copies and returning all folder names/IDs in `folders` and `folder_ids`. |
+| `hydrate` | `bool` | No | `false` | If `true`, downloads uncached IMAP message bodies in the thread via `BODY.PEEK[]` (up to 20 uncached messages per call, after cross-folder deduplication, preserving unread status). Per-message failures report `hydration_error`. |
 
 #### Returns:
 Array of messages ordered by hierarchy:

@@ -72,16 +72,22 @@ func InitBaseRuntime(cfg *config.Config, reconcile bool) (*BaseRuntime, error) {
 
 // BuildMCPServer wires the standalone --mcp-stdio server with NoOpEventPublisher
 // and QueuedIMAPSyncer so out-of-process MCP calls remain decoupled from daemon memory.
+// When IMAP credentials are configured, an inactive *imap.Poller is wired solely for
+// explicit opt-in body hydration (get_email / get_thread_context with hydrate=true).
 // Precondition: base and base.Config must be non-nil (returned from InitBaseRuntime).
 func BuildMCPServer(base *BaseRuntime) *mcp.Server {
 	ms := service.NewMailStore(base.DB, base.Maildir)
 	pub := service.NoOpEventPublisher{}
 	cmtSvc := service.NewCommentService(base.DB, pub)
+	var poller *imap.Poller
+	if base.Config.IMAP.Username != "" {
+		poller = imap.NewPoller(base.Config, base.Maildir, base.DB)
+	}
 	msgSvc := service.NewMessageService(
 		base.Config,
 		base.DB,
 		base.Maildir,
-		nil,
+		poller,
 		service.NewQueuedIMAPSyncer(base.DB),
 		pub,
 	)

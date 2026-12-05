@@ -176,16 +176,22 @@ type BatchUpdateTagsResult struct {
 	CanonicalRemoveTags []string             `json:"-"`
 }
 
+// IMAPBodyFetcher downloads an uncached email body from IMAP on demand without marking it read.
+type IMAPBodyFetcher interface {
+	FetchAndHydrateMessage(folderName string, folderID int64, imapUID uint32, messageDBID int64) (*database.Message, error)
+}
+
 // MessageService coordinates message resolution, read-path hydration, read/replied/tag
 // state mutations with cross-folder propagation, IMAP synchronization, and SSE events.
 type MessageService struct {
-	cfg      *config.Config
-	db       *database.Database
-	maildir  *maildir.MaildirStore
-	mu       sync.RWMutex
-	poller   *imap.Poller // Optional daemon poller used only for lazy body hydration.
-	imapSync IMAPSyncer
-	events   EventPublisher
+	cfg         *config.Config
+	db          *database.Database
+	maildir     *maildir.MaildirStore
+	mu          sync.RWMutex
+	poller      *imap.Poller // Optional daemon poller used only for lazy body hydration.
+	bodyFetcher IMAPBodyFetcher
+	imapSync    IMAPSyncer
+	events      EventPublisher
 }
 
 // NewMessageService creates a MessageService combining storage, IMAP sync, and SSE publishing.
@@ -197,7 +203,7 @@ func NewMessageService(
 	syncer IMAPSyncer,
 	publisher EventPublisher,
 ) *MessageService {
-	return &MessageService{
+	svc := &MessageService{
 		cfg:      cfg,
 		db:       db,
 		maildir:  store,
@@ -205,6 +211,10 @@ func NewMessageService(
 		imapSync: SafeIMAPSyncer(syncer),
 		events:   SafeEventPublisher(publisher),
 	}
+	if poller != nil {
+		svc.bodyFetcher = poller
+	}
+	return svc
 }
 
 // SetEvents updates the EventPublisher used when message state changes.
@@ -225,7 +235,36 @@ func (s *MessageService) SetIMAP(poller *imap.Poller, syncer IMAPSyncer) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.poller = poller
+	if poller != nil {
+		s.bodyFetcher = poller
+	} else {
+		s.bodyFetcher = nil
+	}
 	s.imapSync = SafeIMAPSyncer(syncer)
+}
+
+// SetBodyFetcher sets a custom on-demand IMAP body fetcher (e.g. for testing).
+func (s *MessageService) SetBodyFetcher(fetcher IMAPBodyFetcher) {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.bodyFetcher = fetcher
+}
+
+// HasBodyFetcher reports whether an on-demand IMAP body fetcher is configured.
+func (s *MessageService) HasBodyFetcher() bool {
+	return s.getBodyFetcher() != nil
+}
+
+func (s *MessageService) getBodyFetcher() IMAPBodyFetcher {
+	if s == nil {
+		return nil
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.bodyFetcher
 }
 
 func (s *MessageService) publisher() EventPublisher {
@@ -345,17 +384,61 @@ func (s *MessageService) EnsureHydrated(msg *database.Message) *database.Message
 			needHydrate = true
 		}
 	}
-	poller, _ := s.getIMAP()
-	if needHydrate && msg.IMAPUID != nil && poller != nil {
+	fetcher := s.getBodyFetcher()
+	if needHydrate && msg.IMAPUID != nil && fetcher != nil {
 		folder, fErr := s.db.GetFolderByID(msg.FolderID)
 		if fErr == nil && folder != nil {
-			hydrated, hErr := poller.FetchAndHydrateMessage(folder.Name, msg.FolderID, *msg.IMAPUID, msg.ID)
+			hydrated, hErr := fetcher.FetchAndHydrateMessage(folder.Name, msg.FolderID, *msg.IMAPUID, msg.ID)
 			if hErr == nil && hydrated != nil {
 				return hydrated
 			}
 		}
 	}
 	return msg
+}
+
+// HydrateFromIMAP downloads the full RFC822 body for msg from IMAP on demand when
+// the message is not yet cached locally on disk. It never marks the message as read
+// (IMAP fetch uses BODY.PEEK[]) and never emits SSE events.
+// Returns (resultingMsg, fetchedFromIMAP, err).
+func (s *MessageService) HydrateFromIMAP(msg *database.Message) (*database.Message, bool, error) {
+	if msg == nil || !s.hasDB() {
+		return msg, false, nil
+	}
+	if msg.BodyPlain != "" {
+		return msg, false, nil
+	}
+	if msg.FilePath != "" {
+		if _, err := os.Stat(msg.FilePath); err == nil {
+			s.HydrateBodyFromDisk(msg)
+			return msg, false, nil
+		}
+	}
+	if msg.IMAPUID == nil {
+		return msg, false, nil
+	}
+	fetcher := s.getBodyFetcher()
+	if fetcher == nil {
+		return msg, false, errors.New("IMAP hydration is not configured")
+	}
+	folder, err := s.db.GetFolderByID(msg.FolderID)
+	if err != nil {
+		return msg, false, fmt.Errorf("resolve folder %d for hydration: %w", msg.FolderID, err)
+	}
+	if folder == nil {
+		return msg, false, fmt.Errorf("folder %d not found for hydration", msg.FolderID)
+	}
+	hydrated, err := fetcher.FetchAndHydrateMessage(folder.Name, msg.FolderID, *msg.IMAPUID, msg.ID)
+	if err != nil {
+		return msg, false, err
+	}
+	if hydrated == nil {
+		return msg, false, fmt.Errorf("IMAP hydration returned empty message for ID %d", msg.ID)
+	}
+	if hydrated.FolderName == "" {
+		hydrated.FolderName = folder.Name
+	}
+	return hydrated, true, nil
 }
 
 func resolveMessageTags(cfg *config.Config, flags string) (tags []database.MessageTag, tagKey, tagName, tagColor *string) {

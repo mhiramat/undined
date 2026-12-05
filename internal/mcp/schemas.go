@@ -128,7 +128,7 @@ func (s *Server) getToolsList() []map[string]interface{} {
 		},
 		{
 			"name":        "get_email",
-			"description": "Find an email by Message-ID (or database ID) and retrieve its metadata, tags, trailers, diffstat, and locally cached plaintext body without triggering IMAP fetch.",
+			"description": "Find an email by Message-ID (or database ID) and retrieve its metadata, tags, trailers, diffstat, and plaintext body. Uses the local cache by default; pass hydrate=true to fetch an uncached body from IMAP (BODY.PEEK[], preserving unread status).",
 			"inputSchema": map[string]interface{}{
 				"type":  "object",
 				"title": "get_emailArguments",
@@ -149,6 +149,12 @@ func (s *Server) getToolsList() []map[string]interface{} {
 						"default":     true,
 						"description": "If false, strips unified diff hunks from body_plain while keeping commit log, trailers, and diffstat.",
 					},
+					"hydrate": map[string]interface{}{
+						"title":       "Hydrate",
+						"type":        "boolean",
+						"default":     false,
+						"description": "If true and the email body is not yet cached locally, download it on demand from IMAP using BODY.PEEK[] (does not mark unread mail as read) and cache it in Maildir/SQLite.",
+					},
 				},
 				"required": []string{"message_id"},
 			},
@@ -167,7 +173,7 @@ func (s *Server) getToolsList() []map[string]interface{} {
 		},
 		{
 			"name":        "get_message",
-			"description": "Find an email by Message-ID (or database ID) and retrieve its metadata and locally cached plaintext body (alias for get_email).",
+			"description": "Find an email by Message-ID (or database ID) and retrieve its metadata and plaintext body (alias for get_email; local cache by default, opt-in hydrate=true for IMAP fetch).",
 			"inputSchema": map[string]interface{}{
 				"type":  "object",
 				"title": "get_messageArguments",
@@ -188,6 +194,12 @@ func (s *Server) getToolsList() []map[string]interface{} {
 						"default":     true,
 						"description": "If false, strips unified diff hunks from body_plain while keeping commit log, trailers, and diffstat.",
 					},
+					"hydrate": map[string]interface{}{
+						"title":       "Hydrate",
+						"type":        "boolean",
+						"default":     false,
+						"description": "If true and the email body is not yet cached locally, download it on demand from IMAP using BODY.PEEK[] (does not mark unread mail as read) and cache it in Maildir/SQLite.",
+					},
 				},
 				"required": []string{"message_id"},
 			},
@@ -206,7 +218,7 @@ func (s *Server) getToolsList() []map[string]interface{} {
 		},
 		{
 			"name":        "get_thread_context",
-			"description": "Retrieve the thread tree for a given message ID using locally cached bodies (no IMAP fetch), with optional diff stripping and cross-folder deduplication.",
+			"description": "Retrieve the thread tree for a given message ID using locally cached bodies by default, with optional diff stripping, cross-folder deduplication, and opt-in hydrate=true to fetch uncached bodies from IMAP (BODY.PEEK[], up to 20 per call).",
 			"inputSchema": map[string]interface{}{
 				"type":  "object",
 				"title": "get_thread_contextArguments",
@@ -224,6 +236,12 @@ func (s *Server) getToolsList() []map[string]interface{} {
 						"type":        "boolean",
 						"default":     true,
 						"description": "If true, merges duplicate copies of the same Message-ID across folders, preferring hydrated copies and returning all folders/folder_ids.",
+					},
+					"hydrate": map[string]interface{}{
+						"title":       "Hydrate",
+						"type":        "boolean",
+						"default":     false,
+						"description": "If true, downloads uncached message bodies in the thread on demand from IMAP using BODY.PEEK[] (up to 20 uncached messages per call, preserving unread status).",
 					},
 				},
 				"required": []string{"message_id"},

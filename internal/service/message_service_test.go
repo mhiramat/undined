@@ -2,6 +2,7 @@ package service
 
 import (
 	"errors"
+	"fmt"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -457,5 +458,108 @@ func TestMessageServiceDetailAttachmentAndRawHeaders(t *testing.T) {
 	}
 	if !strings.Contains(synthHdrs.RawHeaders, "Subject: No backing file") {
 		t.Errorf("synthesized RawHeaders = %q, want Subject: No backing file", synthHdrs.RawHeaders)
+	}
+}
+
+type mockIMAPBodyFetcher struct {
+	calls int
+	fn    func(folderName string, folderID int64, imapUID uint32, messageDBID int64) (*database.Message, error)
+}
+
+func (m *mockIMAPBodyFetcher) FetchAndHydrateMessage(folderName string, folderID int64, imapUID uint32, messageDBID int64) (*database.Message, error) {
+	m.calls++
+	if m.fn != nil {
+		return m.fn(folderName, folderID, imapUID, messageDBID)
+	}
+	return nil, errors.New("unexpected fetch")
+}
+
+func TestMessageServiceHydrateFromIMAP(t *testing.T) {
+	cfg, db, md, _, pub := setupMessageServiceTestEnv(t)
+	svc := NewMessageService(cfg, db, md, nil, nil, pub)
+
+	folder, err := db.GetOrCreateFolder("INBOX", true)
+	if err != nil {
+		t.Fatalf("GetOrCreateFolder failed: %v", err)
+	}
+
+	var uid uint32 = 501
+	msgID, err := db.UpsertHeaderSummary(database.MessageRecord{
+		FolderID:  folder.ID,
+		IMAPUID:   &uid,
+		MessageID: "hydrate-imap-1@kernel.org",
+		FromName:  "Kernel Developer",
+		FromAddr:  "dev@kernel.org",
+		Subject:   "Needs IMAP body",
+		Date:      "Mon, 1 Jan 2026 00:00:00 +0000",
+	})
+	if err != nil {
+		t.Fatalf("UpsertHeaderSummary failed: %v", err)
+	}
+
+	msg, err := db.GetMessageByID(msgID)
+	if err != nil {
+		t.Fatalf("GetMessageByID failed: %v", err)
+	}
+
+	// Without body fetcher configured, HydrateFromIMAP returns an error.
+	if svc.HasBodyFetcher() {
+		t.Fatalf("HasBodyFetcher() = true, want false before wiring")
+	}
+	if _, fetched, err := svc.HydrateFromIMAP(msg); err == nil || fetched {
+		t.Fatalf("HydrateFromIMAP(no fetcher) = (fetched=%v, err=%v), want error", fetched, err)
+	}
+
+	// Local-only message without IMAPUID is a no-op without error.
+	localID, err := db.UpsertHeaderSummary(database.MessageRecord{
+		FolderID:  folder.ID,
+		MessageID: "hydrate-local-only@kernel.org",
+		FromName:  "Kernel Developer",
+		FromAddr:  "dev@kernel.org",
+		Subject:   "Local only",
+		Date:      "Mon, 1 Jan 2026 00:00:00 +0000",
+	})
+	if err != nil {
+		t.Fatalf("UpsertHeaderSummary(local) failed: %v", err)
+	}
+	localMsg, err := db.GetMessageByID(localID)
+	if err != nil {
+		t.Fatalf("GetMessageByID(local) failed: %v", err)
+	}
+	if _, fetched, err := svc.HydrateFromIMAP(localMsg); err != nil || fetched {
+		t.Fatalf("HydrateFromIMAP(no UID) = (fetched=%v, err=%v), want (false, nil)", fetched, err)
+	}
+
+	// Wire mock fetcher and verify on-demand hydration succeeds and persists body.
+	fetcher := &mockIMAPBodyFetcher{
+		fn: func(folderName string, folderID int64, imapUID uint32, messageDBID int64) (*database.Message, error) {
+			if folderName != "INBOX" || imapUID != 501 || messageDBID != msgID {
+				return nil, fmt.Errorf("unexpected args (%q, %d, %d, %d)", folderName, folderID, imapUID, messageDBID)
+			}
+			if err := db.HydrateMessageBody(messageDBID, "", "Downloaded from mock IMAP", false); err != nil {
+				return nil, err
+			}
+			return db.GetMessageByID(messageDBID)
+		},
+	}
+	svc.SetBodyFetcher(fetcher)
+	if !svc.HasBodyFetcher() {
+		t.Fatalf("HasBodyFetcher() = false, want true after SetBodyFetcher")
+	}
+
+	hydrated, fetched, err := svc.HydrateFromIMAP(msg)
+	if err != nil || !fetched {
+		t.Fatalf("HydrateFromIMAP() = (fetched=%v, err=%v), want (true, nil)", fetched, err)
+	}
+	if hydrated.BodyPlain != "Downloaded from mock IMAP" {
+		t.Errorf("hydrated.BodyPlain = %q, want %q", hydrated.BodyPlain, "Downloaded from mock IMAP")
+	}
+	if fetcher.calls != 1 {
+		t.Errorf("fetcher.calls = %d, want 1", fetcher.calls)
+	}
+
+	// Second call on already-hydrated message must not invoke fetcher again.
+	if _, fetched2, err := svc.HydrateFromIMAP(hydrated); err != nil || fetched2 || fetcher.calls != 1 {
+		t.Fatalf("second HydrateFromIMAP() = (fetched=%v, err=%v, calls=%d), want (false, nil, 1)", fetched2, err, fetcher.calls)
 	}
 }

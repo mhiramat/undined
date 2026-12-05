@@ -57,6 +57,28 @@ func (s *Server) loadThreadMessages(orig *database.Message, fallbackMsgID string
 	return msgs, nil
 }
 
+const maxThreadHydratePerCall = 20
+
+func (s *Server) hydrateMessageOnDemand(msg *database.Message) (*database.Message, bool, error) {
+	if msg == nil {
+		return nil, false, nil
+	}
+	if s.tryHydrateFromLocalDisk(msg) {
+		return msg, true, nil
+	}
+	hydratedMsg, fetched, err := s.messageService().HydrateFromIMAP(msg)
+	if err != nil {
+		return msg, false, err
+	}
+	if hydratedMsg != nil {
+		msg = hydratedMsg
+	}
+	if s.tryHydrateFromLocalDisk(msg) || fetched {
+		return msg, true, nil
+	}
+	return msg, false, nil
+}
+
 func formatThreadContextEntry(
 	m *database.Message,
 	hydrated bool,
@@ -64,12 +86,13 @@ func formatThreadContextEntry(
 	folders []string,
 	folderIDs []int64,
 	tags []string,
+	hydrationErr string,
 ) map[string]interface{} {
 	bodyOut := m.BodyPlain
 	if !includeDiff {
 		bodyOut = StripUnifiedDiff(bodyOut)
 	}
-	return map[string]interface{}{
+	entry := map[string]interface{}{
 		"id":            m.ID,
 		"message_id":    m.MessageID,
 		"folder_name":   m.FolderName,
@@ -88,6 +111,10 @@ func formatThreadContextEntry(
 		"is_patch":      m.IsPatch,
 		"tags":          tags,
 	}
+	if hydrationErr != "" {
+		entry["hydration_error"] = hydrationErr
+	}
+	return entry
 }
 
 func (s *Server) toolListRecentEmails(args map[string]interface{}) (interface{}, error) {
@@ -308,6 +335,7 @@ func (s *Server) toolGetEmail(args map[string]interface{}) (interface{}, error) 
 	t0 := time.Now()
 	msgID := getString(args, "message_id", "id")
 	includeDiff := getBool(args, "include_diff", true)
+	hydrate := getBool(args, "hydrate", false)
 
 	if s.DB == nil {
 		durMs := time.Since(t0).Seconds() * 1000.0
@@ -329,8 +357,16 @@ func (s *Server) toolGetEmail(args map[string]interface{}) (interface{}, error) 
 		}, nil
 	}
 
-	// Local-cache-only hydration: read local Maildir file if present, never perform IMAP FETCH.
+	// Default is local-cache-only; opt-in hydrate=true fetches missing bodies via IMAP BODY.PEEK[].
 	bodyHydrated := s.tryHydrateFromLocalDisk(msg)
+	hydrationErr := ""
+	if !bodyHydrated && hydrate {
+		var hErr error
+		msg, bodyHydrated, hErr = s.hydrateMessageOnDemand(msg)
+		if hErr != nil {
+			hydrationErr = hErr.Error()
+		}
+	}
 
 	attachments := make([]*parser.Attachment, 0)
 	if msg.FilePath != "" {
@@ -351,10 +387,15 @@ func (s *Server) toolGetEmail(args map[string]interface{}) (interface{}, error) 
 	tags := database.ExtractUserTagsFromFlags(msg.Flags)
 
 	durMs = time.Since(t0).Seconds() * 1000.0
-	s.writeAccessLog("INFO", fmt.Sprintf("MCP access: get_email(%q, include_diff=%v) -> SUCCESS (id=%d, hydrated=%v, subject=%q) (%.1fms)",
-		msgID, includeDiff, msg.ID, bodyHydrated, msg.Subject, durMs))
+	if hydrationErr != "" {
+		s.writeAccessLog("WARNING", fmt.Sprintf("MCP access: get_email(%q, include_diff=%v, hydrate=%v) -> PARTIAL (id=%d, hydrated=%v, hydration_error=%q, subject=%q) (%.1fms)",
+			msgID, includeDiff, hydrate, msg.ID, bodyHydrated, hydrationErr, msg.Subject, durMs))
+	} else {
+		s.writeAccessLog("INFO", fmt.Sprintf("MCP access: get_email(%q, include_diff=%v, hydrate=%v) -> SUCCESS (id=%d, hydrated=%v, subject=%q) (%.1fms)",
+			msgID, includeDiff, hydrate, msg.ID, bodyHydrated, msg.Subject, durMs))
+	}
 
-	return map[string]interface{}{
+	resp := map[string]interface{}{
 		"found":            true,
 		"id":               msg.ID,
 		"message_id":       msg.MessageID,
@@ -381,7 +422,11 @@ func (s *Server) toolGetEmail(args map[string]interface{}) (interface{}, error) 
 		"tags":             tags,
 		"trailers":         trailers,
 		"diffstat":         diffstat,
-	}, nil
+	}
+	if hydrationErr != "" {
+		resp["hydration_error"] = hydrationErr
+	}
+	return resp, nil
 }
 
 func (s *Server) toolGetThreadContext(args map[string]interface{}) (interface{}, error) {
@@ -389,6 +434,8 @@ func (s *Server) toolGetThreadContext(args map[string]interface{}) (interface{},
 	msgID := getString(args, "message_id", "id")
 	includeDiff := getBool(args, "include_diff", true)
 	deduplicate := getBool(args, "deduplicate", true)
+	hydrate := getBool(args, "hydrate", false)
+	imapFetches := 0
 
 	results := make([]map[string]interface{}, 0)
 	if s.DB != nil && msgID != "" {
@@ -404,13 +451,14 @@ func (s *Server) toolGetThreadContext(args map[string]interface{}) (interface{},
 
 		if deduplicate {
 			type dedupEntry struct {
-				primary   *database.Message
-				hydrated  bool
-				folders   []string
-				folderSet map[string]struct{}
-				folderIDs []int64
-				fIDSet    map[int64]struct{}
-				tagMap    map[string]string
+				primary      *database.Message
+				hydrated     bool
+				hydrationErr string
+				folders      []string
+				folderSet    map[string]struct{}
+				folderIDs    []int64
+				fIDSet       map[int64]struct{}
+				tagMap       map[string]string
 			}
 			order := make([]string, 0, len(msgs))
 			entries := make(map[string]*dedupEntry, len(msgs))
@@ -435,6 +483,9 @@ func (s *Server) toolGetThreadContext(args map[string]interface{}) (interface{},
 					// Prefer locally hydrated copy (with non-empty cached body) over unhydrated copy.
 					entry.primary = m
 					entry.hydrated = true
+				} else if !entry.hydrated && !hydrated && entry.primary.IMAPUID == nil && m.IMAPUID != nil {
+					// If neither copy is hydrated locally, prefer an IMAP-backed copy for opt-in hydration.
+					entry.primary = m
 				}
 
 				if m.FolderName != "" {
@@ -459,6 +510,18 @@ func (s *Server) toolGetThreadContext(args map[string]interface{}) (interface{},
 
 			for _, key := range order {
 				entry := entries[key]
+				if hydrate && !entry.hydrated && entry.primary.IMAPUID != nil {
+					if imapFetches >= maxThreadHydratePerCall {
+						entry.hydrationErr = fmt.Sprintf("hydration limit reached (%d per call); call get_email(hydrate=true) for remaining messages", maxThreadHydratePerCall)
+					} else {
+						imapFetches++
+						var hErr error
+						entry.primary, entry.hydrated, hErr = s.hydrateMessageOnDemand(entry.primary)
+						if hErr != nil {
+							entry.hydrationErr = hErr.Error()
+						}
+					}
+				}
 				mergedTags := make([]string, 0, len(entry.tagMap))
 				for _, t := range entry.tagMap {
 					mergedTags = append(mergedTags, t)
@@ -466,12 +529,25 @@ func (s *Server) toolGetThreadContext(args map[string]interface{}) (interface{},
 				mergedTags = sortTagList(mergedTags)
 				results = append(results, formatThreadContextEntry(
 					entry.primary, entry.hydrated, includeDiff,
-					entry.folders, entry.folderIDs, mergedTags,
+					entry.folders, entry.folderIDs, mergedTags, entry.hydrationErr,
 				))
 			}
 		} else {
 			for _, m := range msgs {
 				hydrated := s.tryHydrateFromLocalDisk(m)
+				hydrationErr := ""
+				if hydrate && !hydrated && m.IMAPUID != nil {
+					if imapFetches >= maxThreadHydratePerCall {
+						hydrationErr = fmt.Sprintf("hydration limit reached (%d per call); call get_email(hydrate=true) for remaining messages", maxThreadHydratePerCall)
+					} else {
+						imapFetches++
+						var hErr error
+						m, hydrated, hErr = s.hydrateMessageOnDemand(m)
+						if hErr != nil {
+							hydrationErr = hErr.Error()
+						}
+					}
+				}
 				folders := make([]string, 0, 1)
 				if m.FolderName != "" {
 					folders = append(folders, m.FolderName)
@@ -482,15 +558,15 @@ func (s *Server) toolGetThreadContext(args map[string]interface{}) (interface{},
 				}
 				results = append(results, formatThreadContextEntry(
 					m, hydrated, includeDiff,
-					folders, folderIDs, database.ExtractUserTagsFromFlags(m.Flags),
+					folders, folderIDs, database.ExtractUserTagsFromFlags(m.Flags), hydrationErr,
 				))
 			}
 		}
 	}
 
 	durMs := time.Since(t0).Seconds() * 1000.0
-	s.writeAccessLog("INFO", fmt.Sprintf("MCP access: get_thread_context(message_id=%q, include_diff=%v, deduplicate=%v) -> %d messages in thread (%.1fms)",
-		msgID, includeDiff, deduplicate, len(results), durMs))
+	s.writeAccessLog("INFO", fmt.Sprintf("MCP access: get_thread_context(message_id=%q, include_diff=%v, deduplicate=%v, hydrate=%v) -> %d messages in thread (imap_fetches=%d) (%.1fms)",
+		msgID, includeDiff, deduplicate, hydrate, len(results), imapFetches, durMs))
 
 	return results, nil
 }

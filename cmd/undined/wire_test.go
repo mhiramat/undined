@@ -89,6 +89,16 @@ func TestBuildMCPServerWiring(t *testing.T) {
 	if !ok || tagMap["imap_sync_queued_count"] != 1 {
 		t.Fatalf("update_email_tags = %#v, want imap_sync_queued_count=1", tagRes)
 	}
+	if srv.Messages.HasBodyFetcher() {
+		t.Errorf("HasBodyFetcher() = true with empty IMAP username, want false")
+	}
+
+	// When IMAP username is configured, BuildMCPServer wires an on-demand body fetcher.
+	cfg.IMAP.Username = "dev@example.com"
+	srvWithIMAP := BuildMCPServer(base)
+	if !srvWithIMAP.Messages.HasBodyFetcher() {
+		t.Errorf("HasBodyFetcher() = false with IMAP username configured, want true")
+	}
 }
 
 func TestBuildDaemonRuntimeWiring(t *testing.T) {
