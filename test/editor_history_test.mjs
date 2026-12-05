@@ -401,3 +401,141 @@ test("insertOrReplaceSignature: preserves quoted signatures, patch separators, a
   });
 });
 
+test("autoWrapEditorLine: 72-75 column soft/hard window for English and Japanese", () => {
+  const prefix72 = "This is a comment line that reaches right up to seventy-two columns here";
+  assert.equal(prefix72.length, 72);
+
+  // Next word fits within 75 cols (72 + 1 + 2 = 75) -> must NOT wrap
+  const fits75 = `${prefix72} is`;
+  assert.equal(fits75.length, 75);
+  assert.equal(autoWrapEditorLine(fits75, fits75.length), null);
+
+  // Next word exceeds 75 cols (72 + 1 + 5 = 78) -> wraps before that word, leaving 72 cols
+  const exceeds75 = `${prefix72} hello`;
+  const wrappedEn = autoWrapEditorLine(exceeds75, exceeds75.length);
+  assert.deepEqual(wrappedEn, {
+    value: `${prefix72}\nhello`,
+    cursor: exceeds75.length,
+  });
+
+  // Japanese text with punctuation ("、") landing at column 74 (within 72..75) breaks right after "、"
+  const ja36 = "あ".repeat(36); // 72 cols
+  const jaWithPunct = `${ja36}、続き`; // 72 + 2 + 4 = 78 cols
+  const wrappedJaPunct = autoWrapEditorLine(jaWithPunct, jaWithPunct.length);
+  assert.deepEqual(wrappedJaPunct, {
+    value: `${ja36}、\n続き`,
+    cursor: jaWithPunct.length + 1,
+  });
+
+  // Japanese text without punctuation in 72..75 breaks at soft limit 72 cols (36 wide chars)
+  const jaNoPunct = "あ".repeat(39); // 78 cols
+  const wrappedJaSoft = autoWrapEditorLine(jaNoPunct, jaNoPunct.length);
+  assert.deepEqual(wrappedJaSoft, {
+    value: `${"あ".repeat(36)}\n${"あ".repeat(3)}`,
+    cursor: jaNoPunct.length + 1,
+  });
+
+  // Long IME commit (> 150 cols) wraps across multiple lines in one pass
+  const jaLongCommit = "あ".repeat(76); // 152 cols -> 36 + 36 + 4 chars
+  const wrappedLong = autoWrapEditorLine(jaLongCommit, jaLongCommit.length);
+  assert.deepEqual(wrappedLong, {
+    value: `${"あ".repeat(36)}\n${"あ".repeat(36)}\n${"あ".repeat(4)}`,
+    cursor: jaLongCommit.length + 2,
+  });
+});
+
+test("autoWrapEditorLine: joins non-sentence-ending overflow with next line and cascades reflow", () => {
+  // Editing middle of line 1 overflows "wrapped" into line 2 with a space, keeping cursor in line 1
+  const line1 = "This is a very long first line of a paragraph that was already wrapped";
+  const editedLine1 = "This is a very long edited first line of a paragraph that was already wrapped"; // 77 cols
+  const line2 = "around seventy columns and continues onto the second line.";
+  const input = `${editedLine1}\n${line2}`;
+  const cursorInMiddle = "This is a very long edited".length;
+
+  const res = autoWrapEditorLine(input, cursorInMiddle);
+  assert.deepEqual(res, {
+    value:
+      "This is a very long edited first line of a paragraph that was already\n" +
+      "wrapped around seventy columns and continues onto the second line.",
+    cursor: cursorInMiddle,
+  });
+
+  // Cascading reflow across 3 lines when line 2 also exceeds 75 cols after joining
+  const l1 = "Alpha beta gamma delta epsilon zeta eta theta iota kappa lambda mu nu xi omicron"; // 80 cols -> head 72, tail "omicron"
+  const l2 = "pi rho sigma tau upsilon phi chi psi omega alpha beta gamma delta epsilon"; // 73 cols -> "omicron " + l2 = 81 cols -> cascades "epsilon" to l3
+  const l3 = "final line.";
+  const cascadeRes = autoWrapEditorLine(`${l1}\n${l2}\n${l3}`, 10);
+  assert.ok(cascadeRes !== null);
+  const outLines = cascadeRes.value.split("\n");
+  assert.equal(outLines.length, 3);
+  assert.equal(outLines[0], "Alpha beta gamma delta epsilon zeta eta theta iota kappa lambda mu nu xi");
+  assert.equal(outLines[1], "omicron pi rho sigma tau upsilon phi chi psi omega alpha beta gamma delta");
+  assert.equal(outLines[2], "epsilon final line.");
+  assert.equal(cascadeRes.cursor, 10);
+
+  // Japanese reflow joins without inserting a space between wide characters
+  const jaLine1 = `${"あ".repeat(36)}かきく`; // 78 cols -> head 36 chars, tail "かきく"
+  const jaLine2 = "けこさしすせそ。";
+  const jaJoinRes = autoWrapEditorLine(`${jaLine1}\n${jaLine2}`, 5);
+  assert.deepEqual(jaJoinRes, {
+    value: `${"あ".repeat(36)}\nかきくけこさしすせそ。`,
+    cursor: 5,
+  });
+});
+
+test("autoWrapEditorLine: does not join when wrapped tail ends a sentence", () => {
+  const prefix72 = "This is a comment line that reaches right up to seventy-two columns here";
+  const sentenceEnds = [
+    `${prefix72} done.`,
+    `${prefix72} done?`,
+    `${prefix72} done!`,
+    `${prefix72} "done."`,
+    `${"あ".repeat(36)}終了。`,
+    `${"あ".repeat(36)}「終了。」`,
+    `${"あ".repeat(36)}確認？`,
+    `${"あ".repeat(36)}完了！`,
+  ];
+
+  for (const l1 of sentenceEnds) {
+    const l2 = "Next sentence starts on its own line.";
+    const res = autoWrapEditorLine(`${l1}\n${l2}`, 5);
+    assert.ok(res !== null, `Expected wrap for: ${l1}`);
+    const lines = res.value.split("\n");
+    assert.equal(lines.length, 3, `Sentence-ending overflow must not join next line: ${res.value}`);
+    assert.equal(lines[2], l2);
+  }
+});
+
+test("autoWrapEditorLine: does not join into blank or structural next lines", () => {
+  const overlong =
+    "This is a comment line that reaches right up to seventy-two columns here overflow";
+  const nonJoinableNextLines = [
+    "",
+    "> quoted line from original email",
+    "- bullet list item",
+    "* another bullet item",
+    "1. numbered list item",
+    "-- ",
+    "---",
+    "diff --git a/foo.c b/foo.c",
+    "```c",
+    "\tindented_code();",
+    "Signed-off-by: Kernel Developer <dev@kernel.org>",
+    "https://lore.kernel.org/all/example@kernel.org/",
+    "  indented differently",
+  ];
+
+  for (const nextLine of nonJoinableNextLines) {
+    const res = autoWrapEditorLine(`${overlong}\n${nextLine}`, 10);
+    assert.ok(res !== null);
+    const lines = res.value.split("\n");
+    assert.equal(
+      lines.length,
+      3,
+      `Overflow must not join into structural line ${JSON.stringify(nextLine)}: ${res.value}`
+    );
+    assert.equal(lines[1], "overflow");
+    assert.equal(lines[2], nextLine);
+  }
+});
+

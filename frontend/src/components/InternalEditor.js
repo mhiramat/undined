@@ -682,6 +682,25 @@ export function openInternalEditor({
   bodyTextarea.addEventListener("compositionend", () => {
     isComposing = false;
     history.record(bodyTextarea.value, bodyTextarea.selectionStart, bodyTextarea.selectionEnd, "input", true);
+    if (bodyTextarea.selectionStart === bodyTextarea.selectionEnd) {
+      const wrapped = autoWrapEditorLine(
+        bodyTextarea.value,
+        bodyTextarea.selectionStart,
+        DEFAULT_WRAP_COLUMNS
+      );
+      if (wrapped) {
+        bodyTextarea.value = wrapped.value;
+        bodyTextarea.setSelectionRange(wrapped.cursor, wrapped.cursor);
+        history.record(
+          bodyTextarea.value,
+          wrapped.cursor,
+          wrapped.cursor,
+          "wrap",
+          true
+        );
+      }
+    }
+    updateCursorPos();
     updateUndoRedoUI();
   });
 
@@ -1247,6 +1266,7 @@ export function buildReplyRecipients(msg, userEmail = "") {
   };
 }
 
+export const DEFAULT_WRAP_SOFT_COLUMNS = 72;
 export const DEFAULT_WRAP_COLUMNS = 75;
 
 function isWideCodePoint(cp) {
@@ -1450,56 +1470,105 @@ export function wrapReplyBodyComments(body, maxCols = DEFAULT_WRAP_COLUMNS) {
   return out.join("\n") + sigPart;
 }
 
-/**
- * Automatically wrap the current line around maxCols columns while typing in the editor.
- * Returns { value, cursor } if the line was wrapped, or null if no wrap was needed.
- */
-export function autoWrapEditorLine(value, cursorOffset, maxCols = DEFAULT_WRAP_COLUMNS) {
-  if (!value || typeof value !== "string" || cursorOffset == null) return null;
-  const limit = maxCols > 0 ? maxCols : DEFAULT_WRAP_COLUMNS;
+const SENTENCE_END_RE = /[.。?!？！]["'”’)\]}）」』]*$/;
+const LIST_ITEM_LINE_RE = /^(?:[-*+•]\s+|\d+[.)]\s+)/;
+const CJK_PUNCT_BREAK_CHARS = new Set([
+  "、",
+  "。",
+  "，",
+  "．",
+  "）",
+  "」",
+  "』",
+  "】",
+  "〕",
+  "］",
+  "！",
+  "？",
+]);
 
-  const lineStart = cursorOffset <= 0 ? 0 : value.lastIndexOf("\n", cursorOffset - 1) + 1;
-  const nextNl = value.indexOf("\n", cursorOffset);
-  const lineEnd = nextNl === -1 ? value.length : nextNl;
-  const line = value.slice(lineStart, lineEnd);
+function endsWithSentenceTerminator(str) {
+  const trimmed = typeof str === "string" ? str.trimEnd() : "";
+  return trimmed.length > 0 && SENTENCE_END_RE.test(trimmed);
+}
 
+function getLeadingSpaceIndent(line) {
+  let indentLen = 0;
+  while (indentLen < line.length && line[indentLen] === " ") {
+    indentLen++;
+  }
+  return {
+    indentLen,
+    indent: indentLen <= 8 ? line.slice(0, indentLen) : "",
+  };
+}
+
+function isEditorWrappableLine(line) {
   const trimmed = line.trim();
-  if (
+  return !(
     trimmed === "" ||
     trimmed.startsWith(">") ||
     trimmed.startsWith("```") ||
     line.startsWith("\t") ||
     line.startsWith("-- ") ||
     line === "--" ||
+    trimmed === "---" ||
+    trimmed.startsWith("--- ") ||
+    trimmed.startsWith("diff --git ") ||
     /^On .+ wrote:$/.test(trimmed) ||
     isNoWrapTagLine(trimmed) ||
-    isNoWrapUrlLine(trimmed) ||
-    visualWidth(line) <= limit
-  ) {
+    isNoWrapUrlLine(trimmed)
+  );
+}
+
+function isJoinableNextLine(nextLine, expectedIndent) {
+  if (typeof nextLine !== "string") return false;
+  const trimmed = nextLine.trim();
+  if (trimmed === "" || !isEditorWrappableLine(nextLine) || LIST_ITEM_LINE_RE.test(trimmed)) {
+    return false;
+  }
+  const { indentLen, indent } = getLeadingSpaceIndent(nextLine);
+  if (indentLen > 8 || indent !== expectedIndent) {
+    return false;
+  }
+  return true;
+}
+
+function needsSpaceBetween(left, right) {
+  if (!left || !right) return false;
+  const leftChars = Array.from(left);
+  const rightChars = Array.from(right);
+  const lastCh = leftChars[leftChars.length - 1];
+  const firstCh = rightChars[0];
+  if (/\s/.test(lastCh) || /\s/.test(firstCh)) {
+    return false;
+  }
+  if (isWideCodePoint(lastCh.codePointAt(0)) || isWideCodePoint(firstCh.codePointAt(0))) {
+    return false;
+  }
+  return true;
+}
+
+function splitOverlongEditorLine(line, softLimit, hardLimit) {
+  if (!isEditorWrappableLine(line) || visualWidth(line) <= hardLimit) {
     return null;
   }
 
-  let indentLen = 0;
-  while (indentLen < line.length && line[indentLen] === " ") {
-    indentLen++;
-  }
-  const indent = indentLen <= 8 ? line.slice(0, indentLen) : "";
+  const { indentLen, indent } = getLeadingSpaceIndent(line);
 
   let col = 0;
   let idx = 0;
   let lastSpaceIdx = -1;
   for (const ch of line) {
     const cw = charWidth(ch, col);
-    if (idx >= indentLen && ch === " " && col <= limit) {
+    if (idx >= indentLen && ch === " " && col <= hardLimit) {
       lastSpaceIdx = idx;
     }
     col += cw;
     idx += ch.length;
   }
 
-  const relCursor = cursorOffset - lineStart;
-
-  if (lastSpaceIdx !== -1) {
+  if (lastSpaceIdx !== -1 && lastSpaceIdx > indentLen) {
     let tokenStart = lastSpaceIdx + 1;
     while (tokenStart < line.length && line[tokenStart] === " ") {
       tokenStart++;
@@ -1510,19 +1579,24 @@ export function autoWrapEditorLine(value, cursorOffset, maxCols = DEFAULT_WRAP_C
 
     if (isUrlToken(crossingToken)) {
       if (nextSpaceIdx !== -1 && line.slice(nextSpaceIdx + 1).trim() !== "") {
-        const newLine =
-          line.slice(0, nextSpaceIdx) + "\n" + indent + line.slice(nextSpaceIdx + 1);
-        const newValue = value.slice(0, lineStart) + newLine + value.slice(lineEnd);
-        const newCursor = relCursor > nextSpaceIdx ? cursorOffset + indent.length : cursorOffset;
-        return { value: newValue, cursor: newCursor };
+        return {
+          head: line.slice(0, nextSpaceIdx),
+          tail: line.slice(nextSpaceIdx + 1),
+          indent,
+          splitAt: nextSpaceIdx,
+          consumedSpace: true,
+        };
       }
       return null;
     }
 
-    const newLine = line.slice(0, lastSpaceIdx) + "\n" + indent + line.slice(lastSpaceIdx + 1);
-    const newValue = value.slice(0, lineStart) + newLine + value.slice(lineEnd);
-    const newCursor = relCursor > lastSpaceIdx ? cursorOffset + indent.length : cursorOffset;
-    return { value: newValue, cursor: newCursor };
+    return {
+      head: line.slice(0, lastSpaceIdx),
+      tail: line.slice(lastSpaceIdx + 1),
+      indent,
+      splitAt: lastSpaceIdx,
+      consumedSpace: true,
+    };
   }
 
   const firstSpaceAfterIndent = line.indexOf(" ", indentLen);
@@ -1532,40 +1606,144 @@ export function autoWrapEditorLine(value, cursorOffset, maxCols = DEFAULT_WRAP_C
       : line.slice(indentLen, firstSpaceAfterIndent);
   if (isUrlToken(firstToken)) {
     if (firstSpaceAfterIndent !== -1 && line.slice(firstSpaceAfterIndent + 1).trim() !== "") {
-      const newLine =
-        line.slice(0, firstSpaceAfterIndent) +
-        "\n" +
-        indent +
-        line.slice(firstSpaceAfterIndent + 1);
-      const newValue = value.slice(0, lineStart) + newLine + value.slice(lineEnd);
-      const newCursor =
-        relCursor > firstSpaceAfterIndent ? cursorOffset + indent.length : cursorOffset;
-      return { value: newValue, cursor: newCursor };
+      return {
+        head: line.slice(0, firstSpaceAfterIndent),
+        tail: line.slice(firstSpaceAfterIndent + 1),
+        indent,
+        splitAt: firstSpaceAfterIndent,
+        consumedSpace: true,
+      };
     }
     return null;
   }
 
+  // Spaceless text (e.g. Japanese): prefer breaking after punctuation within [softLimit, hardLimit],
+  // otherwise break at softLimit (falling back to hardLimit if needed).
   col = 0;
   idx = 0;
-  let splitIdx = -1;
+  let punctSplitIdx = -1;
+  let softSplitIdx = -1;
+  let hardSplitIdx = -1;
   for (const ch of line) {
     const cw = charWidth(ch, col);
-    if (col + cw > limit && idx > indentLen) {
-      splitIdx = idx;
-      break;
+    const nextCol = col + cw;
+    const nextIdx = idx + ch.length;
+    if (idx > indentLen) {
+      if (softSplitIdx === -1 && nextCol > softLimit) {
+        softSplitIdx = idx;
+      }
+      if (hardSplitIdx === -1 && nextCol > hardLimit) {
+        hardSplitIdx = idx;
+      }
     }
-    col += cw;
-    idx += ch.length;
+    if (
+      nextIdx > indentLen &&
+      CJK_PUNCT_BREAK_CHARS.has(ch) &&
+      nextCol >= softLimit &&
+      nextCol <= hardLimit
+    ) {
+      punctSplitIdx = nextIdx;
+    }
+    col = nextCol;
+    idx = nextIdx;
   }
 
-  if (splitIdx === -1) {
+  const splitIdx =
+    punctSplitIdx !== -1
+      ? punctSplitIdx
+      : softSplitIdx !== -1
+        ? softSplitIdx
+        : hardSplitIdx;
+  if (splitIdx === -1 || splitIdx <= indentLen || splitIdx >= line.length) {
     return null;
   }
 
-  const newLine = line.slice(0, splitIdx) + "\n" + indent + line.slice(splitIdx);
-  const newValue = value.slice(0, lineStart) + newLine + value.slice(lineEnd);
-  const newCursor = relCursor >= splitIdx ? cursorOffset + 1 + indent.length : cursorOffset;
-  return { value: newValue, cursor: newCursor };
+  return {
+    head: line.slice(0, splitIdx),
+    tail: line.slice(splitIdx),
+    indent,
+    splitAt: splitIdx,
+    consumedSpace: false,
+  };
+}
+
+/**
+ * Automatically wrap the current line around 72-75 columns while typing in the editor,
+ * and cascade-reflow overflow into subsequent joinable paragraph lines when the wrapped
+ * line does not end with a sentence terminator.
+ * Returns { value, cursor } if the text was modified, or null if no wrap was needed.
+ */
+export function autoWrapEditorLine(
+  value,
+  cursorOffset,
+  maxCols = DEFAULT_WRAP_COLUMNS,
+  softCols = DEFAULT_WRAP_SOFT_COLUMNS
+) {
+  if (!value || typeof value !== "string" || cursorOffset == null) return null;
+  const hardLimit = maxCols > 0 ? maxCols : DEFAULT_WRAP_COLUMNS;
+  const softLimit = Math.min(softCols > 0 ? softCols : DEFAULT_WRAP_SOFT_COLUMNS, hardLimit);
+
+  const lineStart = cursorOffset <= 0 ? 0 : value.lastIndexOf("\n", cursorOffset - 1) + 1;
+  const tailLines = value.slice(lineStart).split("\n");
+
+  let cursorLineIdx = 0;
+  let cursorColIdx = cursorOffset - lineStart;
+  let changed = false;
+
+  const maxSteps = tailLines.length + 200;
+  for (let i = 0, steps = 0; i < tailLines.length && steps < maxSteps; steps++) {
+    const split = splitOverlongEditorLine(tailLines[i], softLimit, hardLimit);
+    if (!split) {
+      break;
+    }
+    changed = true;
+
+    const { head, tail, indent, splitAt, consumedSpace } = split;
+    tailLines[i] = head;
+
+    if (cursorLineIdx === i) {
+      if (consumedSpace) {
+        if (cursorColIdx > splitAt) {
+          cursorLineIdx = i + 1;
+          cursorColIdx = indent.length + (cursorColIdx - (splitAt + 1));
+        }
+      } else if (cursorColIdx >= splitAt) {
+        cursorLineIdx = i + 1;
+        cursorColIdx = indent.length + (cursorColIdx - splitAt);
+      }
+    }
+
+    const canJoin =
+      tail.trim() !== "" &&
+      !endsWithSentenceTerminator(tail) &&
+      i + 1 < tailLines.length &&
+      isJoinableNextLine(tailLines[i + 1], indent);
+
+    if (canJoin) {
+      const nextContent = tailLines[i + 1].slice(indent.length);
+      const sep = needsSpaceBetween(tail, nextContent) ? " " : "";
+      tailLines[i + 1] = indent + tail + sep + nextContent;
+    } else {
+      tailLines.splice(i + 1, 0, indent + tail);
+    }
+
+    i += 1;
+  }
+
+  if (!changed) {
+    return null;
+  }
+
+  let newCursor = lineStart;
+  for (let j = 0; j < cursorLineIdx; j++) {
+    newCursor += tailLines[j].length + 1;
+  }
+  newCursor += cursorColIdx;
+
+  return {
+    value: value.slice(0, lineStart) + tailLines.join("\n"),
+    cursor: newCursor,
+  };
 }
 
 /**
