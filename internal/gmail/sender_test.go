@@ -507,3 +507,72 @@ func TestSenderSendRawMessageVerifiedContextCancellation(t *testing.T) {
 		t.Fatalf("SendRawMessageVerifiedContext(cancelled) error = %v, want context.Canceled", err)
 	}
 }
+
+func TestSenderRejectsHeaderInjectionInMessageID(t *testing.T) {
+	t.Parallel()
+
+	sampleRaw := "From: Kernel Developer <dev@kernel.org>\r\n" +
+		"To: linux-kernel@vger.kernel.org\r\n" +
+		"Subject: [PATCH] injection guard\r\n" +
+		"Message-ID: <local-orig@kernel.org>\r\n\r\n" +
+		"Body\r\n"
+
+	for _, badID := range []string{
+		"<ok@mail.gmail.com>\r\nBcc: attacker@evil.com",
+		"ok@mail.gmail.com\nCc: attacker@evil.com",
+		"<bad\x00id@mail.gmail.com>",
+		"<bad id@mail.gmail.com>",
+		"<nested<id>@mail.gmail.com>",
+	} {
+		got := replaceRawMessageIDHeader(sampleRaw, badID)
+		if got != sampleRaw {
+			t.Errorf("replaceRawMessageIDHeader(%q) altered email:\n%s", badID, got)
+		}
+		if strings.Contains(got, "attacker@evil.com") || strings.ContainsRune(got, '\x00') {
+			t.Errorf("replaceRawMessageIDHeader(%q) injected forbidden payload", badID)
+		}
+	}
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("/users/me/messages/send", func(w http.ResponseWriter, r *http.Request) {
+		writeJSONResponse(t, w, http.StatusOK, map[string]any{
+			"id":       "gm-sent-inj",
+			"threadId": "gt-inj",
+		})
+	})
+	mux.HandleFunc("/users/me/messages/", func(w http.ResponseWriter, r *http.Request) {
+		writeJSONResponse(t, w, http.StatusOK, map[string]any{
+			"id": "gm-sent-inj",
+			"payload": map[string]any{
+				"headers": []map[string]string{
+					{"name": "Message-ID", "value": "<ok@mail.gmail.com>\r\nBcc: attacker@evil.com"},
+				},
+			},
+		})
+	})
+
+	_, db, _, _, _, sender := newSenderTestEnv(t, mux, nil)
+	verifiedID, err := sender.SendRawMessageVerified(sampleRaw, []string{"linux-kernel@vger.kernel.org"}, true)
+	if err != nil {
+		t.Fatalf("SendRawMessageVerified() error = %v", err)
+	}
+	if verifiedID != "<local-orig@kernel.org>" {
+		t.Fatalf("verifiedID = %q, want fallback <local-orig@kernel.org>", verifiedID)
+	}
+
+	sentFolder, err := db.GetFolderByName(constants.FolderSent)
+	if err != nil || sentFolder == nil {
+		t.Fatalf("GetFolderByName(Sent) = (%v, %v)", sentFolder, err)
+	}
+	msgs, err := db.ListMessages(&sentFolder.ID, 10, 0)
+	if err != nil || len(msgs) != 1 {
+		t.Fatalf("ListMessages(Sent) = (%d, %v), want 1", len(msgs), err)
+	}
+	sentBytes, err := os.ReadFile(msgs[0].FilePath)
+	if err != nil {
+		t.Fatalf("ReadFile(Sent) error = %v", err)
+	}
+	if strings.Contains(string(sentBytes), "attacker@evil.com") || !strings.Contains(string(sentBytes), "Message-ID: <local-orig@kernel.org>\r\n") {
+		t.Errorf("Sent file compromised or wrong Message-ID:\n%s", string(sentBytes))
+	}
+}

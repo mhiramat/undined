@@ -5,10 +5,12 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -19,6 +21,7 @@ import (
 	"undined-go/internal/constants"
 	"undined-go/internal/events"
 	"undined-go/internal/gmail"
+	"undined-go/internal/imap"
 	"undined-go/internal/security"
 	"undined-go/internal/service"
 	"undined-go/internal/storage/database"
@@ -704,5 +707,246 @@ func TestGmailAuthStartSanitizesCredentialErrorAndHonorsShutdownClose(t *testing
 	_ = resp2.Body.Close()
 	if resp2.StatusCode != http.StatusServiceUnavailable {
 		t.Fatalf("start after CancelGmailOAuth status = %d, want 503", resp2.StatusCode)
+	}
+}
+
+func TestGmailAuthNoStoreHeadersAndStatusDoesNotExecuteClientSecretCmd(t *testing.T) {
+	markerDir := t.TempDir()
+	marker := filepath.Join(markerDir, "cmd-executed.marker")
+
+	tmpDir := t.TempDir()
+	db, err := database.NewDatabase(filepath.Join(tmpDir, "test.db"))
+	if err != nil {
+		t.Fatalf("NewDatabase failed: %v", err)
+	}
+	defer db.Close()
+
+	store := maildir.NewMaildirStore(filepath.Join(tmpDir, "maildir"))
+	sec, err := security.NewSecurityManager("127.0.0.1", 8080, tmpDir)
+	if err != nil {
+		t.Fatalf("NewSecurityManager failed: %v", err)
+	}
+	cfg := config.NewDefaultConfig()
+	cfg.General.DataDir = tmpDir
+	cfg.Gmail.Enabled = true
+	cfg.Gmail.ClientID = "cid-no-cmd"
+	cfg.Gmail.ClientSecretCmd = "touch " + marker
+
+	srv := NewServerWithDeps(Dependencies{
+		Config:   cfg,
+		DB:       db,
+		Maildir:  store,
+		Security: sec,
+		Events:   events.NewHub(),
+	})
+	ts := httptest.NewServer(srv.Router())
+	defer ts.Close()
+
+	// 1. GET /api/auth/gmail/status must NOT execute client_secret_cmd and must include Cache-Control: no-store.
+	stReq, _ := http.NewRequest(http.MethodGet, ts.URL+"/api/auth/gmail/status", nil)
+	stReq.Header.Set("Authorization", "Bearer "+sec.Token)
+	stResp, err := ts.Client().Do(stReq)
+	if err != nil {
+		t.Fatalf("GET /api/auth/gmail/status failed: %v", err)
+	}
+	var statusSnap GmailAuthStatus
+	if err := json.NewDecoder(stResp.Body).Decode(&statusSnap); err != nil {
+		_ = stResp.Body.Close()
+		t.Fatalf("decode status failed: %v", err)
+	}
+	_ = stResp.Body.Close()
+
+	if cc := stResp.Header.Get("Cache-Control"); !strings.Contains(cc, "no-store") {
+		t.Errorf("/api/auth/gmail/status Cache-Control = %q, want no-store", cc)
+	}
+	if !statusSnap.HasCredentials || statusSnap.AuthState != "unauthenticated" {
+		t.Errorf("statusSnap = %+v, want HasCredentials=true AuthState=unauthenticated", statusSnap)
+	}
+	if _, err := os.Stat(marker); !os.IsNotExist(err) {
+		t.Fatalf("GET /api/auth/gmail/status executed client_secret_cmd! marker exists: %v", err)
+	}
+
+	// 2. /api/auth/gmail/start and /api/auth/gmail/logout also set Cache-Control: no-store.
+	srv.Config.Gmail.ClientSecretCmd = ""
+	srv.Config.Gmail.ClientSecret = "secret"
+	startReq, _ := http.NewRequest(http.MethodPost, ts.URL+"/api/auth/gmail/start", bytes.NewReader([]byte(`{}`)))
+	startReq.Header.Set("Authorization", "Bearer "+sec.Token)
+	startReq.Header.Set("Content-Type", "application/json")
+	startResp, err := ts.Client().Do(startReq)
+	if err != nil {
+		t.Fatalf("POST /api/auth/gmail/start failed: %v", err)
+	}
+	_ = startResp.Body.Close()
+	if cc := startResp.Header.Get("Cache-Control"); !strings.Contains(cc, "no-store") {
+		t.Errorf("/api/auth/gmail/start Cache-Control = %q, want no-store", cc)
+	}
+
+	logoutReq, _ := http.NewRequest(http.MethodPost, ts.URL+"/api/auth/gmail/logout", bytes.NewReader([]byte(`{"no_revoke":true}`)))
+	logoutReq.Header.Set("Authorization", "Bearer "+sec.Token)
+	logoutReq.Header.Set("Content-Type", "application/json")
+	logoutResp, err := ts.Client().Do(logoutReq)
+	if err != nil {
+		t.Fatalf("POST /api/auth/gmail/logout failed: %v", err)
+	}
+	_ = logoutResp.Body.Close()
+	if cc := logoutResp.Header.Get("Cache-Control"); !strings.Contains(cc, "no-store") {
+		t.Errorf("/api/auth/gmail/logout Cache-Control = %q, want no-store", cc)
+	}
+}
+
+func TestGmailAuthConcurrentStartAndShutdown(t *testing.T) {
+	srv, ts, authToken, _ := setupGmailAPITestServer(t, func(cfg *config.Config) {
+		cfg.Gmail.Enabled = true
+		cfg.Gmail.ClientID = "cid-race"
+		cfg.Gmail.ClientSecret = "csec-race"
+	}, nil)
+
+	var wg sync.WaitGroup
+	statuses := make(chan int, 8)
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			req, _ := http.NewRequest(http.MethodPost, ts.URL+"/api/auth/gmail/start", bytes.NewReader([]byte(`{}`)))
+			req.Header.Set("Authorization", "Bearer "+authToken)
+			req.Header.Set("Content-Type", "application/json")
+			resp, err := ts.Client().Do(req)
+			if err != nil {
+				statuses <- 0
+				return
+			}
+			_ = resp.Body.Close()
+			statuses <- resp.StatusCode
+		}()
+	}
+
+	time.Sleep(5 * time.Millisecond)
+	srv.CancelGmailOAuth()
+	wg.Wait()
+	close(statuses)
+
+	for code := range statuses {
+		if code != http.StatusOK && code != http.StatusServiceUnavailable {
+			t.Errorf("concurrent start during shutdown returned status %d, want 200 or 503", code)
+		}
+	}
+	if srv.isGmailOAuthActive() {
+		t.Errorf("isGmailOAuthActive() = true after CancelGmailOAuth(), want false")
+	}
+}
+
+func TestServerSyncerGmailFallbackAndSetIMAPPreservesCoordinator(t *testing.T) {
+	tmpDir := t.TempDir()
+	db, err := database.NewDatabase(filepath.Join(tmpDir, "test.db"))
+	if err != nil {
+		t.Fatalf("NewDatabase failed: %v", err)
+	}
+	defer db.Close()
+
+	store := maildir.NewMaildirStore(filepath.Join(tmpDir, "maildir"))
+	cfg := config.NewDefaultConfig()
+	cfg.General.DataDir = tmpDir
+	cfg.Gmail.Enabled = true
+	cfg.Gmail.ClientID = "cid"
+	cfg.Gmail.ClientSecret = "csec"
+	cfg.Gmail.SyncLabels = []string{"Gmail-INBOX=INBOX"}
+
+	var modifyCalls, trashCalls int
+	var callMu sync.Mutex
+	gmailAPISrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		callMu.Lock()
+		defer callMu.Unlock()
+		switch {
+		case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/modify"):
+			modifyCalls++
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{}`))
+		case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/trash"):
+			trashCalls++
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{}`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer gmailAPISrv.Close()
+
+	tokStore := gmail.NewTokenStore(tmpDir, "cid", "csec", gmail.Endpoints{}, gmailAPISrv.Client())
+	if err := tokStore.Save(&gmail.StoredToken{
+		AccessToken:  "test-token",
+		RefreshToken: "test-refresh",
+		Expiry:       time.Now().Add(time.Hour),
+	}); err != nil {
+		t.Fatalf("tokStore.Save() error = %v", err)
+	}
+	gmailClient := gmail.NewClient(tokStore, gmailAPISrv.Client())
+	gmailClient.SetBaseURL(gmailAPISrv.URL)
+	gmailPoller := gmail.NewPoller(cfg, store, db, gmailClient, nil)
+
+	// 1. NewServerWithDeps falls back to deps.Gmail when Syncer and IMAP are nil.
+	srvGmailOnly := NewServerWithDeps(Dependencies{
+		Config:  cfg,
+		DB:      db,
+		Maildir: store,
+		Gmail:   gmailPoller,
+	})
+	if srvGmailOnly.syncer() != gmailPoller || srvGmailOnly.Syncer != gmailPoller {
+		t.Fatalf("NewServerWithDeps Gmail fallback syncer = %v, want %v", srvGmailOnly.syncer(), gmailPoller)
+	}
+
+	// 2. SetIMAP preserves MultiProviderCoordinator as Syncer and MessageService's IMAPSyncer/Hydrator/Trasher.
+	coord := service.NewMultiProviderCoordinator(cfg, db, nil, gmailPoller)
+	msgSvc := service.NewMessageService(cfg, db, store, nil, coord, service.NoOpEventPublisher{})
+	srvCoord := NewServerWithDeps(Dependencies{
+		Config:   cfg,
+		DB:       db,
+		Maildir:  store,
+		Gmail:    gmailPoller,
+		Syncer:   coord,
+		Messages: msgSvc,
+	})
+
+	newIMAP := imap.NewPoller(cfg, store, db)
+	srvCoord.SetIMAP(newIMAP)
+
+	if srvCoord.Syncer != coord {
+		t.Fatalf("SetIMAP overwrote coordinator Syncer: got %T, want *service.MultiProviderCoordinator", srvCoord.Syncer)
+	}
+
+	// Verify MessageService still delegates Gmail flag updates and trash through the coordinator (not LiveIMAPSyncer).
+	gmailFolder, err := db.GetOrCreateProviderFolder("Gmail-INBOX", constants.SyncProviderGmail, true)
+	if err != nil {
+		t.Fatalf("GetOrCreateProviderFolder() error = %v", err)
+	}
+	msgID, err := db.UpsertMessage(database.MessageRecord{
+		MessageID:  "coord-preserve@kernel.org",
+		FolderID:   gmailFolder.ID,
+		GmailMsgID: "gm-coord-1",
+		IsRead:     false,
+	})
+	if err != nil {
+		t.Fatalf("UpsertMessage() error = %v", err)
+	}
+	if _, err := msgSvc.SetRead(fmt.Sprintf("%d", msgID), true); err != nil {
+		t.Fatalf("msgSvc.SetRead() error = %v", err)
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		callMu.Lock()
+		mc := modifyCalls
+		callMu.Unlock()
+		if mc >= 1 {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if _, err := msgSvc.DeleteMessage(fmt.Sprintf("%d", msgID)); err != nil {
+		t.Fatalf("msgSvc.DeleteMessage() error = %v", err)
+	}
+	callMu.Lock()
+	mc, tc := modifyCalls, trashCalls
+	callMu.Unlock()
+	if mc < 1 || tc < 1 {
+		t.Errorf("coordinator calls after SetIMAP: modifyCalls=%d trashCalls=%d, want >=1 each", mc, tc)
 	}
 }

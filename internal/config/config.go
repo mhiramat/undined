@@ -3,14 +3,17 @@ package config
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"log"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
+	"syscall"
 
 	"github.com/pelletier/go-toml/v2"
 
@@ -101,19 +104,22 @@ func (c *Config) UserIdentity() UserIdentity {
 }
 
 // EffectiveSenderEmail returns the configured outbound sender email address,
-// preferring [smtp].from_email and falling back to [gmail].email only when
-// Gmail is enabled for sending (enabled && use_for_send).
+// preferring custom [smtp].from_email and falling back to [gmail].email when
+// Gmail is enabled for sending (enabled && use_for_send) and [smtp].from_email
+// is either empty or still set to the placeholder default.
 func (c *Config) EffectiveSenderEmail() string {
 	if c == nil {
 		return ""
 	}
-	if fromEmail := strings.TrimSpace(c.SMTP.FromEmail); fromEmail != "" {
-		return fromEmail
-	}
+	fromEmail := strings.TrimSpace(c.SMTP.FromEmail)
 	if c.Gmail.Enabled && c.Gmail.UseForSend {
-		return strings.TrimSpace(c.Gmail.Email)
+		if gmailEmail := strings.TrimSpace(c.Gmail.Email); gmailEmail != "" {
+			if fromEmail == "" || strings.EqualFold(fromEmail, constants.DefaultFromEmail) {
+				return gmailEmail
+			}
+		}
 	}
-	return ""
+	return fromEmail
 }
 
 // GeneralConfig holds server, storage, and editor settings.
@@ -282,6 +288,39 @@ func ParseGmailSyncLabels(entries []string) ([]GmailLabelMapping, error) {
 	return mappings, nil
 }
 
+// HasClientCredentialsConfigured reports whether OAuth client credentials are configured
+// without executing external client_secret_cmd subprocesses.
+func (g *GmailConfig) HasClientCredentialsConfigured() bool {
+	if g == nil {
+		return false
+	}
+	if strings.TrimSpace(g.ClientID) != "" {
+		return strings.TrimSpace(g.ClientSecret) != "" || strings.TrimSpace(g.ClientSecretCmd) != ""
+	}
+	credsPath := strings.TrimSpace(g.CredentialsFile)
+	if credsPath == "" {
+		return false
+	}
+	expanded := ExpandPath(credsPath)
+	linfo, err := os.Lstat(expanded)
+	if err != nil || linfo.Mode()&os.ModeSymlink != 0 || !linfo.Mode().IsRegular() {
+		return false
+	}
+	f, err := os.OpenFile(expanded, os.O_RDONLY|syscall.O_NOFOLLOW, 0)
+	if err != nil {
+		return false
+	}
+	defer func() {
+		// Read-only stat probe; close errors do not affect the metadata check.
+		_ = f.Close()
+	}()
+	finfo, err := f.Stat()
+	if err != nil || !finfo.Mode().IsRegular() || finfo.Size() > maxGmailCredentialsFileBytes {
+		return false
+	}
+	return true
+}
+
 // ResolveClientCredentials resolves the OAuth client ID and secret from inline settings,
 // client_secret_cmd, or the Google Cloud OAuth credentials JSON file.
 func (g *GmailConfig) ResolveClientCredentials() (clientID, clientSecret string, err error) {
@@ -320,14 +359,31 @@ func (g *GmailConfig) ResolveClientCredentials() (clientID, clientSecret string,
 		return "", "", fmt.Errorf("gmail credentials file %s must be a regular file", display)
 	}
 
-	f, err := os.Open(expanded)
+	f, err := os.OpenFile(expanded, os.O_RDONLY|syscall.O_NOFOLLOW, 0)
 	if err != nil {
+		if errors.Is(err, syscall.ELOOP) {
+			return "", "", fmt.Errorf("gmail credentials file %s must not be a symlink", display)
+		}
 		return "", "", fmt.Errorf("failed to open gmail credentials file %s: %w", display, err)
 	}
 	defer func() {
 		// Read-only file; close errors do not affect already-read bytes.
 		_ = f.Close()
 	}()
+
+	finfo, err := f.Stat()
+	if err != nil {
+		return "", "", fmt.Errorf("failed to stat opened gmail credentials file %s: %w", display, err)
+	}
+	if !finfo.Mode().IsRegular() {
+		return "", "", fmt.Errorf("gmail credentials file %s must be a regular file", display)
+	}
+	if finfo.Size() > maxGmailCredentialsFileBytes {
+		return "", "", fmt.Errorf("gmail credentials file %s exceeds 1 MiB limit", display)
+	}
+	if perm := finfo.Mode().Perm(); perm&0077 != 0 {
+		log.Printf("Warning: gmail credentials file %s has permissive permissions %04o (recommend 0600)", display, perm)
+	}
 
 	data, err := io.ReadAll(io.LimitReader(f, maxGmailCredentialsFileBytes+1))
 	if err != nil {

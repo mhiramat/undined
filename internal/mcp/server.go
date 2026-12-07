@@ -21,30 +21,32 @@ import (
 
 // Dependencies groups pre-initialized components injected into the MCP server.
 type Dependencies struct {
-	Config    *config.Config
-	Maildir   *maildir.MaildirStore
-	DB        *database.Database
-	B4        *b4.B4Runner
-	Patchwork *patchwork.Client
-	Events    *events.Hub
-	Comments  *service.CommentService
-	Messages  *service.MessageService
-	Drafts    *service.DraftService
-	Series    *series.Manager
+	Config     *config.Config
+	ConfigPath string
+	Maildir    *maildir.MaildirStore
+	DB         *database.Database
+	B4         *b4.B4Runner
+	Patchwork  *patchwork.Client
+	Events     *events.Hub
+	Comments   *service.CommentService
+	Messages   *service.MessageService
+	Drafts     *service.DraftService
+	Series     *series.Manager
 }
 
 // Server implements the MCP server for UndineD.
 type Server struct {
-	Config    *config.Config
-	Maildir   *maildir.MaildirStore
-	DB        *database.Database
-	B4        *b4.B4Runner
-	Patchwork *patchwork.Client
-	Events    *events.Hub
-	Comments  *service.CommentService
-	Messages  *service.MessageService
-	Drafts    *service.DraftService
-	Series    *series.Manager
+	Config     *config.Config
+	ConfigPath string
+	Maildir    *maildir.MaildirStore
+	DB         *database.Database
+	B4         *b4.B4Runner
+	Patchwork  *patchwork.Client
+	Events     *events.Hub
+	Comments   *service.CommentService
+	Messages   *service.MessageService
+	Drafts     *service.DraftService
+	Series     *series.Manager
 
 	logMu     sync.Mutex
 	logWriter io.Writer
@@ -53,16 +55,17 @@ type Server struct {
 // NewServerWithDeps creates a new MCP Server with explicitly injected dependencies.
 func NewServerWithDeps(deps Dependencies) *Server {
 	return &Server{
-		Config:    deps.Config,
-		Maildir:   deps.Maildir,
-		DB:        deps.DB,
-		B4:        deps.B4,
-		Patchwork: deps.Patchwork,
-		Events:    deps.Events,
-		Comments:  deps.Comments,
-		Messages:  deps.Messages,
-		Drafts:    deps.Drafts,
-		Series:    deps.Series,
+		Config:     deps.Config,
+		ConfigPath: deps.ConfigPath,
+		Maildir:    deps.Maildir,
+		DB:         deps.DB,
+		B4:         deps.B4,
+		Patchwork:  deps.Patchwork,
+		Events:     deps.Events,
+		Comments:   deps.Comments,
+		Messages:   deps.Messages,
+		Drafts:     deps.Drafts,
+		Series:     deps.Series,
 	}
 }
 

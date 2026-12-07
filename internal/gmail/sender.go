@@ -122,6 +122,9 @@ func (s *Sender) SendRawMessageVerifiedContext(ctx context.Context, rawEmail str
 		} else if meta != nil {
 			for _, hdr := range meta.Payload.Headers {
 				if strings.EqualFold(strings.TrimSpace(hdr.Name), "Message-ID") {
+					if strings.ContainsAny(hdr.Value, "\r\n\x00") {
+						continue
+					}
 					if clean := mailid.CleanMsgID(hdr.Value); clean != "" {
 						deliveredClean = clean
 						verifiedMsgID = "<" + clean + ">"
@@ -367,6 +370,15 @@ func extractThreadingAndMessageIDHeaders(crlfEmail string) (inReplyTo, reference
 }
 
 func replaceRawMessageIDHeader(crlfEmail, canonicalMsgID string) string {
+	if strings.ContainsAny(canonicalMsgID, "\r\n\x00") {
+		return crlfEmail
+	}
+	clean := mailid.CleanMsgID(canonicalMsgID)
+	if clean == "" {
+		return crlfEmail
+	}
+	canonicalMsgID = "<" + clean + ">"
+
 	sepIdx := strings.Index(crlfEmail, "\r\n\r\n")
 	if sepIdx == -1 {
 		return crlfEmail

@@ -1494,3 +1494,503 @@ func TestPollerStartTriggerImmediateAndFlagSyncers(t *testing.T) {
 		t.Errorf("modifyCalls[2] = %+v, want add Label_Red", modifyCalls[2])
 	}
 }
+
+func TestPollerHistoryExpired404ReconcileOver100Messages(t *testing.T) {
+	t.Parallel()
+
+	const totalMsgs = 125
+	refs := make([]MessageRef, 0, totalMsgs)
+	msgMap := make(map[string]MessageResource, totalMsgs)
+	for i := 1; i <= totalMsgs; i++ {
+		gid := fmt.Sprintf("gm-rec-%03d", i)
+		tid := fmt.Sprintf("gt-rec-%03d", i)
+		refs = append(refs, MessageRef{ID: gid, ThreadID: tid})
+		msgMap[gid] = MessageResource{
+			ID:       gid,
+			ThreadID: tid,
+			LabelIDs: []string{"INBOX"},
+			Payload: MessagePayload{Headers: []MessageHeader{
+				{Name: "Message-ID", Value: fmt.Sprintf("<rec-%03d@kernel.org>", i)},
+				{Name: "Subject", Value: fmt.Sprintf("[PATCH] recovered %d", i)},
+				{Name: "From", Value: "Kernel Developer <dev@kernel.org>"},
+				{Name: "Date", Value: "Wed, 4 Jan 2026 09:00:00 +0000"},
+			}},
+		}
+	}
+
+	env := newPollerTestEnv(t, []string{"Gmail-INBOX=INBOX"}, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.URL.Path == "/users/me/labels":
+			writeJSONResponse(t, w, http.StatusOK, map[string]any{
+				"labels": []Label{{ID: "INBOX", Name: "INBOX", Type: "system"}},
+			})
+		case r.URL.Path == "/users/me/history":
+			writeJSONResponse(t, w, http.StatusNotFound, map[string]any{
+				"error": map[string]any{"code": 404, "message": "Requested entity was not found."},
+			})
+		case r.URL.Path == "/users/me/profile":
+			writeJSONResponse(t, w, http.StatusOK, Profile{EmailAddress: "dev@example.com", HistoryID: "99999"})
+		case r.URL.Path == "/users/me/messages":
+			writeJSONResponse(t, w, http.StatusOK, ListMessagesResponse{Messages: refs})
+		case strings.HasPrefix(r.URL.Path, "/users/me/messages/"):
+			gid := strings.TrimPrefix(r.URL.Path, "/users/me/messages/")
+			m, ok := msgMap[gid]
+			if !ok {
+				w.WriteHeader(http.StatusNotFound)
+				return
+			}
+			writeJSONResponse(t, w, http.StatusOK, m)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}), nil)
+
+	folder, err := env.db.GetOrCreateProviderFolder("Gmail-INBOX", constants.SyncProviderGmail, true)
+	if err != nil {
+		t.Fatalf("GetOrCreateProviderFolder() error = %v", err)
+	}
+	if err := env.db.UpdateFolderGmailMeta(folder.ID, "INBOX", "10"); err != nil {
+		t.Fatalf("UpdateFolderGmailMeta() error = %v", err)
+	}
+
+	if err := env.poller.PollOnce(); err != nil {
+		t.Fatalf("PollOnce(404 >100 msgs) error = %v", err)
+	}
+
+	gotIDs, err := env.db.GetFolderGmailMsgIDs(folder.ID)
+	if err != nil {
+		t.Fatalf("GetFolderGmailMsgIDs() error = %v", err)
+	}
+	if len(gotIDs) != totalMsgs {
+		t.Fatalf("GetFolderGmailMsgIDs() count = %d, want %d", len(gotIDs), totalMsgs)
+	}
+	updatedFolder, err := env.db.GetFolderByID(folder.ID)
+	if err != nil {
+		t.Fatalf("GetFolderByID() error = %v", err)
+	}
+	if updatedFolder.GmailHistoryID != "99999" {
+		t.Errorf("GmailHistoryID = %q, want 99999", updatedFolder.GmailHistoryID)
+	}
+}
+
+func TestPollerConcurrentSyncFullFolderAndPollOnceUnderRace(t *testing.T) {
+	t.Parallel()
+
+	pollEntered := make(chan struct{}, 1)
+	releasePoll := make(chan struct{})
+	var blockHistory atomic.Bool
+	blockHistory.Store(true)
+
+	var inFlight atomic.Int32
+	var maxConcurrent atomic.Int32
+
+	recordEnter := func() {
+		cur := inFlight.Add(1)
+		for {
+			prev := maxConcurrent.Load()
+			if cur <= prev || maxConcurrent.CompareAndSwap(prev, cur) {
+				break
+			}
+		}
+	}
+
+	env := newPollerTestEnv(t, []string{"Gmail-INBOX=INBOX"}, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.URL.Path == "/users/me/labels":
+			writeJSONResponse(t, w, http.StatusOK, map[string]any{
+				"labels": []Label{{ID: "INBOX", Name: "INBOX", Type: "system"}},
+			})
+		case r.URL.Path == "/users/me/history":
+			recordEnter()
+			defer inFlight.Add(-1)
+			if blockHistory.Load() {
+				select {
+				case pollEntered <- struct{}{}:
+				default:
+				}
+				select {
+				case <-releasePoll:
+				case <-r.Context().Done():
+					return
+				}
+			}
+			writeJSONResponse(t, w, http.StatusOK, ListHistoryResponse{HistoryID: "200"})
+		case r.URL.Path == "/users/me/profile":
+			recordEnter()
+			defer inFlight.Add(-1)
+			writeJSONResponse(t, w, http.StatusOK, Profile{EmailAddress: "dev@example.com", HistoryID: "200"})
+		case r.URL.Path == "/users/me/messages":
+			writeJSONResponse(t, w, http.StatusOK, ListMessagesResponse{Messages: []MessageRef{}})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}), nil)
+
+	folder, err := env.db.GetOrCreateProviderFolder("Gmail-INBOX", constants.SyncProviderGmail, true)
+	if err != nil {
+		t.Fatalf("GetOrCreateProviderFolder() error = %v", err)
+	}
+	if err := env.db.UpdateFolderGmailMeta(folder.ID, "INBOX", "100"); err != nil {
+		t.Fatalf("UpdateFolderGmailMeta() error = %v", err)
+	}
+
+	// Start slow PollOnce holding the poll slot.
+	pollDone := make(chan error, 1)
+	go func() {
+		pollDone <- env.poller.PollOnce()
+	}()
+	select {
+	case <-pollEntered:
+	case <-time.After(2 * time.Second):
+		close(releasePoll)
+		t.Fatal("timed out waiting for PollOnce to enter history")
+	}
+
+	// Start SyncFullFolder while PollOnce holds the slot -> must queue, and CancelFolderSync must unblock it immediately.
+	syncDone := make(chan error, 1)
+	go func() {
+		_, sErr := env.poller.SyncFullFolder(folder.ID, folder.Name)
+		syncDone <- sErr
+	}()
+
+	deadline := time.Now().Add(2 * time.Second)
+	for !env.poller.IsFolderSyncing(folder.ID) && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if !env.poller.IsFolderSyncing(folder.ID) {
+		close(releasePoll)
+		t.Fatal("SyncFullFolder did not register syncing state before acquiring poll slot")
+	}
+	if !env.poller.CancelFolderSync(folder.ID) {
+		close(releasePoll)
+		t.Fatal("CancelFolderSync() = false while queued, want true")
+	}
+	select {
+	case sErr := <-syncDone:
+		if sErr != nil {
+			close(releasePoll)
+			t.Fatalf("queued cancelled SyncFullFolder error = %v, want nil", sErr)
+		}
+	case <-time.After(2 * time.Second):
+		close(releasePoll)
+		t.Fatal("CancelFolderSync deadlocked waiting on slow PollOnce")
+	}
+	if st := env.poller.GetSyncStatus(folder.ID); st.Status != "cancelled" {
+		close(releasePoll)
+		t.Fatalf("GetSyncStatus(queued cancelled) = %+v, want status=cancelled", st)
+	}
+
+	// Release PollOnce and run concurrent PollOnce + SyncFullFolder to verify mutual exclusion.
+	blockHistory.Store(false)
+	close(releasePoll)
+	if pErr := <-pollDone; pErr != nil {
+		t.Fatalf("PollOnce() error = %v", pErr)
+	}
+
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		if err := env.poller.PollOnce(); err != nil {
+			t.Errorf("concurrent PollOnce() error = %v", err)
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		if _, err := env.poller.SyncFullFolder(folder.ID, folder.Name); err != nil {
+			t.Errorf("concurrent SyncFullFolder() error = %v", err)
+		}
+	}()
+	wg.Wait()
+
+	if maxConcurrent.Load() > 1 {
+		t.Errorf("maxConcurrent poll/sync operations = %d, want <= 1", maxConcurrent.Load())
+	}
+}
+
+func TestPollerProcessTagSyncQueuePaginationAndTransientErrors(t *testing.T) {
+	t.Parallel()
+
+	t.Run("transient_failures_single_attempt_and_continues_past_100", func(t *testing.T) {
+		t.Parallel()
+
+		var modifyMu sync.Mutex
+		modifiedIDs := make(map[string]int)
+
+		env := newPollerTestEnv(t, []string{"Gmail-INBOX=INBOX"}, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch {
+			case r.Method == http.MethodGet && r.URL.Path == "/users/me/labels":
+				writeJSONResponse(t, w, http.StatusOK, map[string]any{
+					"labels": []Label{
+						{ID: "INBOX", Name: "INBOX", Type: "system"},
+						{ID: "Label_Red", Name: "undine/Red", Type: "user"},
+					},
+				})
+			case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/modify"):
+				id := strings.TrimSuffix(strings.TrimPrefix(r.URL.Path, "/users/me/messages/"), "/modify")
+				modifyMu.Lock()
+				modifiedIDs[id]++
+				modifyMu.Unlock()
+				if strings.HasPrefix(id, "gm-fail-") {
+					writeJSONResponse(t, w, http.StatusInternalServerError, map[string]any{"error": map[string]any{"code": 500}})
+					return
+				}
+				writeJSONResponse(t, w, http.StatusOK, map[string]any{})
+			default:
+				w.WriteHeader(http.StatusNotFound)
+			}
+		}), nil)
+
+		folder, err := env.db.GetOrCreateProviderFolder("Gmail-INBOX", constants.SyncProviderGmail, true)
+		if err != nil {
+			t.Fatalf("GetOrCreateProviderFolder() error = %v", err)
+		}
+
+		const failCount = 105
+		const okCount = 20
+		for i := 1; i <= failCount; i++ {
+			gid := fmt.Sprintf("gm-fail-%03d", i)
+			mid, err := env.db.UpsertMessage(database.MessageRecord{
+				MessageID:  fmt.Sprintf("fail-%03d@kernel.org", i),
+				FolderID:   folder.ID,
+				GmailMsgID: gid,
+			})
+			if err != nil {
+				t.Fatalf("UpsertMessage(%s) error = %v", gid, err)
+			}
+			if err := env.db.EnqueueGmailTagSync(mid, folder.ID, folder.Name, gid, []string{"$cl_1"}, nil); err != nil {
+				t.Fatalf("EnqueueGmailTagSync(%s) error = %v", gid, err)
+			}
+		}
+		for i := 1; i <= okCount; i++ {
+			gid := fmt.Sprintf("gm-ok-%03d", i)
+			mid, err := env.db.UpsertMessage(database.MessageRecord{
+				MessageID:  fmt.Sprintf("ok-%03d@kernel.org", i),
+				FolderID:   folder.ID,
+				GmailMsgID: gid,
+			})
+			if err != nil {
+				t.Fatalf("UpsertMessage(%s) error = %v", gid, err)
+			}
+			if err := env.db.EnqueueGmailTagSync(mid, folder.ID, folder.Name, gid, []string{"$cl_1"}, nil); err != nil {
+				t.Fatalf("EnqueueGmailTagSync(%s) error = %v", gid, err)
+			}
+		}
+
+		synced, err := env.poller.ProcessTagSyncQueue()
+		if err != nil {
+			t.Fatalf("ProcessTagSyncQueue() error = %v", err)
+		}
+		if synced != okCount {
+			t.Fatalf("ProcessTagSyncQueue() synced = %d, want %d", synced, okCount)
+		}
+
+		pending, err := env.db.ListPendingGmailSyncQueueAfter(0, 200)
+		if err != nil {
+			t.Fatalf("ListPendingGmailSyncQueueAfter() error = %v", err)
+		}
+		if len(pending) != failCount {
+			t.Fatalf("remaining pending = %d, want %d", len(pending), failCount)
+		}
+		for _, item := range pending {
+			if item.Attempts != 1 {
+				t.Fatalf("item %s attempts = %d, want 1 (must not re-attempt in same cycle)", item.GmailMsgID, item.Attempts)
+			}
+		}
+		modifyMu.Lock()
+		for i := 1; i <= failCount; i++ {
+			gid := fmt.Sprintf("gm-fail-%03d", i)
+			if modifiedIDs[gid] != 1 {
+				t.Errorf("modify calls for %s = %d, want 1", gid, modifiedIDs[gid])
+			}
+		}
+		modifyMu.Unlock()
+	})
+
+	t.Run("continues_past_100_noop_rows", func(t *testing.T) {
+		t.Parallel()
+
+		env := newPollerTestEnv(t, []string{"Gmail-INBOX=INBOX"}, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch {
+			case r.Method == http.MethodGet && r.URL.Path == "/users/me/labels":
+				writeJSONResponse(t, w, http.StatusOK, map[string]any{
+					"labels": []Label{
+						{ID: "INBOX", Name: "INBOX", Type: "system"},
+						{ID: "Label_Red", Name: "undine/Red", Type: "user"},
+					},
+				})
+			case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/modify"):
+				writeJSONResponse(t, w, http.StatusOK, map[string]any{})
+			default:
+				w.WriteHeader(http.StatusNotFound)
+			}
+		}), nil)
+
+		folder, err := env.db.GetOrCreateProviderFolder("Gmail-INBOX", constants.SyncProviderGmail, true)
+		if err != nil {
+			t.Fatalf("GetOrCreateProviderFolder() error = %v", err)
+		}
+
+		noopMsgID, err := env.db.UpsertMessage(database.MessageRecord{
+			MessageID:  "noop-seed@kernel.org",
+			FolderID:   folder.ID,
+			GmailMsgID: "gm-noop-seed",
+		})
+		if err != nil {
+			t.Fatalf("UpsertMessage(noop-seed) error = %v", err)
+		}
+
+		const noopCount = 110
+		for i := 1; i <= noopCount; i++ {
+			if _, err := env.db.DB.Exec(`
+				INSERT INTO imap_sync_queue (
+					email_id, folder_id, folder_name, imap_uid, gmail_msg_id,
+					add_tags, remove_tags, status, attempts, last_error, created_at, updated_at
+				) VALUES (?, ?, ?, 0, ?, '', '', 'pending', 0, '', 1, 1);
+			`, noopMsgID, folder.ID, folder.Name, fmt.Sprintf("gm-noop-%03d", i)); err != nil {
+				t.Fatalf("insert noop row %d error = %v", i, err)
+			}
+		}
+
+		const realCount = 5
+		for i := 1; i <= realCount; i++ {
+			gid := fmt.Sprintf("gm-real-%03d", i)
+			mid, err := env.db.UpsertMessage(database.MessageRecord{
+				MessageID:  fmt.Sprintf("real-%03d@kernel.org", i),
+				FolderID:   folder.ID,
+				GmailMsgID: gid,
+			})
+			if err != nil {
+				t.Fatalf("UpsertMessage(%s) error = %v", gid, err)
+			}
+			if err := env.db.EnqueueGmailTagSync(mid, folder.ID, folder.Name, gid, []string{"$cl_1"}, nil); err != nil {
+				t.Fatalf("EnqueueGmailTagSync(%s) error = %v", gid, err)
+			}
+		}
+
+		synced, err := env.poller.ProcessTagSyncQueue()
+		if err != nil {
+			t.Fatalf("ProcessTagSyncQueue() error = %v", err)
+		}
+		if synced != realCount {
+			t.Fatalf("ProcessTagSyncQueue() synced = %d, want %d", synced, realCount)
+		}
+		cnt, err := env.db.CountPendingGmailSyncQueue()
+		if err != nil || cnt != 0 {
+			t.Fatalf("CountPendingGmailSyncQueue() = (%d, %v), want (0, nil)", cnt, err)
+		}
+	})
+}
+
+func TestPollerLabelsRemovedTagAndMailboxSimultaneous(t *testing.T) {
+	t.Parallel()
+
+	env := newPollerTestEnv(t, []string{"Gmail-INBOX=INBOX"}, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.URL.Path == "/users/me/labels":
+			writeJSONResponse(t, w, http.StatusOK, map[string]any{
+				"labels": []Label{
+					{ID: "INBOX", Name: "INBOX", Type: "system"},
+					{ID: "Label_Red", Name: "undine/Red", Type: "user"},
+				},
+			})
+		case r.URL.Path == "/users/me/history":
+			writeJSONResponse(t, w, http.StatusOK, ListHistoryResponse{
+				HistoryID: "600",
+				History: []HistoryRecord{
+					{
+						ID: "550",
+						LabelsRemoved: []HistoryLabelEvent{
+							{
+								Message:  MessageResource{ID: "gm-arch-1", ThreadID: "gt-arch-1"},
+								LabelIDs: []string{"INBOX", "Label_Red"},
+							},
+						},
+					},
+				},
+			})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}), nil)
+
+	inbox, err := env.db.GetOrCreateProviderFolder("Gmail-INBOX", constants.SyncProviderGmail, true)
+	if err != nil {
+		t.Fatalf("GetOrCreateProviderFolder() error = %v", err)
+	}
+	if err := env.db.UpdateFolderGmailMeta(inbox.ID, "INBOX", "500"); err != nil {
+		t.Fatalf("UpdateFolderGmailMeta() error = %v", err)
+	}
+
+	ms := mailstore.New(env.db, env.md)
+	if _, err := ms.InsertGmailHeaderSummary(inbox.ID, "gm-arch-1", "gt-arch-1",
+		[]byte("Message-ID: <arch-tag@kernel.org>\r\nSubject: [PATCH] arch\r\n\r\n"),
+		true, `\Seen $cl_1`,
+	); err != nil {
+		t.Fatalf("InsertGmailHeaderSummary() error = %v", err)
+	}
+
+	todoID, _, err := ms.StoreAndIndex(constants.FolderTODO, false,
+		[]byte("From: Dev <dev@kernel.org>\r\nSubject: [PATCH] arch\r\nMessage-ID: <arch-tag@kernel.org>\r\n\r\nBody\r\n"),
+		constants.FlagSeen,
+	)
+	if err != nil {
+		t.Fatalf("StoreAndIndex(TODO) error = %v", err)
+	}
+	if err := env.db.SetMessageFlags(todoID, `S $cl_1`); err != nil {
+		t.Fatalf("SetMessageFlags(TODO) error = %v", err)
+	}
+
+	if err := env.poller.PollOnce(); err != nil {
+		t.Fatalf("PollOnce() error = %v", err)
+	}
+
+	if _, err := env.db.GetMessageByFolderAndMsgID(inbox.ID, "arch-tag@kernel.org"); err == nil {
+		t.Errorf("Gmail-INBOX copy still exists after INBOX label removal")
+	}
+	todoAfter, err := env.db.GetMessageByID(todoID)
+	if err != nil {
+		t.Fatalf("GetMessageByID(TODO) error = %v", err)
+	}
+	if strings.Contains(todoAfter.Flags, "$cl_1") {
+		t.Errorf("TODO copy flags = %q, want $cl_1 stripped when INBOX+Label_Red removed simultaneously", todoAfter.Flags)
+	}
+}
+
+func TestPollerRejectsCyclicPaginationTokens(t *testing.T) {
+	t.Parallel()
+
+	env := newPollerTestEnv(t, []string{"Gmail-INBOX=INBOX"}, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.URL.Path == "/users/me/labels":
+			writeJSONResponse(t, w, http.StatusOK, map[string]any{
+				"labels": []Label{{ID: "INBOX", Name: "INBOX", Type: "system"}},
+			})
+		case r.URL.Path == "/users/me/history":
+			writeJSONResponse(t, w, http.StatusOK, ListHistoryResponse{
+				NextPageToken: "loop-token",
+				HistoryID:     "500",
+			})
+		case r.URL.Path == "/users/me/profile":
+			writeJSONResponse(t, w, http.StatusOK, Profile{EmailAddress: "dev@example.com", HistoryID: "500"})
+		case r.URL.Path == "/users/me/messages":
+			writeJSONResponse(t, w, http.StatusOK, ListMessagesResponse{
+				Messages:      []MessageRef{{ID: "gm-1", ThreadID: "gt-1"}},
+				NextPageToken: "loop-msg-token",
+			})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}), nil)
+
+	ctx := context.Background()
+	if _, _, err := env.poller.fetchAllHistory(ctx, "100"); err == nil || !strings.Contains(err.Error(), "repeated pageToken") {
+		t.Errorf("fetchAllHistory(cyclic) error = %v, want repeated pageToken error", err)
+	}
+	if _, _, err := env.poller.listAllLabelMessageIDs(ctx, "INBOX", nil); err == nil || !strings.Contains(err.Error(), "repeated pageToken") {
+		t.Errorf("listAllLabelMessageIDs(cyclic) error = %v, want repeated pageToken error", err)
+	}
+	if _, err := env.poller.listLatestMissingIDs(ctx, "INBOX", map[string]bool{}, 100); err == nil || !strings.Contains(err.Error(), "repeated pageToken") {
+		t.Errorf("listLatestMissingIDs(cyclic) error = %v, want repeated pageToken error", err)
+	}
+}

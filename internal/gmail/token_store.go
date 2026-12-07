@@ -232,20 +232,44 @@ func (s *TokenStore) ValidAccessToken(ctx context.Context) (string, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	if err := s.syncFromDiskLocked(); err != nil {
+	if err := s.prepareCachedTokenLocked(); err != nil {
 		return "", err
-	}
-	if s.needsReauth {
-		return "", fmt.Errorf("%w: cached token previously failed refresh", ErrReauthRequired)
-	}
-	if s.cached == nil {
-		return "", fmt.Errorf("%w: no token loaded", ErrTokenNotFound)
 	}
 
 	if s.cached.AccessToken != "" && (s.cached.Expiry.IsZero() || s.cached.Expiry.After(time.Now().Add(tokenExpiryMargin))) {
 		return s.cached.AccessToken, nil
 	}
 
+	return s.refreshAndSaveLocked(ctx)
+}
+
+// ForceRefresh reloads the token from disk if updated and unconditionally performs a
+// refresh_token exchange to obtain and persist a fresh access token.
+func (s *TokenStore) ForceRefresh(ctx context.Context) (string, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if err := s.prepareCachedTokenLocked(); err != nil {
+		return "", err
+	}
+
+	return s.refreshAndSaveLocked(ctx)
+}
+
+func (s *TokenStore) prepareCachedTokenLocked() error {
+	if err := s.syncFromDiskLocked(); err != nil {
+		return err
+	}
+	if s.needsReauth {
+		return fmt.Errorf("%w: cached token previously failed refresh", ErrReauthRequired)
+	}
+	if s.cached == nil {
+		return fmt.Errorf("%w: no token loaded", ErrTokenNotFound)
+	}
+	return nil
+}
+
+func (s *TokenStore) refreshAndSaveLocked(ctx context.Context) (string, error) {
 	if s.cached.RefreshToken == "" {
 		s.needsReauth = true
 		return "", fmt.Errorf("%w: refresh token is missing", ErrReauthRequired)

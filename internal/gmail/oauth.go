@@ -333,7 +333,7 @@ func setCallbackSecurityHeaders(w http.ResponseWriter) {
 	h.Set("X-Frame-Options", "DENY")
 	h.Set("Referrer-Policy", "no-referrer")
 	h.Set("Cache-Control", "no-store")
-	h.Set("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'")
+	h.Set("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'")
 }
 
 func writeCallbackHTML(w http.ResponseWriter, title, message string) {
@@ -670,6 +670,9 @@ func RunLoopbackAuthFlow(ctx context.Context, store *TokenStore, clientID, clien
 	return flow.waitAndExchange(flowCtx)
 }
 
+// ErrOAuthManagerClosed is returned when StartAsyncFlow is called after Close.
+var ErrOAuthManagerClosed = errors.New("gmail oauth session manager closed")
+
 type oauthSession struct {
 	cancel context.CancelFunc
 	done   chan struct{}
@@ -679,6 +682,7 @@ type oauthSession struct {
 type OAuthSessionManager struct {
 	startMu sync.Mutex
 	mu      sync.Mutex
+	closed  bool
 	active  *oauthSession
 }
 
@@ -692,6 +696,26 @@ func (m *OAuthSessionManager) IsActive() bool {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	return m.active != nil
+}
+
+// Close marks the manager closed, rejecting subsequent StartAsyncFlow calls, and cancels any
+// active OAuth2 authorization session while waiting for its listener to shut down.
+func (m *OAuthSessionManager) Close() {
+	if m == nil {
+		return
+	}
+	m.startMu.Lock()
+	m.mu.Lock()
+	m.closed = true
+	sess := m.active
+	m.active = nil
+	m.mu.Unlock()
+	m.startMu.Unlock()
+
+	if sess != nil {
+		sess.cancel()
+		<-sess.done
+	}
 }
 
 // CancelActive cancels any active OAuth2 authorization session and waits for its listener to shut down.
@@ -712,6 +736,13 @@ func (m *OAuthSessionManager) CancelActive() {
 func (m *OAuthSessionManager) StartAsyncFlow(ctx context.Context, store *TokenStore, clientID, clientSecret string, endpoints Endpoints, opts OAuthFlowOptions, onComplete func(*StoredToken, error)) (authURL string, expiresInSec int, err error) {
 	m.startMu.Lock()
 	defer m.startMu.Unlock()
+
+	m.mu.Lock()
+	closed := m.closed
+	m.mu.Unlock()
+	if closed {
+		return "", 0, ErrOAuthManagerClosed
+	}
 
 	m.CancelActive()
 

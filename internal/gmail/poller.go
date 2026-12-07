@@ -29,6 +29,8 @@ const (
 	gmailListPageSize          = 500
 	gmailTagSyncBatchLimit     = 100
 	gmailTagSyncMaxAttempts    = 5
+	maxGmailPaginationPages    = 1000
+	defaultOperationTimeout    = 15 * time.Minute
 	defaultReauthCooldown      = 5 * time.Minute
 )
 
@@ -57,7 +59,8 @@ type Poller struct {
 	initErr         error
 	mu              sync.RWMutex
 	tagSyncMu       sync.Mutex
-	pollMu          sync.Mutex
+	pollSlotInit    sync.Once
+	pollSem         chan struct{}
 	syncProgress    map[int64]*imap.SyncStatus
 	cancelRequested map[int64]bool
 	syncCancels     map[int64]context.CancelFunc
@@ -188,8 +191,33 @@ func (p *Poller) mailStore() *mailstore.Store {
 	return mailstore.New(p.DB, p.Maildir)
 }
 
+func (p *Poller) getPollSem() chan struct{} {
+	p.pollSlotInit.Do(func() {
+		p.pollSem = make(chan struct{}, 1)
+	})
+	return p.pollSem
+}
+
+func (p *Poller) acquirePollSlot(ctx context.Context) (func(), error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	sem := p.getPollSem()
+	select {
+	case sem <- struct{}{}:
+		var once sync.Once
+		return func() {
+			once.Do(func() {
+				<-sem
+			})
+		}, nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+}
+
 func (p *Poller) operationContext() (context.Context, context.CancelFunc) {
-	ctx, cancel := context.WithCancel(context.Background())
+	ctx, cancel := context.WithTimeout(context.Background(), defaultOperationTimeout)
 	if p == nil {
 		return ctx, cancel
 	}
@@ -475,12 +503,12 @@ func (p *Poller) SyncFullFolder(folderID int64, folderName string) (int, error) 
 		folderID = folder.ID
 	}
 
-	if p.IsFolderSyncing(folderID) {
+	p.mu.Lock()
+	if st, exists := p.syncProgress[folderID]; exists && st.IsSyncing {
+		p.mu.Unlock()
 		cancel()
 		return 0, fmt.Errorf("summary sync already in progress for folder %s", folderName)
 	}
-
-	p.mu.Lock()
 	p.cancelRequested[folderID] = false
 	p.syncCancels[folderID] = cancel
 	p.syncProgress[folderID] = &imap.SyncStatus{
@@ -513,6 +541,12 @@ func (p *Poller) SyncFullFolder(folderID int64, folderName string) (int, error) 
 		p.mu.Unlock()
 		return 0, err
 	}
+
+	releasePoll, slotErr := p.acquirePollSlot(ctx)
+	if slotErr != nil {
+		return setErrorStatus(slotErr)
+	}
+	defer releasePoll()
 
 	mm := resolvedMM
 	if !labelsSynced {
@@ -673,8 +707,11 @@ func (p *Poller) pollOnce(ctx context.Context) error {
 		return fmt.Errorf("gmail poller is not initialized")
 	}
 
-	p.pollMu.Lock()
-	defer p.pollMu.Unlock()
+	releasePoll, err := p.acquirePollSlot(ctx)
+	if err != nil {
+		return err
+	}
+	defer releasePoll()
 
 	if err := p.checkReauthBackoff(); err != nil {
 		return err
@@ -859,8 +896,12 @@ func (p *Poller) fetchAllHistory(ctx context.Context, startHistoryID string) ([]
 	records := make([]HistoryRecord, 0)
 	latestHistoryID := ""
 	pageToken := ""
+	seenTokens := make(map[string]struct{})
 
-	for {
+	for page := 1; ; page++ {
+		if page > maxGmailPaginationPages {
+			return nil, "", fmt.Errorf("gmail history pagination exceeded %d pages", maxGmailPaginationPages)
+		}
 		resp, err := p.Client.ListHistory(ctx, startHistoryID, pageToken)
 		if err != nil {
 			return nil, "", err
@@ -869,10 +910,15 @@ func (p *Poller) fetchAllHistory(ctx context.Context, startHistoryID string) ([]
 			latestHistoryID = trimmed
 		}
 		records = append(records, resp.History...)
-		if strings.TrimSpace(resp.NextPageToken) == "" {
+		next := strings.TrimSpace(resp.NextPageToken)
+		if next == "" {
 			break
 		}
-		pageToken = resp.NextPageToken
+		if _, seen := seenTokens[next]; seen {
+			return nil, "", fmt.Errorf("gmail history pagination repeated pageToken %q", next)
+		}
+		seenTokens[next] = struct{}{}
+		pageToken = next
 	}
 	return records, latestHistoryID, nil
 }
@@ -917,9 +963,6 @@ func (p *Poller) reconcileExpiredHistory(ctx context.Context, folders []activeGm
 		for _, gid := range serverIDs {
 			if !localSet[gid] {
 				missingIDs = append(missingIDs, gid)
-				if len(missingIDs) >= gmailBootstrapSummaryLimit {
-					break
-				}
 			}
 		}
 
@@ -1064,6 +1107,7 @@ func (p *Poller) applyHistoryRecords(ctx context.Context, folders []activeGmailF
 		}
 
 		for _, ev := range rec.LabelsRemoved {
+			var removeMailboxFolderIDs []int64
 			var removeTagKeys []string
 			sawUnread := false
 			for _, lid := range ev.LabelIDs {
@@ -1074,14 +1118,7 @@ func (p *Poller) applyHistoryRecords(ctx context.Context, folders []activeGmailF
 					if hasRecNum && recNum <= folderHistNum[mm.FolderID] {
 						continue
 					}
-					if localIDsByFolder[mm.FolderID][ev.Message.ID] {
-						n, err := p.deleteFolderGmailMessages(mm.FolderID, []string{ev.Message.ID})
-						if err != nil {
-							return nil, nil, fmt.Errorf("remove gmail message %s from folder %d: %w", ev.Message.ID, mm.FolderID, err)
-						}
-						delete(localIDsByFolder[mm.FolderID], ev.Message.ID)
-						removedByFolder[mm.FolderID] += n
-					}
+					removeMailboxFolderIDs = append(removeMailboxFolderIDs, mm.FolderID)
 					continue
 				}
 				if strings.EqualFold(lid, "UNREAD") {
@@ -1092,6 +1129,9 @@ func (p *Poller) applyHistoryRecords(ctx context.Context, folders []activeGmailF
 					removeTagKeys = append(removeTagKeys, tagKey)
 				}
 			}
+			// Apply UNREAD and custom-tag removals before deleting the mailbox row so
+			// applyInboundTagChanges still observes an eligible remote copy and strips
+			// the removed tags from local-only TODO/b4-imports copies too.
 			if sawUnread {
 				if err := p.applyInboundReadChange(ev.Message.ID, true, recNum, hasRecNum, folderHistNum); err != nil {
 					return nil, nil, err
@@ -1100,6 +1140,16 @@ func (p *Poller) applyHistoryRecords(ctx context.Context, folders []activeGmailF
 			if len(removeTagKeys) > 0 {
 				if err := p.applyInboundTagChanges(ev.Message.ID, nil, removeTagKeys, recNum, hasRecNum, folderHistNum); err != nil {
 					return nil, nil, err
+				}
+			}
+			for _, folderID := range removeMailboxFolderIDs {
+				if localIDsByFolder[folderID][ev.Message.ID] {
+					n, err := p.deleteFolderGmailMessages(folderID, []string{ev.Message.ID})
+					if err != nil {
+						return nil, nil, fmt.Errorf("remove gmail message %s from folder %d: %w", ev.Message.ID, folderID, err)
+					}
+					delete(localIDsByFolder[folderID], ev.Message.ID)
+					removedByFolder[folderID] += n
 				}
 			}
 		}
@@ -1271,19 +1321,29 @@ func (p *Poller) processTagSyncQueue(ctx context.Context) (int, error) {
 	p.tagSyncMu.Lock()
 	defer p.tagSyncMu.Unlock()
 
-	items, err := p.DB.ListPendingGmailSyncQueue(gmailTagSyncBatchLimit)
-	if err != nil {
-		return 0, fmt.Errorf("list pending gmail sync queue: %w", err)
-	}
-	if len(items) == 0 {
-		return 0, nil
-	}
-
+	var afterID int64
 	totalSynced := 0
 
-	for len(items) > 0 {
-		batchSynced := 0
+	for {
+		if err := ctx.Err(); err != nil {
+			return totalSynced, err
+		}
+		items, err := p.DB.ListPendingGmailSyncQueueAfter(afterID, gmailTagSyncBatchLimit)
+		if err != nil {
+			if afterID == 0 {
+				return 0, fmt.Errorf("list pending gmail sync queue: %w", err)
+			}
+			return totalSynced, fmt.Errorf("list next pending gmail sync queue batch: %w", err)
+		}
+		if len(items) == 0 {
+			break
+		}
+		afterID = items[len(items)-1].ID
+
 		for _, item := range items {
+			if err := ctx.Err(); err != nil {
+				return totalSynced, err
+			}
 			if strings.TrimSpace(item.GmailMsgID) == "" || (len(item.AddTags) == 0 && len(item.RemoveTags) == 0) {
 				if markErr := p.DB.MarkGmailSyncQueueDone(item.ID); markErr != nil {
 					log.Printf("Gmail tag sync: failed to mark no-op queue item %d done: %v", item.ID, markErr)
@@ -1318,16 +1378,11 @@ func (p *Poller) processTagSyncQueue(ctx context.Context) (int, error) {
 				log.Printf("Gmail tag sync: failed to mark queue item %d done: %v", item.ID, markErr)
 				continue
 			}
-			batchSynced++
 			totalSynced++
 		}
 
-		if len(items) < gmailTagSyncBatchLimit || batchSynced == 0 {
+		if len(items) < gmailTagSyncBatchLimit {
 			break
-		}
-		items, err = p.DB.ListPendingGmailSyncQueue(gmailTagSyncBatchLimit)
-		if err != nil {
-			return totalSynced, fmt.Errorf("list next pending gmail sync queue batch: %w", err)
 		}
 	}
 
@@ -1514,8 +1569,12 @@ func (p *Poller) listAllLabelMessageIDs(ctx context.Context, labelID string, can
 	allIDs := make([]string, 0)
 	idSet := make(map[string]bool)
 	pageToken := ""
+	seenTokens := make(map[string]struct{})
 
-	for {
+	for page := 1; ; page++ {
+		if page > maxGmailPaginationPages {
+			return nil, nil, fmt.Errorf("gmail messages pagination exceeded %d pages", maxGmailPaginationPages)
+		}
 		if cancelled != nil && cancelled() {
 			return allIDs, idSet, context.Canceled
 		}
@@ -1530,10 +1589,15 @@ func (p *Poller) listAllLabelMessageIDs(ctx context.Context, labelID string, can
 			idSet[ref.ID] = true
 			allIDs = append(allIDs, ref.ID)
 		}
-		if strings.TrimSpace(resp.NextPageToken) == "" {
+		next := strings.TrimSpace(resp.NextPageToken)
+		if next == "" {
 			break
 		}
-		pageToken = resp.NextPageToken
+		if _, seen := seenTokens[next]; seen {
+			return nil, nil, fmt.Errorf("gmail messages pagination repeated pageToken %q", next)
+		}
+		seenTokens[next] = struct{}{}
+		pageToken = next
 	}
 	return allIDs, idSet, nil
 }
@@ -1542,12 +1606,16 @@ func (p *Poller) listLatestMissingIDs(ctx context.Context, labelID string, local
 	missingIDs := make([]string, 0, limit)
 	seen := make(map[string]bool)
 	pageToken := ""
+	seenTokens := make(map[string]struct{})
 	pageSize := gmailListPageSize
 	if limit > 0 && limit < pageSize {
 		pageSize = limit
 	}
 
-	for {
+	for page := 1; ; page++ {
+		if page > maxGmailPaginationPages {
+			return nil, fmt.Errorf("gmail messages pagination exceeded %d pages", maxGmailPaginationPages)
+		}
 		resp, err := p.Client.ListMessages(ctx, []string{labelID}, pageToken, pageSize)
 		if err != nil {
 			return nil, err
@@ -1562,10 +1630,15 @@ func (p *Poller) listLatestMissingIDs(ctx context.Context, labelID string, local
 				return missingIDs, nil
 			}
 		}
-		if strings.TrimSpace(resp.NextPageToken) == "" {
+		next := strings.TrimSpace(resp.NextPageToken)
+		if next == "" {
 			break
 		}
-		pageToken = resp.NextPageToken
+		if _, seen := seenTokens[next]; seen {
+			return nil, fmt.Errorf("gmail messages pagination repeated pageToken %q", next)
+		}
+		seenTokens[next] = struct{}{}
+		pageToken = next
 	}
 	return missingIDs, nil
 }

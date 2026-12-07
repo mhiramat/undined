@@ -129,7 +129,7 @@ export function renderFolderPane(container) {
     const gmail = config?.gmail || null;
     const gmailEnabled = Boolean(gmail?.enabled);
     const gmailState = gmail?.auth_state || (gmailEnabled ? "unauthenticated" : "disabled");
-    if (!gmailEnabled || gmailState === "authenticated" || gmailState === "disabled") {
+    if (!gmailEnabled || gmailState !== "auth_in_progress") {
       gmailAuthUrl = "";
       gmailPopupBlocked = false;
     }

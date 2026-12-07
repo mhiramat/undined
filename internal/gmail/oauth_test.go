@@ -3,6 +3,7 @@ package gmail
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -614,5 +615,81 @@ func TestReadLimitedBodyRejectsOversizedPayload(t *testing.T) {
 	oversized := strings.NewReader(strings.Repeat("a", maxOAuthBodyBytes+1))
 	if _, err := readLimitedBody(oversized, maxOAuthBodyBytes); err == nil {
 		t.Fatalf("readLimitedBody() = nil on oversized body, want error")
+	}
+}
+
+func TestOAuthSessionManagerCloseAndConcurrentStartAsyncFlow(t *testing.T) {
+	t.Parallel()
+
+	store := NewTokenStore(t.TempDir(), "cid", "csec", Endpoints{}, nil)
+	mgr := NewOAuthSessionManager()
+
+	var wg sync.WaitGroup
+	startErrs := make(chan error, 16)
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			_, _, err := mgr.StartAsyncFlow(context.Background(), store, "cid", "csec", Endpoints{}, OAuthFlowOptions{
+				Timeout: 5 * time.Second,
+			}, nil)
+			startErrs <- err
+		}()
+	}
+
+	time.Sleep(5 * time.Millisecond)
+	mgr.Close()
+	wg.Wait()
+	close(startErrs)
+
+	for err := range startErrs {
+		if err != nil && !errors.Is(err, ErrOAuthManagerClosed) {
+			t.Errorf("unexpected StartAsyncFlow error during Close race: %v", err)
+		}
+	}
+	if mgr.IsActive() {
+		t.Fatalf("IsActive() = true after Close(), want false")
+	}
+
+	if _, _, err := mgr.StartAsyncFlow(context.Background(), store, "cid", "csec", Endpoints{}, OAuthFlowOptions{}, nil); !errors.Is(err, ErrOAuthManagerClosed) {
+		t.Fatalf("StartAsyncFlow after Close() error = %v, want ErrOAuthManagerClosed", err)
+	}
+}
+
+func TestCallbackSecurityHeadersIncludeFrameAncestors(t *testing.T) {
+	t.Parallel()
+
+	oauthSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.NotFound(w, r)
+	}))
+	defer oauthSrv.Close()
+
+	endpoints := Endpoints{
+		AuthURL:  oauthSrv.URL + "/auth",
+		TokenURL: oauthSrv.URL + "/token",
+	}
+	store := NewTokenStore(t.TempDir(), "cid", "csec", endpoints, oauthSrv.Client())
+	mgr := NewOAuthSessionManager()
+	defer mgr.Close()
+
+	authURL, _, err := mgr.StartAsyncFlow(context.Background(), store, "cid", "csec", endpoints, OAuthFlowOptions{
+		Timeout: 5 * time.Second,
+	}, nil)
+	if err != nil {
+		t.Fatalf("StartAsyncFlow() error = %v", err)
+	}
+	u, err := url.Parse(authURL)
+	if err != nil {
+		t.Fatalf("url.Parse() error = %v", err)
+	}
+	resp, err := http.Get(u.Query().Get("redirect_uri") + "?state=wrong")
+	if err != nil {
+		t.Fatalf("GET callback error = %v", err)
+	}
+	_ = resp.Body.Close()
+
+	csp := resp.Header.Get("Content-Security-Policy")
+	if !strings.Contains(csp, "frame-ancestors 'none'") {
+		t.Errorf("callback Content-Security-Policy = %q, want frame-ancestors 'none'", csp)
 	}
 }

@@ -9,6 +9,7 @@ import (
 	"net/mail"
 	"regexp"
 	"strings"
+	"unicode"
 )
 
 var bracketedMsgIDRegex = regexp.MustCompile(`<([^>]+)>`)
@@ -28,12 +29,23 @@ type Attachment struct {
 	Payload     []byte `json:"-"`
 }
 
-// CleanMsgID strips angle brackets and surrounding whitespace from a Message-ID.
+// CleanMsgID strips outer angle brackets and surrounding whitespace from a Message-ID,
+// rejecting values containing control characters, NUL bytes, CR/LF, internal angle brackets,
+// or internal whitespace.
 func CleanMsgID(msgID string) string {
 	msgID = strings.TrimSpace(msgID)
 	msgID = strings.TrimPrefix(msgID, "<")
 	msgID = strings.TrimSuffix(msgID, ">")
-	return strings.TrimSpace(msgID)
+	msgID = strings.TrimSpace(msgID)
+	if msgID == "" {
+		return ""
+	}
+	for _, r := range msgID {
+		if r < 0x20 || r == 0x7f || r == '<' || r == '>' || unicode.IsSpace(r) {
+			return ""
+		}
+	}
+	return msgID
 }
 
 // ExtractMsgIDs extracts a list of clean Message-IDs from header values (such as References or In-Reply-To).

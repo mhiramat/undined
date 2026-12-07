@@ -725,10 +725,78 @@ func TestEffectiveSenderEmail(t *testing.T) {
 		t.Errorf("EffectiveSenderEmail(enabled=false) = %q, want empty", got)
 	}
 
-	// Gmail enabled + use_for_send=true falls back to Gmail.Email.
+	// Gmail enabled + use_for_send=true falls back to Gmail.Email when SMTP.FromEmail is empty.
 	cfg.Gmail.Enabled = true
 	cfg.Gmail.Email = " gmail@kernel.org "
 	if got := cfg.EffectiveSenderEmail(); got != "gmail@kernel.org" {
-		t.Errorf("EffectiveSenderEmail(gmail send) = %q, want gmail@kernel.org", got)
+		t.Errorf("EffectiveSenderEmail(gmail send, empty smtp) = %q, want gmail@kernel.org", got)
+	}
+
+	// NewDefaultConfig() placeholder SMTP.FromEmail ("dev@example.com") must also yield to Gmail.Email.
+	defCfg := NewDefaultConfig()
+	defCfg.Gmail.Enabled = true
+	defCfg.Gmail.UseForSend = true
+	defCfg.Gmail.Email = "gmail-default@kernel.org"
+	if got := defCfg.EffectiveSenderEmail(); got != "gmail-default@kernel.org" {
+		t.Errorf("EffectiveSenderEmail(default smtp placeholder) = %q, want gmail-default@kernel.org", got)
+	}
+	defCfg.SMTP.FromEmail = "DEV@EXAMPLE.COM"
+	if got := defCfg.EffectiveSenderEmail(); got != "gmail-default@kernel.org" {
+		t.Errorf("EffectiveSenderEmail(case-insensitive default placeholder) = %q, want gmail-default@kernel.org", got)
+	}
+	defCfg.Gmail.UseForSend = false
+	if got := defCfg.EffectiveSenderEmail(); got != "DEV@EXAMPLE.COM" {
+		t.Errorf("EffectiveSenderEmail(use_for_send=false) = %q, want DEV@EXAMPLE.COM", got)
+	}
+}
+
+func TestHasClientCredentialsConfiguredNoSubprocess(t *testing.T) {
+	var nilCfg *GmailConfig
+	if nilCfg.HasClientCredentialsConfigured() {
+		t.Fatal("nil GmailConfig.HasClientCredentialsConfigured() = true, want false")
+	}
+
+	tmpDir := t.TempDir()
+	marker := filepath.Join(tmpDir, "executed.marker")
+
+	// ClientSecretCmd must NOT be executed by HasClientCredentialsConfigured.
+	gCmd := &GmailConfig{
+		ClientID:        "cid-test",
+		ClientSecretCmd: "touch " + marker,
+	}
+	if !gCmd.HasClientCredentialsConfigured() {
+		t.Fatal("HasClientCredentialsConfigured(ClientID + ClientSecretCmd) = false, want true")
+	}
+	if _, err := os.Stat(marker); !os.IsNotExist(err) {
+		t.Fatalf("HasClientCredentialsConfigured executed ClientSecretCmd! marker exists: %v", err)
+	}
+
+	// ClientID alone without ClientSecret or ClientSecretCmd -> false.
+	if (&GmailConfig{ClientID: "cid-only"}).HasClientCredentialsConfigured() {
+		t.Fatal("HasClientCredentialsConfigured(ClientID only) = true, want false")
+	}
+
+	// Inline ClientID + ClientSecret -> true.
+	if !(&GmailConfig{ClientID: "cid", ClientSecret: "csec"}).HasClientCredentialsConfigured() {
+		t.Fatal("HasClientCredentialsConfigured(ClientID + ClientSecret) = false, want true")
+	}
+
+	// Regular credentials file -> true; symlink or directory -> false.
+	credFile := filepath.Join(tmpDir, "creds.json")
+	if err := os.WriteFile(credFile, []byte(`{"installed":{"client_id":"id"}}`), 0600); err != nil {
+		t.Fatalf("WriteFile failed: %v", err)
+	}
+	if !(&GmailConfig{CredentialsFile: credFile}).HasClientCredentialsConfigured() {
+		t.Fatal("HasClientCredentialsConfigured(regular file) = false, want true")
+	}
+	linkFile := filepath.Join(tmpDir, "creds_link.json")
+	if err := os.Symlink(credFile, linkFile); err != nil {
+		t.Fatalf("Symlink failed: %v", err)
+	}
+	if (&GmailConfig{CredentialsFile: linkFile}).HasClientCredentialsConfigured() {
+		t.Fatal("HasClientCredentialsConfigured(symlink) = true, want false")
+	}
+	if (&GmailConfig{CredentialsFile: tmpDir}).HasClientCredentialsConfigured() {
+		t.Fatal("HasClientCredentialsConfigured(dir) = true, want false")
 	}
 }

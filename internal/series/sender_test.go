@@ -797,7 +797,6 @@ func TestRootMessageIDRewritePropagationAndGmailEmailFallback(t *testing.T) {
 	store := maildir.NewMaildirStore(filepath.Join(tmpDir, "maildir"))
 	cfg := config.NewDefaultConfig()
 	cfg.SMTP.FromName = "Kernel Developer"
-	cfg.SMTP.FromEmail = ""
 	cfg.Gmail.Enabled = true
 	cfg.Gmail.UseForSend = true
 	cfg.Gmail.Email = "gmail-dev@kernel.org"
@@ -979,7 +978,6 @@ func TestPauseResumeVerifiedRootMessageIDContinuity(t *testing.T) {
 	store := maildir.NewMaildirStore(filepath.Join(tmpDir, "maildir"))
 	cfg := config.NewDefaultConfig()
 	cfg.SMTP.FromName = "Kernel Developer"
-	cfg.SMTP.FromEmail = ""
 	cfg.Gmail.Enabled = true
 	cfg.Gmail.UseForSend = true
 	cfg.Gmail.Email = "gmail-dev@kernel.org"
@@ -1068,5 +1066,47 @@ func TestPauseResumeVerifiedRootMessageIDContinuity(t *testing.T) {
 	}
 	if !strings.Contains(resumedCalls[0].raw, "+\tnew();") {
 		t.Errorf("resumed item 1 altered tab diff content:\n%s", resumedCalls[0].raw)
+	}
+}
+
+func TestReplaceRootThreadHeadersRejectsInjection(t *testing.T) {
+	raw := "From: Kernel Developer <dev@kernel.org>\r\n" +
+		"Subject: [PATCH 1/1] test\r\n" +
+		"In-Reply-To: <orig-root@kernel.org>\r\n" +
+		"References: <ext@kernel.org> <orig-root@kernel.org>\r\n\r\n" +
+		"Body\r\n"
+
+	for _, badVerified := range []string{
+		"<ok@mail.gmail.com>\r\nBcc: attacker@evil.com",
+		"ok@mail.gmail.com\nCc: attacker@evil.com",
+		"<bad\x00@mail.gmail.com>",
+		"<bad space@mail.gmail.com>",
+	} {
+		got := replaceRootThreadHeaders(raw, "<orig-root@kernel.org>", badVerified)
+		if got != raw {
+			t.Errorf("replaceRootThreadHeaders(%q) modified email:\n%s", badVerified, got)
+		}
+		gotFollowup := rewriteFollowupRootHeaders(raw, true, "<orig-root@kernel.org>", badVerified)
+		if gotFollowup != raw {
+			t.Errorf("rewriteFollowupRootHeaders(%q) modified email:\n%s", badVerified, gotFollowup)
+		}
+	}
+
+	injSender := &mockVerifiedSender{
+		verifiedIDs: []string{"<ok@mail.gmail.com>\r\nBcc: attacker@evil.com"},
+	}
+	gotID, err := sendSeriesItemRaw(injSender, seriesSendOpts{
+		ctx:           context.Background(),
+		raw:           raw,
+		recipients:    []string{"linux-kernel@vger.kernel.org"},
+		saveToSent:    false,
+		isRoot:        true,
+		origRootMsgID: "<orig-root@kernel.org>",
+	})
+	if err != nil {
+		t.Fatalf("sendSeriesItemRaw() error = %v", err)
+	}
+	if gotID != "" {
+		t.Errorf("sendSeriesItemRaw(injected) returned %q, want empty", gotID)
 	}
 }

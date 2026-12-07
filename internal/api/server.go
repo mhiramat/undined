@@ -110,6 +110,9 @@ func (s *Server) syncer() service.FolderSynchronizer {
 	if s.IMAP != nil {
 		return s.IMAP
 	}
+	if gmailSyncer := service.NormalizeFolderSynchronizer(s.Gmail); gmailSyncer != nil {
+		return gmailSyncer
+	}
 	return nil
 }
 
@@ -120,6 +123,9 @@ func NewServerWithDeps(deps Dependencies) *Server {
 	syncer := service.NormalizeFolderSynchronizer(deps.Syncer)
 	if syncer == nil && deps.IMAP != nil {
 		syncer = deps.IMAP
+	}
+	if syncer == nil {
+		syncer = service.NormalizeFolderSynchronizer(deps.Gmail)
 	}
 	s := &Server{
 		Config:          deps.Config,
@@ -258,6 +264,8 @@ func (s *Server) SetIMAP(poller *imap.Poller) {
 	if _, isIMAPSyncer := s.Syncer.(*imap.Poller); isIMAPSyncer || service.NormalizeFolderSynchronizer(s.Syncer) == nil {
 		if poller != nil {
 			s.Syncer = poller
+		} else if gmailSyncer := service.NormalizeFolderSynchronizer(s.Gmail); gmailSyncer != nil {
+			s.Syncer = gmailSyncer
 		} else {
 			s.Syncer = nil
 		}
@@ -266,12 +274,21 @@ func (s *Server) SetIMAP(poller *imap.Poller) {
 		s.IMAP.SetEvents(s.Events)
 	}
 	if s.Messages != nil {
-		s.Messages.SetIMAP(poller, service.NewLiveIMAPSyncer(poller))
-		if activeSyncer := service.NormalizeFolderSynchronizer(s.Syncer); activeSyncer != nil {
-			if _, isIMAPSyncer := activeSyncer.(*imap.Poller); !isIMAPSyncer {
-				if rfs, ok := activeSyncer.(service.RemoteFlagSyncer); ok {
-					s.Messages.SetRemoteFlagSyncer(rfs)
+		activeSyncer := service.NormalizeFolderSynchronizer(s.Syncer)
+		if coordSyncer, isCoord := activeSyncer.(service.IMAPSyncer); isCoord {
+			s.Messages.SetIMAP(poller, coordSyncer)
+		} else {
+			s.Messages.SetIMAP(poller, service.NewLiveIMAPSyncer(poller))
+			if activeSyncer != nil {
+				if _, isIMAPSyncer := activeSyncer.(*imap.Poller); !isIMAPSyncer {
+					if rfs, ok := activeSyncer.(service.RemoteFlagSyncer); ok {
+						s.Messages.SetRemoteFlagSyncer(rfs)
+					}
 				}
+			}
+		}
+		if activeSyncer != nil {
+			if _, isIMAPSyncer := activeSyncer.(*imap.Poller); !isIMAPSyncer {
 				if h, ok := activeSyncer.(service.RemoteMessageHydrator); ok {
 					s.Messages.SetRemoteHydrator(h)
 				}

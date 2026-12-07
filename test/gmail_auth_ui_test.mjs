@@ -233,6 +233,12 @@ test("Gmail auth API POST requests include Content-Type: application/json and Fo
     assert.ok(container.innerHTML.includes('id="gmail-auth-status-row"'));
     assert.ok(container.innerHTML.includes('id="btn-gmail-auth-menu"'));
     assert.ok(container.innerHTML.includes('id="btn-gmail-logout-menu"'));
+
+    // 5. Transitioning away from auth_in_progress clears stale gmailAuthUrl and fallback link
+    store.setGmailAuthStatus({ enabled: true, auth_state: "needs_reauth", last_error: "Token expired" });
+    assert.ok(!container.innerHTML.includes('id="gmail-auth-fallback-link"'), "stale fallback link must be cleared on needs_reauth");
+    store.setGmailAuthStatus({ enabled: true, auth_state: "unauthenticated" });
+    assert.ok(!container.innerHTML.includes('id="gmail-auth-fallback-link"'), "stale fallback link must be cleared on unauthenticated");
   } finally {
     globalThis.fetch = origFetch;
     globalThis.window.open = origOpen;

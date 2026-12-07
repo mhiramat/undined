@@ -11,6 +11,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 
 	"undined-go/internal/config"
@@ -24,20 +25,37 @@ import (
 var allowlistedExtraHeaderRe = regexp.MustCompile(`^[Xx]-[A-Za-z0-9-]+$`)
 
 func readRegularAttachmentFile(filePath, expandedPath string, remaining int64) ([]byte, error) {
-	f, err := os.Open(expandedPath)
+	linfo, err := os.Lstat(expandedPath)
 	if err != nil {
+		return nil, fmt.Errorf("cannot stat %q: %w", filePath, err)
+	}
+	if linfo.Mode()&os.ModeSymlink != 0 {
+		return nil, fmt.Errorf("%q is a symlink and cannot be attached via MCP", filePath)
+	}
+	if !linfo.Mode().IsRegular() {
+		return nil, fmt.Errorf("%q is not a regular file", filePath)
+	}
+
+	f, err := os.OpenFile(expandedPath, os.O_RDONLY|syscall.O_NOFOLLOW, 0)
+	if err != nil {
+		if errors.Is(err, syscall.ELOOP) {
+			return nil, fmt.Errorf("%q is a symlink and cannot be attached via MCP", filePath)
+		}
 		return nil, fmt.Errorf("cannot open %q: %w", filePath, err)
 	}
 	defer func() { _ = f.Close() }()
 
-	info, err := f.Stat()
+	finfo, err := f.Stat()
 	if err != nil {
 		return nil, fmt.Errorf("cannot stat %q: %w", filePath, err)
 	}
-	if !info.Mode().IsRegular() {
+	if !os.SameFile(linfo, finfo) {
+		return nil, fmt.Errorf("%q changed during open", filePath)
+	}
+	if !finfo.Mode().IsRegular() {
 		return nil, fmt.Errorf("%q is not a regular file", filePath)
 	}
-	if info.Size() > remaining {
+	if finfo.Size() > remaining {
 		return nil, fmt.Errorf("total attachment size exceeds maximum limit of %d bytes", smtp.MaxAttachmentTotalBytes)
 	}
 	data, err := io.ReadAll(io.LimitReader(f, remaining+1))
@@ -52,7 +70,7 @@ func readRegularAttachmentFile(filePath, expandedPath string, remaining int64) (
 
 // isBlockedMCPAttachmentPath rejects sensitive UndineD, user credential, and
 // system secret paths to limit damage from prompt-injected MCP tool calls.
-func isBlockedMCPAttachmentPath(expandedPath string, cfg *config.Config) (bool, string) {
+func isBlockedMCPAttachmentPath(expandedPath string, cfg *config.Config, configPath string) (bool, string) {
 	resolved := canonicalPath(expandedPath)
 	absClean, err := filepath.Abs(expandedPath)
 	if err != nil {
@@ -66,11 +84,27 @@ func isBlockedMCPAttachmentPath(expandedPath string, cfg *config.Config) (bool, 
 	var blockedDirs []string
 	var blockedFiles []string
 
-	if cfg != nil && cfg.General.DataDir != "" {
+	if cfg != nil && strings.TrimSpace(cfg.General.DataDir) != "" {
 		blockedDirs = append(blockedDirs, canonicalPath(config.ExpandPath(cfg.General.DataDir)))
+	} else if cfg != nil && strings.TrimSpace(cfg.General.DBPath) != "" {
+		blockedDirs = append(blockedDirs, canonicalPath(filepath.Dir(config.ExpandPath(cfg.General.DBPath))))
+	}
+	if cfg != nil && strings.TrimSpace(cfg.General.DBPath) != "" {
+		expandedDB := config.ExpandPath(strings.TrimSpace(cfg.General.DBPath))
+		blockedFiles = append(blockedFiles, canonicalPath(expandedDB))
+		if absDB, err := filepath.Abs(expandedDB); err == nil {
+			blockedFiles = append(blockedFiles, absDB)
+		}
 	}
 	blockedDirs = append(blockedDirs, canonicalPath(config.ExpandPath(constants.DefaultDataDir)))
 
+	if strings.TrimSpace(configPath) != "" {
+		expandedCfg := config.ExpandPath(strings.TrimSpace(configPath))
+		blockedFiles = append(blockedFiles, canonicalPath(expandedCfg))
+		if absCfg, err := filepath.Abs(expandedCfg); err == nil {
+			blockedFiles = append(blockedFiles, absCfg)
+		}
+	}
 	if cfgPath := config.FindConfigFile(""); cfgPath != "" {
 		blockedFiles = append(blockedFiles, canonicalPath(cfgPath))
 	}
@@ -112,10 +146,11 @@ func isBlockedMCPAttachmentPath(expandedPath string, cfg *config.Config) (bool, 
 
 	for _, cand := range candidates {
 		base := filepath.Base(cand)
-		if base == constants.AuthTokenFileName {
+		lowerBase := strings.ToLower(base)
+		if strings.EqualFold(base, constants.AuthTokenFileName) || strings.HasPrefix(lowerBase, ".auth_token.") {
 			return true, "UndineD authentication token file"
 		}
-		if base == constants.GmailOAuthTokenFileName {
+		if strings.EqualFold(base, constants.GmailOAuthTokenFileName) || strings.HasPrefix(lowerBase, ".gmail_oauth_token.") {
 			return true, "UndineD Gmail OAuth token file"
 		}
 		for _, bf := range blockedFiles {
@@ -132,7 +167,7 @@ func isBlockedMCPAttachmentPath(expandedPath string, cfg *config.Config) (bool, 
 	return false, ""
 }
 
-func parseMCPAttachments(raw []interface{}, cfg *config.Config) ([]smtp.Attachment, error) {
+func parseMCPAttachments(raw []interface{}, cfg *config.Config, configPath string) ([]smtp.Attachment, error) {
 	if len(raw) == 0 {
 		return nil, nil
 	}
@@ -166,7 +201,7 @@ func parseMCPAttachments(raw []interface{}, cfg *config.Config) ([]smtp.Attachme
 		var data []byte
 		if filePath != "" {
 			expandedPath := config.ExpandPath(filePath)
-			if blocked, reason := isBlockedMCPAttachmentPath(expandedPath, cfg); blocked {
+			if blocked, reason := isBlockedMCPAttachmentPath(expandedPath, cfg, configPath); blocked {
 				return nil, fmt.Errorf("attachment %d: access to %s is not permitted via MCP", idx+1, reason)
 			}
 			remaining := smtp.MaxAttachmentTotalBytes - totalBytes
@@ -275,7 +310,7 @@ func (s *Server) toolWriteDraftMessage(toolName string, args map[string]interfac
 		return map[string]interface{}{"success": false, "error": "Storage not initialized"}, nil
 	}
 
-	attachments, err := parseMCPAttachments(rawAttachments, s.Config)
+	attachments, err := parseMCPAttachments(rawAttachments, s.Config, s.ConfigPath)
 	if err != nil {
 		durMs := time.Since(t0).Seconds() * 1000.0
 		s.writeAccessLog("WARNING", fmt.Sprintf("MCP access: %s() -> REJECTED (%v) (%.1fms)", toolName, err, durMs))

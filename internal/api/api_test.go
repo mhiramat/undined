@@ -1461,6 +1461,9 @@ func TestRedactRequestURI(t *testing.T) {
 		{"/api/auth/gmail/callback?foo=1;code=secret;state=xyz", "/api/auth/gmail/callback?foo=1;code=REDACTED;state=REDACTED"},
 		{"/api/auth/gmail/status?access_token=ya29.sec&refresh_token=1//ref&client_secret=csec", "/api/auth/gmail/status?access_token=REDACTED&client_secret=REDACTED&refresh_token=REDACTED"},
 		{"/api/auth/gmail/status?access_token=a%ZZ;refresh_token=b%GG;client_secret=c", "/api/auth/gmail/status?access_token=REDACTED;refresh_token=REDACTED;client_secret=REDACTED"},
+		{"/api/auth/gmail/callback?code_verifier=pkce123&id_token=jwt.abc.xyz&Code_Verifier=upper", "/api/auth/gmail/callback?Code_Verifier=REDACTED&code_verifier=REDACTED&id_token=REDACTED"},
+		{"/api/auth/gmail/callback?TOKEN=upperTok&ID_TOKEN=upperID&Access_Token=mixedTok", "/api/auth/gmail/callback?Access_Token=REDACTED&ID_TOKEN=REDACTED&TOKEN=REDACTED"},
+		{"/api/auth/gmail/callback?CODE_VERIFIER=pkce%ZZ;ID_TOKEN=tok%GG", "/api/auth/gmail/callback?CODE_VERIFIER=REDACTED;ID_TOKEN=REDACTED"},
 		{"/api/messages?folder=INBOX", "/api/messages?folder=INBOX"},
 	}
 

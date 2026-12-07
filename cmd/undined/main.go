@@ -523,6 +523,7 @@ func main() {
 	process.SetProcessName("undined")
 
 	// 1. Load configuration
+	confFile := config.FindConfigFile(configPath)
 	cfg, err := config.Load(configPath)
 	if err != nil {
 		if configPath != "" {
@@ -601,6 +602,7 @@ func main() {
 		}
 		log.Fatalf("%s", errMsg)
 	}
+	base.ConfigPath = confFile
 	defer func() {
 		if closeErr := base.Close(); closeErr != nil {
 			log.Printf("Warning: database close error: %v", closeErr)

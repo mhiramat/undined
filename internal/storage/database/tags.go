@@ -392,7 +392,7 @@ type IMAPSyncQueueItem struct {
 	UpdatedAt  int64
 }
 
-func (d *Database) listPendingSyncQueue(whereClause string, limit int) ([]IMAPSyncQueueItem, error) {
+func (d *Database) listPendingSyncQueue(whereClause string, limit int, extraArgs ...any) ([]IMAPSyncQueueItem, error) {
 	if limit <= 0 {
 		limit = 100
 	}
@@ -404,7 +404,10 @@ func (d *Database) listPendingSyncQueue(whereClause string, limit int) ([]IMAPSy
 		ORDER BY id ASC
 		LIMIT ?;
 	`, whereClause)
-	rows, err := d.DB.Query(query, limit)
+	args := make([]any, 0, len(extraArgs)+1)
+	args = append(args, extraArgs...)
+	args = append(args, limit)
+	rows, err := d.DB.Query(query, args...)
 	if err != nil {
 		return []IMAPSyncQueueItem{}, err
 	}
@@ -450,6 +453,11 @@ func (d *Database) ListPendingIMAPSyncQueue(limit int) ([]*IMAPSyncQueueItem, er
 // ListPendingGmailSyncQueue returns pending Gmail label sync jobs ordered FIFO.
 func (d *Database) ListPendingGmailSyncQueue(limit int) ([]IMAPSyncQueueItem, error) {
 	return d.listPendingSyncQueue("status = 'pending' AND COALESCE(gmail_msg_id, '') != ''", limit)
+}
+
+// ListPendingGmailSyncQueueAfter returns pending Gmail label sync jobs with id > afterID ordered FIFO.
+func (d *Database) ListPendingGmailSyncQueueAfter(afterID int64, limit int) ([]IMAPSyncQueueItem, error) {
+	return d.listPendingSyncQueue("status = 'pending' AND COALESCE(gmail_msg_id, '') != '' AND id > ?", limit, afterID)
 }
 
 // MarkIMAPSyncQueueDone marks a queued IMAP tag sync job as completed.

@@ -603,6 +603,13 @@ func (c *Client) doJSON(ctx context.Context, method, path string, query url.Valu
 			return nil
 		}
 
+		if resp.StatusCode == http.StatusUnauthorized && attempt == 0 && c.tokenStore != nil {
+			if _, refreshErr := c.tokenStore.ForceRefresh(ctx); refreshErr != nil {
+				return refreshErr
+			}
+			continue
+		}
+
 		apiErr := parseGoogleAPIError(resp.StatusCode, respBody, notFoundSentinel)
 		if isRetryableAPIError(apiErr) && attempt < maxRetries {
 			delay := c.retryDelay(attempt, resp.Header.Get("Retry-After"))

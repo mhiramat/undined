@@ -29,11 +29,12 @@ import (
 // BaseRuntime holds storage and LKML subsystem dependencies shared by both
 // the MCP STDIO mode and the full UndineD daemon mode.
 type BaseRuntime struct {
-	Config    *config.Config
-	Maildir   *maildir.MaildirStore
-	DB        *database.Database
-	B4        *b4.B4Runner
-	Patchwork *patchwork.Client
+	Config     *config.Config
+	ConfigPath string
+	Maildir    *maildir.MaildirStore
+	DB         *database.Database
+	B4         *b4.B4Runner
+	Patchwork  *patchwork.Client
 }
 
 // Close releases underlying storage resources held by BaseRuntime.
@@ -115,15 +116,16 @@ func BuildMCPServer(base *BaseRuntime) *mcp.Server {
 	seriesMgr := series.NewManager(base.Config, base.DB, base.Maildir, nil, nil)
 
 	return mcp.NewServerWithDeps(mcp.Dependencies{
-		Config:    base.Config,
-		Maildir:   base.Maildir,
-		DB:        base.DB,
-		B4:        base.B4,
-		Patchwork: base.Patchwork,
-		Comments:  cmtSvc,
-		Messages:  msgSvc,
-		Drafts:    draftSvc,
-		Series:    seriesMgr,
+		Config:     base.Config,
+		ConfigPath: base.ConfigPath,
+		Maildir:    base.Maildir,
+		DB:         base.DB,
+		B4:         base.B4,
+		Patchwork:  base.Patchwork,
+		Comments:   cmtSvc,
+		Messages:   msgSvc,
+		Drafts:     draftSvc,
+		Series:     seriesMgr,
 	})
 }
 

@@ -13,12 +13,26 @@ func TestCleanMsgID(t *testing.T) {
 		{"<msg-1@kernel.org>", "msg-1@kernel.org"},
 		{"  <msg-2@example.com>  ", "msg-2@example.com"},
 		{"msg-3@example.com", "msg-3@example.com"},
+		{"<msg-4@example.com>\r\n", "msg-4@example.com"},
 		{"  ", ""},
+		{"<ok@mail.gmail.com>\r\nBcc: attacker@evil.com", ""},
+		{"ok@mail.gmail.com\r\nBcc:attacker@evil.com", ""},
+		{"ok@mail.gmail.com\nSubject: injected", ""},
+		{"<ok@mail.gmail.com\x00>", ""},
+		{"<ok\x7f@mail.gmail.com>", ""},
+		{"<ok\t@mail.gmail.com>", ""},
+		{"<ok @mail.gmail.com>", ""},
+		{"<nested<id>@mail.gmail.com>", ""},
+		{"<<double@mail.gmail.com>>", ""},
 	}
 	for _, tc := range tests {
 		if got := CleanMsgID(tc.in); got != tc.want {
 			t.Errorf("CleanMsgID(%q) = %q, want %q", tc.in, got, tc.want)
 		}
+	}
+
+	if got := ExtractMsgIDs("<ok1@kernel.org> <bad\r\nid@kernel.org> <ok2\x00@kernel.org>"); !reflect.DeepEqual(got, []string{"ok1@kernel.org"}) {
+		t.Errorf("ExtractMsgIDs with injection = %v, want [ok1@kernel.org]", got)
 	}
 }
 

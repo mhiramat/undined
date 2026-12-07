@@ -82,7 +82,7 @@ func (s *Server) CancelGmailOAuth() {
 	mgr := s.gmailOAuthMgr
 	s.gmailAuthMu.Unlock()
 	if mgr != nil {
-		mgr.CancelActive()
+		mgr.Close()
 	}
 }
 
@@ -138,12 +138,7 @@ func (s *Server) resolveGmailTokenStore() *gmail.TokenStore {
 		s.gmailAuthMu.Lock()
 		if s.fallbackGmailStore == nil {
 			dataDir := resolveAPIGmailDataDir(s.Config)
-			clientID, clientSecret, credErr := s.Config.Gmail.ResolveClientCredentials()
-			if credErr != nil {
-				clientID = ""
-				clientSecret = ""
-			}
-			s.fallbackGmailStore = gmail.NewTokenStore(dataDir, clientID, clientSecret, s.GmailEndpoints, s.GmailHTTPClient)
+			s.fallbackGmailStore = gmail.NewTokenStore(dataDir, "", "", s.GmailEndpoints, s.GmailHTTPClient)
 		}
 		store = s.fallbackGmailStore
 		s.gmailAuthMu.Unlock()
@@ -184,9 +179,7 @@ func (s *Server) buildGmailAuthStatusSnapshot() GmailAuthStatus {
 		return snapshot
 	}
 
-	if _, _, err := s.Config.Gmail.ResolveClientCredentials(); err == nil {
-		snapshot.HasCredentials = true
-	}
+	snapshot.HasCredentials = s.Config.Gmail.HasClientCredentialsConfigured()
 
 	var tokenStatus gmail.AuthStatus
 	if store := s.resolveGmailTokenStore(); store != nil {
@@ -244,10 +237,12 @@ func sanitizeGmailAuthError(err error) string {
 }
 
 func (s *Server) handleGmailAuthStatus(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
 	writeJSON(w, http.StatusOK, s.buildGmailAuthStatusSnapshot())
 }
 
 func (s *Server) handleGmailAuthStart(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
 	if s.Config == nil || !s.Config.Gmail.Enabled {
 		writeJSONError(w, http.StatusBadRequest, "Gmail synchronization is disabled")
 		return
@@ -315,6 +310,10 @@ func (s *Server) handleGmailAuthStart(w http.ResponseWriter, r *http.Request) {
 		},
 	)
 	if err != nil {
+		if errors.Is(err, gmail.ErrOAuthManagerClosed) {
+			writeJSONError(w, http.StatusServiceUnavailable, "Server is shutting down")
+			return
+		}
 		s.setGmailLastError(sanitizeGmailAuthError(err))
 		writeJSONError(w, http.StatusInternalServerError, "Failed to start Gmail authorization flow")
 		return
@@ -328,6 +327,7 @@ func (s *Server) handleGmailAuthStart(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleGmailAuthLogout(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
 	var req struct {
 		NoRevoke bool `json:"no_revoke"`
 	}

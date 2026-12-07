@@ -1202,3 +1202,92 @@ func TestServerToolsDoNotMutateConfig(t *testing.T) {
 		t.Fatalf("MCP tool execution mutated Config:\ngot:  %+v\nwant: %+v", cfg, wantCfg)
 	}
 }
+
+func TestAttachmentBlockingHardeningCustomConfigDBDirCaseAndSymlink(t *testing.T) {
+	server, db, _, _, _, _ := setupTestMCPEnv(t)
+	defer db.Close()
+
+	// 1. Custom ConfigPath is blocked.
+	customCfgDir := t.TempDir()
+	customCfgPath := filepath.Join(customCfgDir, "custom-undined.toml")
+	if err := os.WriteFile(customCfgPath, []byte("[imap]\npassword = \"top-secret\"\n"), 0600); err != nil {
+		t.Fatalf("WriteFile(customCfgPath) failed: %v", err)
+	}
+	server.ConfigPath = customCfgPath
+
+	// 2. Case variants and temp-file prefixes of auth_token / gmail_oauth_token.json are blocked.
+	workDir := t.TempDir()
+	caseAuth := filepath.Join(workDir, "Auth_Token")
+	caseGmail := filepath.Join(workDir, "Gmail_OAuth_Token.JSON")
+	tmpAuth := filepath.Join(workDir, ".auth_token.12345.tmp")
+	tmpGmail := filepath.Join(workDir, ".GMAIL_OAUTH_TOKEN.99999.tmp")
+	for _, p := range []string{caseAuth, caseGmail, tmpAuth, tmpGmail} {
+		if err := os.WriteFile(p, []byte("secret"), 0600); err != nil {
+			t.Fatalf("WriteFile(%s) failed: %v", p, err)
+		}
+	}
+
+	ctx := context.Background()
+	for _, blockedPath := range []string{customCfgPath, caseAuth, caseGmail, tmpAuth, tmpGmail} {
+		res, err := server.CallTool(ctx, "write_draft_message", map[string]interface{}{
+			"to":          "dev@example.com",
+			"subject":     "Blocked hardened",
+			"body":        "Body",
+			"attachments": []interface{}{blockedPath},
+		})
+		if err != nil {
+			t.Fatalf("CallTool(%q) RPC error = %v", blockedPath, err)
+		}
+		m, ok := res.(map[string]interface{})
+		if !ok || m["success"] != false {
+			t.Errorf("write_draft_message(%q) = %v, want success=false", blockedPath, res)
+		}
+	}
+
+	// 3. DBPath directory is blocked when DataDir is empty.
+	dbOnlyDir := t.TempDir()
+	dbOnlyFile := filepath.Join(dbOnlyDir, "secret-next-to-db.txt")
+	if err := os.WriteFile(dbOnlyFile, []byte("secret"), 0600); err != nil {
+		t.Fatalf("WriteFile(dbOnlyFile) failed: %v", err)
+	}
+	dbOnlyCfg := &config.Config{
+		General: config.GeneralConfig{
+			DataDir: "",
+			DBPath:  filepath.Join(dbOnlyDir, "undined.db"),
+		},
+	}
+	if blocked, _ := isBlockedMCPAttachmentPath(dbOnlyFile, dbOnlyCfg, ""); !blocked {
+		t.Errorf("isBlockedMCPAttachmentPath(%q) with DataDir=\"\" = false, want true", dbOnlyFile)
+	}
+
+	// Custom DBPath outside DataDir is also blocked as a protected file.
+	customDBPath := filepath.Join(workDir, "custom-undined.db")
+	if err := os.WriteFile(customDBPath, []byte("sqlite"), 0600); err != nil {
+		t.Fatalf("WriteFile(customDBPath) failed: %v", err)
+	}
+	customDBCfg := &config.Config{
+		General: config.GeneralConfig{
+			DataDir: t.TempDir(),
+			DBPath:  customDBPath,
+		},
+	}
+	if blocked, _ := isBlockedMCPAttachmentPath(customDBPath, customDBCfg, ""); !blocked {
+		t.Errorf("isBlockedMCPAttachmentPath(%q) outside DataDir = false, want true", customDBPath)
+	}
+
+	// 4. readRegularAttachmentFile rejects symlinks via Lstat + O_NOFOLLOW.
+	regFile := filepath.Join(workDir, "regular.txt")
+	if err := os.WriteFile(regFile, []byte("hello"), 0600); err != nil {
+		t.Fatalf("WriteFile(regFile) failed: %v", err)
+	}
+	symFile := filepath.Join(workDir, "sym.txt")
+	if err := os.Symlink(regFile, symFile); err != nil {
+		t.Fatalf("Symlink failed: %v", err)
+	}
+	if _, err := readRegularAttachmentFile(symFile, symFile, 1024); err == nil {
+		t.Errorf("readRegularAttachmentFile(symlink) succeeded, want error")
+	}
+	if data, err := readRegularAttachmentFile(regFile, regFile, 1024); err != nil || string(data) != "hello" {
+		t.Errorf("readRegularAttachmentFile(regular) = (%q, %v), want (hello, nil)", string(data), err)
+	}
+}

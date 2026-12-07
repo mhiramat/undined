@@ -682,3 +682,136 @@ func (z zeroReader) Read(p []byte) (int, error) {
 	}
 	return len(p), nil
 }
+
+func TestClientRetriesOnceWithForceRefreshOn401(t *testing.T) {
+	t.Parallel()
+
+	t.Run("success_after_single_refresh", func(t *testing.T) {
+		t.Parallel()
+
+		var tokenCalls atomic.Int32
+		oauthSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			tokenCalls.Add(1)
+			writeJSONResponse(t, w, http.StatusOK, map[string]any{
+				"access_token": "refreshed-access-token",
+				"expires_in":   3600,
+			})
+		}))
+		defer oauthSrv.Close()
+
+		var apiCalls atomic.Int32
+		apiSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			n := apiCalls.Add(1)
+			auth := r.Header.Get("Authorization")
+			if n == 1 {
+				if auth != "Bearer stale-access-token" {
+					t.Errorf("first call Authorization = %q, want Bearer stale-access-token", auth)
+				}
+				w.WriteHeader(http.StatusUnauthorized)
+				_, _ = w.Write([]byte(`{"error":{"code":401,"message":"Invalid Credentials"}}`))
+				return
+			}
+			if auth != "Bearer refreshed-access-token" {
+				t.Errorf("retry call Authorization = %q, want Bearer refreshed-access-token", auth)
+			}
+			writeJSONResponse(t, w, http.StatusOK, Profile{EmailAddress: "dev@example.com", HistoryID: "777"})
+		}))
+		defer apiSrv.Close()
+
+		store := NewTokenStore(t.TempDir(), "cid", "csec", Endpoints{TokenURL: oauthSrv.URL}, oauthSrv.Client())
+		if err := store.Save(&StoredToken{
+			AccessToken:  "stale-access-token",
+			RefreshToken: "valid-refresh-token",
+			Expiry:       time.Now().Add(time.Hour),
+		}); err != nil {
+			t.Fatalf("store.Save() error = %v", err)
+		}
+
+		client := NewClient(store, apiSrv.Client())
+		client.SetBaseURL(apiSrv.URL)
+		prof, err := client.GetProfile(context.Background())
+		if err != nil {
+			t.Fatalf("GetProfile() error = %v", err)
+		}
+		if prof.HistoryID != "777" || apiCalls.Load() != 2 || tokenCalls.Load() != 1 {
+			t.Fatalf("prof=%+v apiCalls=%d tokenCalls=%d", prof, apiCalls.Load(), tokenCalls.Load())
+		}
+	})
+
+	t.Run("stops_after_one_401_retry", func(t *testing.T) {
+		t.Parallel()
+
+		var tokenCalls atomic.Int32
+		oauthSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			tokenCalls.Add(1)
+			writeJSONResponse(t, w, http.StatusOK, map[string]any{
+				"access_token": "still-rejected-token",
+				"expires_in":   3600,
+			})
+		}))
+		defer oauthSrv.Close()
+
+		var apiCalls atomic.Int32
+		apiSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			apiCalls.Add(1)
+			w.WriteHeader(http.StatusUnauthorized)
+			_, _ = w.Write([]byte(`{"error":{"code":401,"message":"Unauthorized"}}`))
+		}))
+		defer apiSrv.Close()
+
+		store := NewTokenStore(t.TempDir(), "cid", "csec", Endpoints{TokenURL: oauthSrv.URL}, oauthSrv.Client())
+		if err := store.Save(&StoredToken{
+			AccessToken:  "stale-access-token",
+			RefreshToken: "valid-refresh-token",
+			Expiry:       time.Now().Add(time.Hour),
+		}); err != nil {
+			t.Fatalf("store.Save() error = %v", err)
+		}
+
+		client := NewClient(store, apiSrv.Client())
+		client.SetBaseURL(apiSrv.URL)
+		_, err := client.GetProfile(context.Background())
+		var apiErr *APIError
+		if !errors.As(err, &apiErr) || apiErr.StatusCode != http.StatusUnauthorized {
+			t.Fatalf("GetProfile() error = %v, want 401 APIError", err)
+		}
+		if apiCalls.Load() != 2 || tokenCalls.Load() != 1 {
+			t.Fatalf("apiCalls=%d tokenCalls=%d, want 2 and 1", apiCalls.Load(), tokenCalls.Load())
+		}
+	})
+
+	t.Run("invalid_grant_on_force_refresh_returns_reauth", func(t *testing.T) {
+		t.Parallel()
+
+		oauthSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			writeJSONResponse(t, w, http.StatusBadRequest, map[string]string{
+				"error":             "invalid_grant",
+				"error_description": "Token has been expired or revoked.",
+			})
+		}))
+		defer oauthSrv.Close()
+
+		apiSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusUnauthorized)
+		}))
+		defer apiSrv.Close()
+
+		store := NewTokenStore(t.TempDir(), "cid", "csec", Endpoints{TokenURL: oauthSrv.URL}, oauthSrv.Client())
+		if err := store.Save(&StoredToken{
+			AccessToken:  "stale-access-token",
+			RefreshToken: "revoked-refresh-token",
+			Expiry:       time.Now().Add(time.Hour),
+		}); err != nil {
+			t.Fatalf("store.Save() error = %v", err)
+		}
+
+		client := NewClient(store, apiSrv.Client())
+		client.SetBaseURL(apiSrv.URL)
+		if _, err := client.GetProfile(context.Background()); !errors.Is(err, ErrReauthRequired) {
+			t.Fatalf("GetProfile() error = %v, want ErrReauthRequired", err)
+		}
+		if st := store.Status(); !st.NeedsReauth {
+			t.Errorf("store.Status().NeedsReauth = false, want true")
+		}
+	})
+}

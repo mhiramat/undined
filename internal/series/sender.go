@@ -335,6 +335,9 @@ func rewriteReferencesValue(origVal, cleanOrig, canonicalVerified string) string
 // replaceRootThreadHeaders rewrites In-Reply-To and References headers on follow-up
 // patches when a transport (such as Gmail) assigns a different Message-ID to item 0.
 func replaceRootThreadHeaders(raw, origRootMsgID, verifiedRootMsgID string) string {
+	if strings.ContainsAny(origRootMsgID, "\r\n\x00") || strings.ContainsAny(verifiedRootMsgID, "\r\n\x00") {
+		return raw
+	}
 	cleanOrig := parser.CleanMsgID(origRootMsgID)
 	cleanVerified := parser.CleanMsgID(verifiedRootMsgID)
 	if cleanOrig == "" || cleanVerified == "" || cleanOrig == cleanVerified {
@@ -392,6 +395,9 @@ func extractRawInReplyTo(raw string) string {
 }
 
 func rewriteFollowupRootHeaders(rawToSend string, rootItemSent bool, origRootMsgID, verifiedRootMsgID string) string {
+	if strings.ContainsAny(verifiedRootMsgID, "\r\n\x00") {
+		return rawToSend
+	}
 	cleanVerified := parser.CleanMsgID(verifiedRootMsgID)
 	if cleanVerified == "" {
 		return rawToSend
@@ -437,8 +443,10 @@ func sendSeriesItemRaw(sender service.MailSender, opts seriesSendOpts) (string, 
 			if err != nil {
 				return "", err
 			}
-			if cleanVerified := parser.CleanMsgID(verifiedID); cleanVerified != "" && cleanVerified != parser.CleanMsgID(opts.origRootMsgID) {
-				return "<" + cleanVerified + ">", nil
+			if !strings.ContainsAny(verifiedID, "\r\n\x00") {
+				if cleanVerified := parser.CleanMsgID(verifiedID); cleanVerified != "" && cleanVerified != parser.CleanMsgID(opts.origRootMsgID) {
+					return "<" + cleanVerified + ">", nil
+				}
 			}
 			return "", nil
 		}
