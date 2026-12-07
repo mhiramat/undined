@@ -501,3 +501,21 @@ func (d *Database) UpdatePatchSeriesItemDraftMsgID(seriesID string, seqIndex int
 	d.MarkInProcessWrite()
 	return nil
 }
+
+// UpdatePatchSeriesItemRFCMessageID updates rfc_message_id (for example, when Gmail rewrites item 0's Message-ID).
+func (d *Database) UpdatePatchSeriesItemRFCMessageID(seriesID string, seqIndex int, rfcMsgID string) error {
+	now := time.Now().UTC().Format(time.RFC3339)
+	_, err := d.DB.Exec(`
+		UPDATE patch_series_items
+		SET rfc_message_id = ?
+		WHERE series_id = ? AND seq_index = ?;
+	`, rfcMsgID, seriesID, seqIndex)
+	if err != nil {
+		return fmt.Errorf("update item rfc_message_id %s[%d]: %w", seriesID, seqIndex, err)
+	}
+	if _, err := d.DB.Exec("UPDATE patch_series_drafts SET updated_at = ? WHERE series_id = ?;", now, seriesID); err != nil {
+		return fmt.Errorf("update series timestamp %s: %w", seriesID, err)
+	}
+	d.MarkInProcessWrite()
+	return nil
+}

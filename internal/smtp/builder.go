@@ -234,7 +234,7 @@ func resolveFromHeader(cfg *config.Config, customFrom string, fallbackDefaultEma
 	fromEmail := ""
 	fromName := ""
 	if cfg != nil {
-		fromEmail = sanitizeHeaderValue(cfg.SMTP.FromEmail)
+		fromEmail = sanitizeHeaderValue(cfg.EffectiveSenderEmail())
 		fromName = sanitizeHeaderValue(cfg.SMTP.FromName)
 	}
 	if fromEmail == "" && fallbackDefaultEmail {

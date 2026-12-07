@@ -100,26 +100,42 @@ func (c *Config) UserIdentity() UserIdentity {
 	return id
 }
 
+// EffectiveSenderEmail returns the configured outbound sender email address,
+// preferring [smtp].from_email and falling back to [gmail].email only when
+// Gmail is enabled for sending (enabled && use_for_send).
+func (c *Config) EffectiveSenderEmail() string {
+	if c == nil {
+		return ""
+	}
+	if fromEmail := strings.TrimSpace(c.SMTP.FromEmail); fromEmail != "" {
+		return fromEmail
+	}
+	if c.Gmail.Enabled && c.Gmail.UseForSend {
+		return strings.TrimSpace(c.Gmail.Email)
+	}
+	return ""
+}
+
 // GeneralConfig holds server, storage, and editor settings.
 type GeneralConfig struct {
-	Host                   string `toml:"host" json:"host"`
-	Port                   int    `toml:"port" json:"port"`
-	Debug                  bool   `toml:"debug" json:"debug"`
-	DataDir                string `toml:"data_dir" json:"data_dir"`
-	MaildirPath            string `toml:"maildir_path" json:"maildir_path"`
-	DBPath                 string `toml:"db_path" json:"db_path"`
-	EditorCmd              string `toml:"editor_cmd" json:"editor_cmd"`
-	TerminalCmd            string `toml:"terminal_cmd" json:"terminal_cmd"`
-	ReplyUseExternalEditor bool   `toml:"reply_use_external_editor" json:"reply_use_external_editor"`
-	KernelGitDir           string `toml:"kernel_git_dir" json:"kernel_git_dir"`
-	ComposerWindowMode     string `toml:"composer_window_mode" json:"composer_window_mode"`
+	Host                   string   `toml:"host" json:"host"`
+	Port                   int      `toml:"port" json:"port"`
+	Debug                  bool     `toml:"debug" json:"debug"`
+	DataDir                string   `toml:"data_dir" json:"data_dir"`
+	MaildirPath            string   `toml:"maildir_path" json:"maildir_path"`
+	DBPath                 string   `toml:"db_path" json:"db_path"`
+	EditorCmd              string   `toml:"editor_cmd" json:"editor_cmd"`
+	TerminalCmd            string   `toml:"terminal_cmd" json:"terminal_cmd"`
+	ReplyUseExternalEditor bool     `toml:"reply_use_external_editor" json:"reply_use_external_editor"`
+	KernelGitDir           string   `toml:"kernel_git_dir" json:"kernel_git_dir"`
+	ComposerWindowMode     string   `toml:"composer_window_mode" json:"composer_window_mode"`
 	AllowExternalFonts     bool     `toml:"allow_external_fonts" json:"allow_external_fonts"`
 	AllowedHosts           []string `toml:"allowed_hosts" json:"allowed_hosts"`
 	AllowedOrigins         []string `toml:"allowed_origins" json:"allowed_origins"`
 	BrowserCmd             string   `toml:"browser_cmd" json:"browser_cmd"`
-	LogFile                string `toml:"log_file" json:"log_file"`
-	LogLevel               string `toml:"log_level" json:"log_level"`
-	PIDFile                string `toml:"pid_file" json:"pid_file"`
+	LogFile                string   `toml:"log_file" json:"log_file"`
+	LogLevel               string   `toml:"log_level" json:"log_level"`
+	PIDFile                string   `toml:"pid_file" json:"pid_file"`
 }
 
 // EffectiveEditorCmd returns EditorCmd, falling back to TerminalCmd or DefaultTerminalCmd.

@@ -113,41 +113,56 @@ func NewPollerFromConfig(cfg *config.Config, store *maildir.MaildirStore, db *da
 	}, nil
 }
 
-func initGmailDepsFromConfig(cfg *config.Config, db *database.Database, client *Client, labels *LabelRegistry) (*TokenStore, *Client, *LabelRegistry, error) {
-	var tokenStore *TokenStore
+func initClientFromConfig(cfg *config.Config, client *Client) (*TokenStore, *Client, error) {
 	if client != nil {
-		tokenStore = client.tokenStore
-	} else {
-		dataDir := resolveGmailDataDir(cfg)
-		var clientID, clientSecret string
-		timeout := defaultHTTPTimeout
-		if cfg != nil {
-			id, secret, credErr := cfg.Gmail.ResolveClientCredentials()
-			if credErr != nil {
-				if cfg.Gmail.Enabled {
-					return nil, nil, nil, fmt.Errorf("resolve gmail client credentials: %w", credErr)
-				}
-			} else {
-				clientID = id
-				clientSecret = secret
+		return client.tokenStore, client, nil
+	}
+	dataDir := resolveGmailDataDir(cfg)
+	var clientID, clientSecret string
+	timeout := defaultHTTPTimeout
+	if cfg != nil {
+		id, secret, credErr := cfg.Gmail.ResolveClientCredentials()
+		if credErr != nil {
+			if cfg.Gmail.Enabled {
+				return nil, nil, fmt.Errorf("resolve gmail client credentials: %w", credErr)
 			}
-			if cfg.Gmail.TimeoutSeconds > 0 {
-				timeout = time.Duration(cfg.Gmail.TimeoutSeconds * float64(time.Second))
-			}
+		} else {
+			clientID = id
+			clientSecret = secret
 		}
-		httpClient := NewHardenedHTTPClient(timeout)
-		tokenStore = NewTokenStore(dataDir, clientID, clientSecret, Endpoints{}, httpClient)
-		client = NewClient(tokenStore, httpClient)
+		if cfg.Gmail.TimeoutSeconds > 0 {
+			timeout = time.Duration(cfg.Gmail.TimeoutSeconds * float64(time.Second))
+		}
+	}
+	httpClient := NewHardenedHTTPClient(timeout)
+	tokenStore := NewTokenStore(dataDir, clientID, clientSecret, Endpoints{}, httpClient)
+	client = NewClient(tokenStore, httpClient)
+	return tokenStore, client, nil
+}
+
+func initGmailDepsFromConfig(cfg *config.Config, db *database.Database, client *Client, labels *LabelRegistry) (*TokenStore, *Client, *LabelRegistry, error) {
+	tokenStore, resolvedClient, err := initClientFromConfig(cfg, client)
+	if err != nil {
+		return nil, nil, nil, err
 	}
 
 	if labels == nil {
-		var err error
-		labels, err = NewLabelRegistry(client, db, cfg)
+		labels, err = NewLabelRegistry(resolvedClient, db, cfg)
 		if err != nil {
-			return tokenStore, client, nil, err
+			return tokenStore, resolvedClient, nil, err
 		}
 	}
-	return tokenStore, client, labels, nil
+	return tokenStore, resolvedClient, labels, nil
+}
+
+// TokenStore returns the Poller's OAuth2 TokenStore, or nil if uninitialized.
+func (p *Poller) TokenStore() *TokenStore {
+	if p == nil {
+		return nil
+	}
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	return p.tokenStore
 }
 
 func resolveGmailDataDir(cfg *config.Config) string {

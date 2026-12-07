@@ -713,7 +713,9 @@ func main() {
 	launchHostPort := buildLaunchHostPort(cfg.General.Host, actualPort)
 	tokenURL := fmt.Sprintf("http://%s/?token=%s", launchHostPort, sec.Token)
 
-	if poller != nil {
+	if syncer := daemonRuntime.Syncer; syncer != nil {
+		go syncer.Start(ctx)
+	} else if poller != nil {
 		go poller.Start(ctx)
 	}
 	apiServer.StartDataVersionWatcher(ctx, 2*time.Second)

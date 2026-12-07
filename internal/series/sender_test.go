@@ -2,6 +2,8 @@ package series
 
 import (
 	"bufio"
+	"context"
+	"errors"
 	"fmt"
 	"net"
 	"net/mail"
@@ -16,6 +18,7 @@ import (
 	"undined-go/internal/config"
 	"undined-go/internal/constants"
 	"undined-go/internal/events"
+	"undined-go/internal/service"
 	"undined-go/internal/smtp"
 	"undined-go/internal/storage/database"
 	"undined-go/internal/storage/maildir"
@@ -700,5 +703,370 @@ func TestManagerTypedNilMailSenderAndGmailHostDisplay(t *testing.T) {
 	}
 	if detail.SMTPHost != "Gmail REST API (HTTPS)" {
 		t.Errorf("detail.SMTPHost = %q, want %q", detail.SMTPHost, "Gmail REST API (HTTPS)")
+	}
+}
+
+type mockVerifiedSendCall struct {
+	raw        string
+	recipients []string
+	saveToSent bool
+	viaMethod  string
+}
+
+type mockVerifiedSender struct {
+	mu          sync.Mutex
+	calls       []mockVerifiedSendCall
+	verifiedIDs []string
+	failOnCall  int // 1-based call index to fail; 0 disables failure
+	lastCtx     context.Context
+}
+
+func (m *mockVerifiedSender) SendRawMessageVerifiedContext(ctx context.Context, rawEmail string, recipients []string, saveToSent bool) (string, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.lastCtx = ctx
+	idx := len(m.calls)
+	if m.failOnCall > 0 && idx+1 == m.failOnCall {
+		return "", errors.New("simulated verified send failure")
+	}
+	m.calls = append(m.calls, mockVerifiedSendCall{
+		raw:        rawEmail,
+		recipients: append([]string(nil), recipients...),
+		saveToSent: saveToSent,
+		viaMethod:  "SendRawMessageVerified",
+	})
+	if idx < len(m.verifiedIDs) {
+		return m.verifiedIDs[idx], nil
+	}
+	return "", nil
+}
+
+func (m *mockVerifiedSender) SendRawMessageVerified(rawEmail string, recipients []string, saveToSent bool) (string, error) {
+	return m.SendRawMessageVerifiedContext(context.Background(), rawEmail, recipients, saveToSent)
+}
+
+func (m *mockVerifiedSender) SendRawMessage(rawEmail string, recipients []string) (bool, string, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	idx := len(m.calls)
+	if m.failOnCall > 0 && idx+1 == m.failOnCall {
+		return false, "", errors.New("simulated raw send failure")
+	}
+	m.calls = append(m.calls, mockVerifiedSendCall{
+		raw:        rawEmail,
+		recipients: append([]string(nil), recipients...),
+		saveToSent: true,
+		viaMethod:  "SendRawMessage",
+	})
+	return true, "Email sent successfully", nil
+}
+
+func (m *mockVerifiedSender) SendRawMessageNoSave(rawEmail string, recipients []string) (bool, string, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.calls = append(m.calls, mockVerifiedSendCall{
+		raw:        rawEmail,
+		recipients: append([]string(nil), recipients...),
+		saveToSent: false,
+		viaMethod:  "SendRawMessageNoSave",
+	})
+	return true, "Email sent successfully", nil
+}
+
+func (m *mockVerifiedSender) SendMessage(string, string, string, string, string, string) (bool, string, error) {
+	return true, "Email sent successfully", nil
+}
+
+func (m *mockVerifiedSender) SendMessageWithAttachments(string, string, string, string, string, string, []smtp.Attachment) (bool, string, error) {
+	return true, "Email sent successfully", nil
+}
+
+var (
+	_ service.MailSender              = (*mockVerifiedSender)(nil)
+	_ service.VerifiedMessageIDSender = (*mockVerifiedSender)(nil)
+)
+
+func TestRootMessageIDRewritePropagationAndGmailEmailFallback(t *testing.T) {
+	tmpDir := t.TempDir()
+	db, err := database.NewDatabase(filepath.Join(tmpDir, "test.db"))
+	if err != nil {
+		t.Fatalf("NewDatabase failed: %v", err)
+	}
+	defer db.Close()
+
+	store := maildir.NewMaildirStore(filepath.Join(tmpDir, "maildir"))
+	cfg := config.NewDefaultConfig()
+	cfg.SMTP.FromName = "Kernel Developer"
+	cfg.SMTP.FromEmail = ""
+	cfg.Gmail.Enabled = true
+	cfg.Gmail.UseForSend = true
+	cfg.Gmail.Email = "gmail-dev@kernel.org"
+
+	mockSender := &mockVerifiedSender{
+		verifiedIDs: []string{
+			"<gmail-preview-root@mail.gmail.com>",
+			"<gmail-prod-root@mail.gmail.com>",
+		},
+	}
+	mgr := NewManager(cfg, db, store, mockSender, events.NewHub())
+	fastDelay := 5 * time.Millisecond
+	mgr.delayOverride = &fastDelay
+
+	stageRes, err := mgr.StageSeries(StageSeriesRequest{
+		SeriesKey: "topic/gmail-rewrite:v1",
+		Branch:    "topic/gmail-rewrite",
+		Version:   1,
+		To:        []string{"linux-kernel@vger.kernel.org"},
+		Cc:        []string{"maintainer@kernel.org"},
+		InReplyTo: "<external-parent@kernel.org>",
+		Messages: []StageMessageInput{
+			{
+				Index:         0,
+				IsCoverLetter: true,
+				Subject:       "[PATCH 0/2] tracing: cover",
+				Body:          "Cover letter.\n",
+			},
+			{
+				Index:   1,
+				Subject: "[PATCH 1/2] tracing: disk draft",
+				Body:    "First patch — café.\n\nSigned-off-by: Kernel Developer <gmail-dev@kernel.org>\n---\ndiff --git a/a.c b/a.c\n--- a/a.c\n+++ b/a.c\n@@ -1,1 +1,1 @@\n-\told_1();\n+\tnew_1(); /* café */\n",
+			},
+			{
+				Index:   2,
+				Subject: "[PATCH 2/2] tracing: fallback built path",
+				Body:    "Second patch.\n\nSigned-off-by: Kernel Developer <gmail-dev@kernel.org>\n---\ndiff --git a/b.c b/b.c\n--- a/b.c\n+++ b/b.c\n@@ -1,1 +1,1 @@\n-\told_2();\n+\tnew_2();\n",
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("StageSeries failed: %v", err)
+	}
+
+	// 1. TestSendSelf with blank smtp.from_email must fall back to [gmail].email and propagate rewritten root Message-ID.
+	sentCount, err := mgr.TestSendSelf(stageRes.SeriesID)
+	if err != nil || sentCount != 3 {
+		t.Fatalf("TestSendSelf() = (%d, %v), want (3, nil)", sentCount, err)
+	}
+
+	mockSender.mu.Lock()
+	previewCalls := append([]mockVerifiedSendCall(nil), mockSender.calls...)
+	mockSender.mu.Unlock()
+	if len(previewCalls) != 3 {
+		t.Fatalf("previewCalls = %d, want 3", len(previewCalls))
+	}
+	if previewCalls[0].viaMethod != "SendRawMessageVerified" || previewCalls[0].saveToSent {
+		t.Errorf("previewCalls[0] = (%s, saveToSent=%v), want (SendRawMessageVerified, false)", previewCalls[0].viaMethod, previewCalls[0].saveToSent)
+	}
+	for i, c := range previewCalls {
+		if len(c.recipients) != 1 || c.recipients[0] != "gmail-dev@kernel.org" {
+			t.Errorf("previewCalls[%d].recipients = %v, want [gmail-dev@kernel.org]", i, c.recipients)
+		}
+		parsed, parseErr := mail.ReadMessage(strings.NewReader(c.raw))
+		if parseErr != nil {
+			t.Fatalf("mail.ReadMessage(preview[%d]) failed: %v", i, parseErr)
+		}
+		if gotFrom := parsed.Header.Get("From"); !strings.Contains(gotFrom, "gmail-dev@kernel.org") {
+			t.Errorf("preview[%d] From = %q, want gmail-dev@kernel.org", i, gotFrom)
+		}
+		if i > 0 {
+			if got := parsed.Header.Get("In-Reply-To"); got != "<gmail-preview-root@mail.gmail.com>" {
+				t.Errorf("preview[%d] In-Reply-To = %q, want <gmail-preview-root@mail.gmail.com>", i, got)
+			}
+			if got := parsed.Header.Get("References"); got != "<gmail-preview-root@mail.gmail.com>" {
+				t.Errorf("preview[%d] References = %q, want <gmail-preview-root@mail.gmail.com>", i, got)
+			}
+		}
+	}
+
+	// 2. Production runSequentialSend: fold item 1's disk References header and remove item 2's disk file
+	// so both the Drafts-disk path and buildItemRawEmailWithMeta fallback path are exercised.
+	seriesDraft, err := db.GetPatchSeriesDraft(stageRes.SeriesID)
+	if err != nil || seriesDraft == nil {
+		t.Fatalf("GetPatchSeriesDraft failed: %v", err)
+	}
+	id1, err := strconv.ParseInt(seriesDraft.Items[1].DraftMsgID, 10, 64)
+	if err != nil {
+		t.Fatalf("strconv.ParseInt(item 1 DraftMsgID %q) failed: %v", seriesDraft.Items[1].DraftMsgID, err)
+	}
+	msg1, err := db.GetMessageByID(id1)
+	if err != nil || msg1 == nil {
+		t.Fatalf("GetMessageByID(%d) failed: %v", id1, err)
+	}
+	diskBytes1, err := os.ReadFile(msg1.FilePath)
+	if err != nil {
+		t.Fatalf("ReadFile(%s) failed: %v", msg1.FilePath, err)
+	}
+	foldedRaw1 := strings.Replace(
+		string(diskBytes1),
+		"References: <external-parent@kernel.org> "+stageRes.RootMessageID,
+		"References: <external-parent@kernel.org>\r\n "+stageRes.RootMessageID,
+		1,
+	)
+	if err := os.WriteFile(msg1.FilePath, []byte(foldedRaw1), 0600); err != nil {
+		t.Fatalf("WriteFile(%s) failed: %v", msg1.FilePath, err)
+	}
+
+	id2, err := strconv.ParseInt(seriesDraft.Items[2].DraftMsgID, 10, 64)
+	if err != nil {
+		t.Fatalf("strconv.ParseInt(item 2 DraftMsgID %q) failed: %v", seriesDraft.Items[2].DraftMsgID, err)
+	}
+	msg2, err := db.GetMessageByID(id2)
+	if err != nil || msg2 == nil {
+		t.Fatalf("GetMessageByID(%d) failed: %v", id2, err)
+	}
+	if err := os.Remove(msg2.FilePath); err != nil {
+		t.Fatalf("os.Remove(%s) failed: %v", msg2.FilePath, err)
+	}
+	if err := db.SetMessageFilePath(msg2.ID, ""); err != nil {
+		t.Fatalf("SetMessageFilePath failed: %v", err)
+	}
+
+	// Reset mockSender so index 0 uses <gmail-prod-root@mail.gmail.com>.
+	mockSender.mu.Lock()
+	mockSender.calls = nil
+	mockSender.verifiedIDs = []string{"<gmail-prod-root@mail.gmail.com>"}
+	mockSender.mu.Unlock()
+
+	if err := mgr.StartSend(stageRes.SeriesID); err != nil {
+		t.Fatalf("StartSend failed: %v", err)
+	}
+	mgr.Wait()
+
+	mockSender.mu.Lock()
+	prodCalls := append([]mockVerifiedSendCall(nil), mockSender.calls...)
+	mockSender.mu.Unlock()
+	if len(prodCalls) != 3 {
+		t.Fatalf("prodCalls = %d, want 3", len(prodCalls))
+	}
+	if prodCalls[0].viaMethod != "SendRawMessageVerified" || !prodCalls[0].saveToSent {
+		t.Errorf("prodCalls[0] = (%s, saveToSent=%v), want (SendRawMessageVerified, true)", prodCalls[0].viaMethod, prodCalls[0].saveToSent)
+	}
+	for i := 1; i < 3; i++ {
+		if prodCalls[i].viaMethod != "SendRawMessage" {
+			t.Errorf("prodCalls[%d].viaMethod = %q, want SendRawMessage", i, prodCalls[i].viaMethod)
+		}
+		if strings.Contains(prodCalls[i].raw, "X-Undine-Series-") {
+			t.Errorf("prodCalls[%d] leaked X-Undine-Series-* header", i)
+		}
+		parsed, parseErr := mail.ReadMessage(strings.NewReader(prodCalls[i].raw))
+		if parseErr != nil {
+			t.Fatalf("mail.ReadMessage(prod[%d]) failed: %v", i, parseErr)
+		}
+		if got := parsed.Header.Get("In-Reply-To"); got != "<gmail-prod-root@mail.gmail.com>" {
+			t.Errorf("prod[%d] In-Reply-To = %q, want <gmail-prod-root@mail.gmail.com>", i, got)
+		}
+		wantRefs := "<external-parent@kernel.org> <gmail-prod-root@mail.gmail.com>"
+		if got := parsed.Header.Get("References"); got != wantRefs {
+			t.Errorf("prod[%d] References = %q, want %q", i, got, wantRefs)
+		}
+	}
+	if !strings.Contains(prodCalls[1].raw, "+\tnew_1(); /* café */") {
+		t.Errorf("prod[1] (disk-draft path) altered tab/UTF-8 diff content:\n%s", prodCalls[1].raw)
+	}
+	if !strings.Contains(prodCalls[2].raw, "+\tnew_2();") {
+		t.Errorf("prod[2] (built-in path) altered tab diff content:\n%s", prodCalls[2].raw)
+	}
+}
+
+func TestPauseResumeVerifiedRootMessageIDContinuity(t *testing.T) {
+	tmpDir := t.TempDir()
+	db, err := database.NewDatabase(filepath.Join(tmpDir, "test.db"))
+	if err != nil {
+		t.Fatalf("NewDatabase failed: %v", err)
+	}
+	defer db.Close()
+
+	store := maildir.NewMaildirStore(filepath.Join(tmpDir, "maildir"))
+	cfg := config.NewDefaultConfig()
+	cfg.SMTP.FromName = "Kernel Developer"
+	cfg.SMTP.FromEmail = ""
+	cfg.Gmail.Enabled = true
+	cfg.Gmail.UseForSend = true
+	cfg.Gmail.Email = "gmail-dev@kernel.org"
+
+	mockSender := &mockVerifiedSender{
+		verifiedIDs: []string{"<gmail-paused-root@mail.gmail.com>"},
+		failOnCall:  2, // Item 0 succeeds with rewritten root; item 1 fails before completion.
+	}
+	mgr1 := NewManager(cfg, db, store, mockSender, events.NewHub())
+	fastDelay := 5 * time.Millisecond
+	mgr1.delayOverride = &fastDelay
+
+	stageRes, err := mgr1.StageSeries(StageSeriesRequest{
+		SeriesKey: "topic/pause-resume-gmail:v1",
+		Branch:    "topic/pause-resume-gmail",
+		Version:   1,
+		To:        []string{"linux-kernel@vger.kernel.org"},
+		InReplyTo: "<external-parent@kernel.org>",
+		Messages: []StageMessageInput{
+			{
+				Index:         0,
+				IsCoverLetter: true,
+				Subject:       "[PATCH 0/1] tracing: cover",
+				Body:          "Cover letter.\n",
+			},
+			{
+				Index:   1,
+				Subject: "[PATCH 1/1] tracing: patch one",
+				Body:    "Patch body.\n\nSigned-off-by: Kernel Developer <gmail-dev@kernel.org>\n---\ndiff --git a/a.c b/a.c\n--- a/a.c\n+++ b/a.c\n@@ -1,1 +1,1 @@\n-\told();\n+\tnew();\n",
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("StageSeries failed: %v", err)
+	}
+
+	if err := mgr1.StartSend(stageRes.SeriesID); err != nil {
+		t.Fatalf("mgr1.StartSend failed: %v", err)
+	}
+	mgr1.Wait()
+
+	afterPause, err := db.GetPatchSeriesDraft(stageRes.SeriesID)
+	if err != nil || afterPause == nil {
+		t.Fatalf("GetPatchSeriesDraft after pause failed: %v", err)
+	}
+	if afterPause.Items[0].Status != database.SeriesItemStatusSent {
+		t.Fatalf("item[0].Status = %q, want sent", afterPause.Items[0].Status)
+	}
+	if afterPause.Items[0].RFCMessageID != "<gmail-paused-root@mail.gmail.com>" {
+		t.Fatalf("persisted item[0].RFCMessageID = %q, want <gmail-paused-root@mail.gmail.com>", afterPause.Items[0].RFCMessageID)
+	}
+	if afterPause.Items[1].Status != database.SeriesItemStatusFailed {
+		t.Fatalf("item[1].Status = %q, want failed", afterPause.Items[1].Status)
+	}
+
+	// Resume from a brand-new Manager instance; item 1 is loaded from its untouched Drafts .eml file
+	// which still has In-Reply-To: <old-staged-root>, and must still be rewritten to <gmail-paused-root@mail.gmail.com>.
+	mockSender.mu.Lock()
+	mockSender.failOnCall = 0
+	mockSender.calls = nil
+	mockSender.mu.Unlock()
+
+	mgr2 := NewManager(cfg, db, store, mockSender, events.NewHub())
+	mgr2.delayOverride = &fastDelay
+	if err := mgr2.StartSend(stageRes.SeriesID); err != nil {
+		t.Fatalf("mgr2.StartSend failed: %v", err)
+	}
+	mgr2.Wait()
+
+	mockSender.mu.Lock()
+	resumedCalls := append([]mockVerifiedSendCall(nil), mockSender.calls...)
+	mockSender.mu.Unlock()
+	if len(resumedCalls) != 1 {
+		t.Fatalf("resumedCalls = %d, want 1 (only item 1)", len(resumedCalls))
+	}
+	parsed, parseErr := mail.ReadMessage(strings.NewReader(resumedCalls[0].raw))
+	if parseErr != nil {
+		t.Fatalf("mail.ReadMessage(resumed item 1) failed: %v", parseErr)
+	}
+	if got := parsed.Header.Get("In-Reply-To"); got != "<gmail-paused-root@mail.gmail.com>" {
+		t.Errorf("resumed item 1 In-Reply-To = %q, want <gmail-paused-root@mail.gmail.com>", got)
+	}
+	wantRefs := "<external-parent@kernel.org> <gmail-paused-root@mail.gmail.com>"
+	if got := parsed.Header.Get("References"); got != wantRefs {
+		t.Errorf("resumed item 1 References = %q, want %q", got, wantRefs)
+	}
+	if !strings.Contains(resumedCalls[0].raw, "+\tnew();") {
+		t.Errorf("resumed item 1 altered tab diff content:\n%s", resumedCalls[0].raw)
 	}
 }

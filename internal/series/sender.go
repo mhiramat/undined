@@ -264,6 +264,194 @@ func replaceDateHeader(raw string, ts time.Time) string {
 	})
 }
 
+func unfoldHeaderValues(headerLines []string) map[string]string {
+	values := make(map[string]string)
+	var curKey, curVal string
+	flush := func() {
+		if curKey == "" {
+			return
+		}
+		if _, exists := values[curKey]; !exists {
+			values[curKey] = strings.TrimSpace(curVal)
+		}
+	}
+	for _, line := range headerLines {
+		if len(line) > 0 && (line[0] == ' ' || line[0] == '\t') {
+			if curKey != "" {
+				curVal += " " + strings.TrimSpace(line)
+			}
+			continue
+		}
+		flush()
+		curKey, curVal = "", ""
+		if name, val, ok := strings.Cut(line, ":"); ok {
+			curKey = strings.ToLower(strings.TrimSpace(name))
+			curVal = strings.TrimSpace(val)
+		}
+	}
+	flush()
+	return values
+}
+
+func rewriteInReplyToValue(origVal, cleanOrig, canonicalVerified string) string {
+	ids := parser.ExtractMsgIDs(origVal)
+	if len(ids) == 0 {
+		return canonicalVerified
+	}
+	out := make([]string, 0, len(ids))
+	replaced := false
+	for _, id := range ids {
+		if id == cleanOrig {
+			out = append(out, canonicalVerified)
+			replaced = true
+		} else {
+			out = append(out, "<"+id+">")
+		}
+	}
+	if !replaced {
+		return canonicalVerified
+	}
+	return strings.Join(out, " ")
+}
+
+func rewriteReferencesValue(origVal, cleanOrig, canonicalVerified string) string {
+	ids := parser.ExtractMsgIDs(origVal)
+	out := make([]string, 0, len(ids)+1)
+	replaced := false
+	for _, id := range ids {
+		if id == cleanOrig {
+			out = append(out, canonicalVerified)
+			replaced = true
+		} else {
+			out = append(out, "<"+id+">")
+		}
+	}
+	if !replaced {
+		out = append(out, canonicalVerified)
+	}
+	return strings.Join(out, " ")
+}
+
+// replaceRootThreadHeaders rewrites In-Reply-To and References headers on follow-up
+// patches when a transport (such as Gmail) assigns a different Message-ID to item 0.
+func replaceRootThreadHeaders(raw, origRootMsgID, verifiedRootMsgID string) string {
+	cleanOrig := parser.CleanMsgID(origRootMsgID)
+	cleanVerified := parser.CleanMsgID(verifiedRootMsgID)
+	if cleanOrig == "" || cleanVerified == "" || cleanOrig == cleanVerified {
+		return raw
+	}
+	canonicalVerified := "<" + cleanVerified + ">"
+
+	return transformRawEmailHeaders(raw, func(headerLines []string) []string {
+		unfolded := unfoldHeaderValues(headerLines)
+		newInReply := rewriteInReplyToValue(unfolded["in-reply-to"], cleanOrig, canonicalVerified)
+		newRefs := rewriteReferencesValue(unfolded["references"], cleanOrig, canonicalVerified)
+
+		replacedInReply := false
+		replacedRefs := false
+		kept := filterHeaderFields(headerLines, func(lowerLine, _ string) ([]string, bool) {
+			switch {
+			case strings.HasPrefix(lowerLine, "in-reply-to:"):
+				if replacedInReply {
+					return nil, true
+				}
+				replacedInReply = true
+				return []string{"In-Reply-To: " + newInReply}, false
+			case strings.HasPrefix(lowerLine, "references:"):
+				if replacedRefs {
+					return nil, true
+				}
+				replacedRefs = true
+				return []string{"References: " + newRefs}, false
+			default:
+				return nil, false
+			}
+		})
+		if !replacedInReply {
+			kept = append(kept, "In-Reply-To: "+newInReply)
+		}
+		if !replacedRefs {
+			kept = append(kept, "References: "+newRefs)
+		}
+		return kept
+	})
+}
+
+func extractRawInReplyTo(raw string) string {
+	normalized := strings.ReplaceAll(raw, "\r\n", "\n")
+	headerPart := normalized
+	if sepIdx := strings.Index(normalized, "\n\n"); sepIdx != -1 {
+		headerPart = normalized[:sepIdx]
+	}
+	unfolded := unfoldHeaderValues(strings.Split(headerPart, "\n"))
+	ids := parser.ExtractMsgIDs(unfolded["in-reply-to"])
+	if len(ids) > 0 {
+		return "<" + ids[0] + ">"
+	}
+	return ""
+}
+
+func rewriteFollowupRootHeaders(rawToSend string, rootItemSent bool, origRootMsgID, verifiedRootMsgID string) string {
+	cleanVerified := parser.CleanMsgID(verifiedRootMsgID)
+	if cleanVerified == "" {
+		return rawToSend
+	}
+	targetRoot := origRootMsgID
+	if parser.CleanMsgID(targetRoot) == cleanVerified && rootItemSent {
+		if stale := extractRawInReplyTo(rawToSend); stale != "" && parser.CleanMsgID(stale) != cleanVerified {
+			targetRoot = stale
+		}
+	}
+	return replaceRootThreadHeaders(rawToSend, targetRoot, verifiedRootMsgID)
+}
+
+type contextVerifiedMessageIDSender interface {
+	SendRawMessageVerifiedContext(ctx context.Context, rawEmail string, recipients []string, saveToSent bool) (string, error)
+}
+
+type seriesSendOpts struct {
+	ctx           context.Context
+	raw           string
+	recipients    []string
+	saveToSent    bool
+	isRoot        bool
+	origRootMsgID string
+}
+
+func sendRootVerified(sender service.MailSender, opts seriesSendOpts) (verifiedID string, handled bool, err error) {
+	if s, ok := sender.(contextVerifiedMessageIDSender); ok {
+		id, err := s.SendRawMessageVerifiedContext(opts.ctx, opts.raw, opts.recipients, opts.saveToSent)
+		return id, true, err
+	}
+	if s, ok := sender.(service.VerifiedMessageIDSender); ok {
+		id, err := s.SendRawMessageVerified(opts.raw, opts.recipients, opts.saveToSent)
+		return id, true, err
+	}
+	return "", false, nil
+}
+
+func sendSeriesItemRaw(sender service.MailSender, opts seriesSendOpts) (string, error) {
+	if opts.isRoot {
+		verifiedID, handled, err := sendRootVerified(sender, opts)
+		if handled {
+			if err != nil {
+				return "", err
+			}
+			if cleanVerified := parser.CleanMsgID(verifiedID); cleanVerified != "" && cleanVerified != parser.CleanMsgID(opts.origRootMsgID) {
+				return "<" + cleanVerified + ">", nil
+			}
+			return "", nil
+		}
+	}
+	var err error
+	if opts.saveToSent {
+		_, _, err = sender.SendRawMessage(opts.raw, opts.recipients)
+	} else {
+		_, _, err = sender.SendRawMessageNoSave(opts.raw, opts.recipients)
+	}
+	return "", err
+}
+
 // ValidatePatchDiff performs lightweight, non-blocking sanity checks on a non-cover-letter patch body.
 func ValidatePatchDiff(seqIndex int, body string) []ValidationWarning {
 	warnings := make([]ValidationWarning, 0)
@@ -787,19 +975,16 @@ func (m *Manager) DiscardSeries(seriesID string) error {
 	return nil
 }
 
-// TestSendSelf transmits the series only to smtp.from_email with [TEST] subject prefix
+// TestSendSelf transmits the series only to the configured sender email with [TEST] subject prefix
 // and isolated per-run Message-IDs without writing to Sent, marking items sent, or deleting Drafts files.
 func (m *Manager) TestSendSelf(seriesID string) (int, error) {
 	sender := m.mailSender()
 	if sender == nil {
 		return 0, errors.New("SMTP client not configured")
 	}
-	fromEmail := ""
-	if m.Config != nil {
-		fromEmail = strings.TrimSpace(m.Config.SMTP.FromEmail)
-	}
+	fromEmail := m.fromEmailAddress()
 	if fromEmail == "" {
-		return 0, errors.New("smtp.from_email is not configured")
+		return 0, errors.New("sender email is not configured")
 	}
 
 	if err := m.acquireMutation(seriesID); err != nil {
@@ -818,6 +1003,7 @@ func (m *Manager) TestSendSelf(seriesID string) (int, error) {
 	testNow := time.Now()
 	testTag := smtp.RandomTestSeriesTag()
 	testRootMsgID := ""
+	verifiedRootMsgID := ""
 
 	sentCount := 0
 	for i, item := range series.Items {
@@ -848,8 +1034,22 @@ func (m *Manager) TestSendSelf(seriesID string) (int, error) {
 			false,
 			testNow.Add(time.Duration(i)*time.Second),
 		)
-		if _, _, err := sender.SendRawMessageNoSave(raw, []string{fromEmail}); err != nil {
-			return sentCount, fmt.Errorf("test send item %d failed: %w", item.SeqIndex, err)
+		if i > 0 && verifiedRootMsgID != "" {
+			raw = replaceRootThreadHeaders(raw, testRootMsgID, verifiedRootMsgID)
+		}
+		newVerifiedRoot, sendErr := sendSeriesItemRaw(sender, seriesSendOpts{
+			ctx:           context.Background(),
+			raw:           raw,
+			recipients:    []string{fromEmail},
+			saveToSent:    false,
+			isRoot:        i == 0,
+			origRootMsgID: testRootMsgID,
+		})
+		if sendErr != nil {
+			return sentCount, fmt.Errorf("test send item %d failed: %w", item.SeqIndex, sendErr)
+		}
+		if i == 0 && newVerifiedRoot != "" {
+			verifiedRootMsgID = newVerifiedRoot
 		}
 		sentCount++
 	}
@@ -972,9 +1172,16 @@ func (m *Manager) runSequentialSend(ctx context.Context, seriesID string) {
 	}
 
 	var lastSentDate time.Time
+	verifiedRootMsgID := ""
+	rootItemAlreadySent := totalCount > 0 && series.Items[0].Status == database.SeriesItemStatusSent
 
 	for idx, item := range series.Items {
 		if item.Status == database.SeriesItemStatusSent {
+			if idx == 0 {
+				if clean := parser.CleanMsgID(item.RFCMessageID); clean != "" {
+					verifiedRootMsgID = "<" + clean + ">"
+				}
+			}
 			if item.SentAt != nil && *item.SentAt != "" {
 				if parsed, parseErr := time.Parse(time.RFC3339Nano, *item.SentAt); parseErr == nil {
 					if sentTrunc := parsed.Truncate(time.Second); sentTrunc.After(lastSentDate) {
@@ -1016,6 +1223,9 @@ func (m *Manager) runSequentialSend(ctx context.Context, seriesID string) {
 		if rawToSend == "" {
 			rawToSend, _ = m.buildItemRawEmailWithMeta(series, item, rootMsgID, totalCount, body, false, sendDate)
 		}
+		if idx > 0 && verifiedRootMsgID != "" {
+			rawToSend = rewriteFollowupRootHeaders(rawToSend, rootItemAlreadySent, rootMsgID, verifiedRootMsgID)
+		}
 
 		effTo := mergeUniqueAddrs(series.ToAddrs, item.ExtraTo)
 		effCc := mergeUniqueAddrs(series.CcAddrs, item.ExtraCc)
@@ -1026,7 +1236,21 @@ func (m *Manager) runSequentialSend(ctx context.Context, seriesID string) {
 		if sender == nil {
 			sendErr = errors.New("SMTP client not configured")
 		} else {
-			_, _, sendErr = sender.SendRawMessage(rawToSend, recipients)
+			newVerifiedRoot, err := sendSeriesItemRaw(sender, seriesSendOpts{
+				ctx:           ctx,
+				raw:           rawToSend,
+				recipients:    recipients,
+				saveToSent:    true,
+				isRoot:        idx == 0,
+				origRootMsgID: rootMsgID,
+			})
+			sendErr = err
+			if idx == 0 && sendErr == nil && newVerifiedRoot != "" {
+				verifiedRootMsgID = newVerifiedRoot
+				if dbErr := m.DB.UpdatePatchSeriesItemRFCMessageID(seriesID, item.SeqIndex, verifiedRootMsgID); dbErr != nil {
+					log.Printf("[series] failed to persist verified root Message-ID for %s[%d]: %v", seriesID, item.SeqIndex, dbErr)
+				}
+			}
 		}
 		if sendErr != nil {
 			if dbErr := m.DB.UpdatePatchSeriesItemStatus(seriesID, item.SeqIndex, database.SeriesItemStatusFailed, sendErr.Error(), nil); dbErr != nil {

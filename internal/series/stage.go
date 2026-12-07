@@ -80,8 +80,10 @@ func generateSeriesID() string {
 }
 
 func (m *Manager) fromEmailAddress() string {
-	if m != nil && m.Config != nil && strings.TrimSpace(m.Config.SMTP.FromEmail) != "" {
-		return strings.TrimSpace(m.Config.SMTP.FromEmail)
+	if m != nil && m.Config != nil {
+		if email := m.Config.EffectiveSenderEmail(); email != "" {
+			return email
+		}
 	}
 	return constants.DefaultFromEmail
 }

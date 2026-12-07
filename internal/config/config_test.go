@@ -695,3 +695,40 @@ func TestUserIdentityWithGmail(t *testing.T) {
 		t.Fatalf("fallback PrimaryEmail = %q, want gmail-user@example.com", idFallback.PrimaryEmail)
 	}
 }
+
+func TestEffectiveSenderEmail(t *testing.T) {
+	var nilCfg *Config
+	if got := nilCfg.EffectiveSenderEmail(); got != "" {
+		t.Fatalf("(*Config)(nil).EffectiveSenderEmail() = %q, want empty", got)
+	}
+
+	cfg := NewDefaultConfig()
+	cfg.SMTP.FromEmail = " smtp@kernel.org "
+	cfg.Gmail.Enabled = true
+	cfg.Gmail.UseForSend = true
+	cfg.Gmail.Email = "gmail@kernel.org"
+	if got := cfg.EffectiveSenderEmail(); got != "smtp@kernel.org" {
+		t.Errorf("EffectiveSenderEmail(SMTP set) = %q, want smtp@kernel.org", got)
+	}
+
+	// Dual mode with use_for_send=false must not leak Gmail.Email when SMTP.FromEmail is blank.
+	cfg.SMTP.FromEmail = ""
+	cfg.Gmail.UseForSend = false
+	if got := cfg.EffectiveSenderEmail(); got != "" {
+		t.Errorf("EffectiveSenderEmail(use_for_send=false) = %q, want empty", got)
+	}
+
+	// Disabled Gmail with use_for_send=true must not leak Gmail.Email.
+	cfg.Gmail.Enabled = false
+	cfg.Gmail.UseForSend = true
+	if got := cfg.EffectiveSenderEmail(); got != "" {
+		t.Errorf("EffectiveSenderEmail(enabled=false) = %q, want empty", got)
+	}
+
+	// Gmail enabled + use_for_send=true falls back to Gmail.Email.
+	cfg.Gmail.Enabled = true
+	cfg.Gmail.Email = " gmail@kernel.org "
+	if got := cfg.EffectiveSenderEmail(); got != "gmail@kernel.org" {
+		t.Errorf("EffectiveSenderEmail(gmail send) = %q, want gmail@kernel.org", got)
+	}
+}

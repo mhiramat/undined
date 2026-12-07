@@ -163,6 +163,13 @@ func TestNewPollerFromConfigAndIdleStatus(t *testing.T) {
 	if p.Client == nil || p.Labels == nil || p.tokenStore == nil {
 		t.Fatalf("NewPollerFromConfig() left nil dependencies: client=%v labels=%v tokenStore=%v", p.Client, p.Labels, p.tokenStore)
 	}
+	if p.TokenStore() != p.tokenStore {
+		t.Errorf("p.TokenStore() = %v, want %v", p.TokenStore(), p.tokenStore)
+	}
+	var nilPoller *Poller
+	if nilPoller.TokenStore() != nil {
+		t.Errorf("(*Poller)(nil).TokenStore() != nil")
+	}
 
 	p2 := NewPoller(cfg, md, db, nil, nil)
 	if p2.Client == nil || p2.Labels == nil || p2.tokenStore == nil {
