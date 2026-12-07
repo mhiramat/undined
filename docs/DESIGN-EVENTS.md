@@ -108,6 +108,7 @@ data: {"folder":"INBOX","new_count":3,"timestamp":1761722400}
 | `patch.applied` | Patch Runner (`git am`) | `{"message_id": "string", "success": bool, "output": "string"}` | Display toast notification with patch application status.
 
  |
+| `auth.gmail_updated` | Gmail Auth API (`internal/api/handlers_gmail_auth.go`) / Gmail Poller (`internal/gmail/poller.go`) | Full `GmailAuthStatus` (`{"enabled": bool, "use_for_send": bool, "configured_email": "string", "sync_labels": ["string"], "has_credentials": bool, "auth_state": "string", "authenticated_email": "string", "expires_at": "string", "last_error": "string"}`) or partial poller payload (`{"provider": "gmail", "needs_reauth": bool, "authenticated": bool, "timestamp": int64}`) | `events.js` updates `store.setGmailAuthStatus(...)` (fetching `GET /api/auth/gmail/status` on partial payloads), displays success/warning toasts on `"authenticated"`/`"needs_reauth"`, and calls `debouncedSyncFolders()` on auth success; `FolderPane.js` re-renders Gmail banner and menu controls via `EVENT_GMAIL_AUTH_UPDATED`. |
 | `system.resync_required` | Event Hub (Replay Overflow) | `{"reason": "missed_events", "latest_id": uint64}` | Client missed events while disconnected; trigger full refresh of `GET /api/folders` and current view.
 
  |

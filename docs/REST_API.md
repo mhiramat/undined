@@ -72,6 +72,65 @@ Authenticates a user via web form or JSON payload.
   - `302 Found`: Valid token; redirects to `/` with `Set-Cookie: undine_session=<token>; HttpOnly; SameSite=Strict; Path=/`.
   - `401 Unauthorized`: Invalid token; re-renders login form with error notification.
 
+### `GET /api/auth/gmail/status`
+Returns the current non-secret Gmail OAuth 2.0 configuration and authentication status snapshot without executing `client_secret_cmd` or leaking tokens/secrets.
+
+- **Response Headers**: `Cache-Control: no-store`
+- **Response (`200 OK`)**:
+  ```json
+  {
+    "enabled": true,
+    "use_for_send": true,
+    "configured_email": "dev@example.com",
+    "sync_labels": ["Gmail-INBOX=INBOX", "lkml/trace"],
+    "has_credentials": true,
+    "auth_state": "authenticated",
+    "authenticated_email": "dev@example.com",
+    "expires_at": "2026-12-08T01:54:00Z",
+    "last_error": ""
+  }
+  ```
+- **Fields**:
+  - `auth_state` (string): One of `"disabled"`, `"unconfigured"`, `"auth_in_progress"`, `"needs_reauth"`, `"authenticated"`, or `"unauthenticated"`.
+  - `expires_at` (string, optional): RFC 3339 access token expiry timestamp (omitted when unset).
+  - `last_error` (string): Most recent sanitized OAuth failure message (secret query parameters such as `code`, `state`, `code_verifier`, `access_token`, `refresh_token`, `client_secret`, and `token` are redacted).
+
+### `POST /api/auth/gmail/start`
+Starts an asynchronous single-flight OAuth 2.0 Authorization Code + PKCE (`S256`) loopback authorization session on `127.0.0.1` for the Web UI.
+
+- **CSRF & Header Requirements**: Requires valid `Host`, `Origin`/`Referer` validation, and either `Authorization: Bearer <token>` or session cookie authentication with `Content-Type: application/json` (`415 Unsupported Media Type` if missing on cookie-authenticated `POST`).
+- **Response Headers**: `Cache-Control: no-store`
+- **Request Body** (optional JSON object):
+  ```json
+  {}
+  ```
+- **Response (`200 OK`)**:
+  ```json
+  {
+    "status": "ok",
+    "auth_url": "https://accounts.google.com/o/oauth2/v2/auth?...",
+    "expires_in_sec": 300
+  }
+  ```
+- **Behavior & Errors**:
+  - The client opens `auth_url` in a browser tab/window. Upon loopback callback completion (or timeout/error), the daemon updates the `0600` token store, triggers immediate Gmail sync on success, and emits `auth.gmail_updated` over SSE.
+  - `400 Bad Request`: Invalid JSON payload, Gmail disabled, or OAuth client credentials not configured/unresolvable.
+  - `503 Service Unavailable`: Server is shutting down (`OAuthSessionManager` closed).
+
+### `POST /api/auth/gmail/logout`
+Cancels any active Gmail OAuth flow, best-effort revokes the stored refresh/access token remotely, deletes the local `gmail_oauth_token.json` file, clears poller re-authentication backoff, and emits `auth.gmail_updated` over SSE.
+
+- **CSRF & Header Requirements**: Same as `POST /api/auth/gmail/start` (`Content-Type: application/json` required for cookie-authenticated `POST`).
+- **Response Headers**: `Cache-Control: no-store`
+- **Request Body** (optional JSON object):
+  ```json
+  {
+    "no_revoke": false
+  }
+  ```
+  - `no_revoke` (optional, boolean, default `false`): When `true`, skips remote Google token revocation and only deletes the local token file.
+- **Response (`200 OK`)**: Updated `GmailAuthStatus` JSON snapshot (identical schema to `GET /api/auth/gmail/status`).
+
 ---
 
 ## 3. Server-Sent Events (SSE) Stream
@@ -142,7 +201,7 @@ Real-time SSE notification stream broadcasting state invalidations to web client
 ## 4. Mailbox / Folder Endpoints
 
 ### `GET /api/folders`
-Lists all mailboxes indexed in SQLite and Maildir storage, prepended by the dynamic **`Replies to Me`** virtual folder (`id: -1`, `is_virtual: true`).
+Lists all mailboxes indexed in SQLite and Maildir storage, prepended by the dynamic **`Replies to Me`** virtual folder (`id: -1`, `is_virtual: true`). Remote folders include provider metadata (`sync_provider`, and for Gmail folders `gmail_label_id` and `gmail_history_id`, omitted when empty).
 
 - **Response `200 OK`**:
   ```json
@@ -162,29 +221,41 @@ Lists all mailboxes indexed in SQLite and Maildir storage, prepended by the dyna
       "name": "INBOX",
       "sync_enabled": true,
       "is_imap": true,
+      "sync_provider": "imap",
       "unread_count": 5,
       "total_count": 120
     },
     {
       "id": 2,
+      "name": "Gmail-INBOX",
+      "sync_enabled": true,
+      "is_imap": false,
+      "sync_provider": "gmail",
+      "gmail_label_id": "INBOX",
+      "gmail_history_id": "987654",
+      "unread_count": 2,
+      "total_count": 40
+    },
+    {
+      "id": 3,
       "name": "TODO",
-      "sync_enabled": 0,
+      "sync_enabled": false,
       "is_imap": false,
       "unread_count": 2,
       "total_count": 15
     },
     {
-      "id": 3,
+      "id": 4,
       "name": "b4-imports",
-      "sync_enabled": 0,
+      "sync_enabled": false,
       "is_imap": false,
       "unread_count": 0,
       "total_count": 42
     },
     {
-      "id": 4,
+      "id": 5,
       "name": "AI-reviews",
-      "sync_enabled": 0,
+      "sync_enabled": false,
       "is_imap": false,
       "unread_count": 1,
       "total_count": 8
@@ -402,13 +473,16 @@ Resolves and verifies the current on-disk message/maildir file path. Hydrates mi
   ```
 
 ### `DELETE /api/messages/{message_id_or_db_id}`
-Deletes a message from database indexing and Maildir storage.
+Deletes a message from database indexing and Maildir storage. For Gmail-backed messages in synced (non-local-only) folders, the backend first moves the message to Trash via the Gmail REST API (`users.messages.trash`) and then deletes all Gmail-synced copies from SQLite and Maildir while leaving copies in local-only folders (`TODO`, `b4-imports`, `Drafts`, `Sent`, `AI-reviews`) intact.
 
 - **Response `200 OK`**:
   ```json
   {
     "success": true,
+    "status": "ok",
     "id": 101,
+    "deleted_id": 101,
+    "message_id": "<20261015010203.12345-1-dev@kernel.org>",
     "message": "Message deleted successfully"
   }
   ```
@@ -963,6 +1037,18 @@ Retrieves public, non-sensitive configuration parameters for the frontend client
       "$cl_1": {"tag": "Review", "color": "#f38ba8", "shortcut": "1"},
       "$cl_2": {"tag": "Bug", "color": "#fab387", "shortcut": "2"},
       "$cl_3": {"tag": "Feature", "color": "#a6e3a1", "shortcut": "3"}
+    },
+    "imap_enabled": true,
+    "gmail": {
+      "enabled": true,
+      "use_for_send": true,
+      "configured_email": "dev@example.com",
+      "sync_labels": ["Gmail-INBOX=INBOX", "lkml/trace"],
+      "has_credentials": true,
+      "auth_state": "authenticated",
+      "authenticated_email": "dev@example.com",
+      "expires_at": "2026-12-08T01:54:00Z",
+      "last_error": ""
     },
     "translate": {
       "enabled": false,

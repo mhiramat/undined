@@ -83,7 +83,8 @@ UndineD decouples the traditional MUA into:
 * **Email & MIME Parsing**: `github.com/jhillyerd/enmime` (v1.3.0) & `net/mail`
 * **Protocols**:
   * Selective IMAP: `github.com/emersion/go-imap` (v1.2.1)
-  * Strict Plaintext SMTP: Standard `net/smtp` + `crypto/tls`
+  * Gmail OAuth 2.0 & REST API v1: Standard `net/http` with Authorization Code + PKCE (`S256`) over loopback `127.0.0.1`
+  * Strict Plaintext SMTP: Standard `net/smtp` + `crypto/tls` (or optional Gmail API `users.messages.send`)
   * Model Context Protocol: Native JSON-RPC 2.0 over STDIO
 * **Subprocess Orchestration**: `os/exec` for `b4`, `git`, `agy`, and `$EDITOR`
 
@@ -93,11 +94,14 @@ UndineD decouples the traditional MUA into:
 undined/
 ├── cmd/
 │   └── undined/
-│       └── main.go                  # CLI entrypoint, flag parsing, daemon bootstrap
+│       ├── main.go                  # CLI entrypoint, flag parsing, daemon bootstrap
+│       ├── auth_cmd.go              # `undined auth gmail login|status|logout` CLI commands
+│       └── wire.go                  # Shared BaseRuntime, MCP, and Daemon composition root
 ├── internal/
-│   ├── config/                      # TOML configuration loader and validator
+│   ├── config/                      # TOML configuration loader, formatter, and validator
 │   ├── constants/                   # Shared mailbox names, flags, headers, default ports
 │   ├── security/                    # POSIX 0600 token, DNS rebinding & CSRF protection
+│   ├── service/                     # Shared application services & MultiProviderCoordinator
 │   ├── storage/
 │   │   ├── maildir/                 # Maildir read/write/flags/delete
 │   │   ├── database/                # SQLite connection, DDL, safe migrations, threading
@@ -108,6 +112,7 @@ undined/
 │   │   ├── b4/                      # b4 mbox and git am subprocess wrapper
 │   │   └── review/                  # Background AI review runner (agy --print)
 │   ├── imap/                        # Selective IMAP polling and header summary fetching
+│   ├── gmail/                       # Gmail OAuth2 PKCE, 0600 token store, REST poller & sender
 │   ├── smtp/                        # Strict plain-text SMTP transport with X-Mailer
 │   ├── patchwork/                   # Patchwork REST API v1.4 client
 │   ├── bridge/                      # External terminal editor bridge ($EDITOR)
@@ -280,6 +285,48 @@ When initializing the database (`db.InitDB()`):
 * Supports two-tier synchronization:
   1. Header Summary Mode: fetches `RFC822.HEADER` and flags (`\Seen`, `\Answered`, color flags).
   2. Full Sync Mode: fetches full RFC822 bodies on demand.
+
+### **4.2.1 Gmail OAuth 2.0 + REST API Provider (`internal/gmail`, Multi-Provider Coordinator)**
+* **Multi-Provider Routing (`service.MultiProviderCoordinator`)**:
+  * `[imap].enabled` (default `true`) and `[gmail].enabled` (default `false`) may operate independently or concurrently inside the same daemon. `InitBaseRuntime` invokes `Config.ValidateMailSyncConfig()` to guarantee disjoint local folder ownership between `[imap].sync_folders` and `[gmail].sync_labels`, reject duplicate local/remote mappings, prevent `tag_label_prefix` collisions, and block reserved system or virtual folder names.
+  * Each folder in SQLite records `sync_provider` (`"imap"` or `"gmail"`), and Gmail-backed folders track `gmail_label_id` and `gmail_history_id`. `MultiProviderCoordinator` routes background polling (`Start`), manual full-folder syncs (`SyncFullFolder`), progress/cancellation (`GetSyncStatus`, `CancelFolderSync`), on-demand body hydration (`HydrateRemoteMessage`), read/tag updates (`MarkMessageReadMsg`, `UpdateMessageCustomTagsMsg`), and remote trashing (`TrashRemoteMessage`) to the owning backend.
+  * `[gmail].sync_labels` supports both plain label names (e.g., `"lkml/trace"`) and `"LocalFolder=GmailLabel"` alias mappings (e.g., `"Gmail-INBOX=INBOX"`) via `ParseGmailSyncLabels`, allowing IMAP and Gmail accounts to synchronize their respective inboxes concurrently without folder name collisions.
+  * **Outbound Transport (`service.MailSender` / `service.VerifiedMessageIDSender`)**: When `[gmail].enabled = true` and `[gmail].use_for_send = true`, `BuildDaemonRuntime` selects `gmail.Sender` (`users.messages.send`) instead of `smtp.Client` (and `Config.EffectiveSenderEmail()` falls back from unset or default `FromEmail` to `[gmail].email`). `gmail.Sender` resolves `gmail_thread_id` from local SQLite thread references, fetches server metadata after send to record any Gmail-rewritten `Message-ID`, and updates follow-up patch series `In-Reply-To`/`References` headers (`UpdatePatchSeriesItemRFCMessageID` + `replaceRootThreadHeaders`) so threads remain intact.
+
+* **Configuration (`[imap]` & `[gmail]` in `config.toml`)**:
+  ```toml
+  [imap]
+  enabled = true
+  # ...
+
+  [gmail]
+  enabled = true
+  use_for_send = true
+  email = "dev@example.com"
+  credentials_file = "~/.config/undined/gmail_credentials.json"
+  sync_labels = ["Gmail-INBOX=INBOX", "lkml/trace"]
+  tag_label_prefix = "undine/"
+  poll_interval_seconds = 60
+  timeout_seconds = 30.0
+  ```
+  * Inline `client_id` / `client_secret` / `client_secret_cmd` may be used instead of `credentials_file` if preferred; `client_secret` is automatically redacted as `"[REDACTED]"` in `undined config show`.
+
+* **Google Cloud Console Setup & CLI Authentication**:
+  1. In Google Cloud Console, enable the **Gmail API** (`gmail.googleapis.com`) for your project.
+  2. Configure the **OAuth consent screen** and add the `https://www.googleapis.com/auth/gmail.modify` scope (which covers label synchronization, message modification/trashing, raw download, and `users.messages.send`).
+     * **7-Day Refresh Token Expiration Notice**: While an OAuth consent screen remains in **"Testing"** publishing status for an external user type, Google expires issued refresh tokens after **7 days**, requiring periodic re-authentication. To avoid weekly re-logins, either publish the app to **"In Production"** (for personal/external use, or select **"Internal"** for Google Workspace organizations).
+  3. Under **Credentials → Create Credentials → OAuth client ID**, choose **Desktop app** (`installed` JSON), download the client JSON to `~/.config/undined/gmail_credentials.json` (`chmod 0600`), and point `[gmail].credentials_file` to it.
+  4. Authenticate via CLI or Web UI:
+     * `undined auth gmail login` (supports `--no-browser` for headless/SSH callback URL pasting, `--port`, `--timeout`, `-C`/`--config`) runs an Authorization Code + PKCE (`S256`) flow with a `127.0.0.1` loopback listener and persists tokens atomically (`0600`) to `<data_dir>/gmail_oauth_token.json`.
+     * `undined auth gmail status [--verify]` inspects local token state and optionally validates/refreshes the access token.
+     * `undined auth gmail logout [--no-revoke]` revokes the remote token and removes the local token file.
+     * The Web UI also exposes **Authenticate Gmail** / **Re-authenticate Gmail** / **Logout** controls backed by `/api/auth/gmail/{status,start,logout}` and live `auth.gmail_updated` SSE updates.
+
+* **Sync, Hydration, Trash & Bidirectional Tag Semantics**:
+  * **Header Summary Bootstrap & `users.history.list`**: New Gmail folders bootstrap via `users.messages.list` (`includeSpamTrash=false`) and parallel metadata fetches; subsequent cycles query `users.history.list` from the lowest folder `gmail_history_id`. On HTTP `404` (`ErrHistoryExpired`), `reconcileExpiredHistory` reconciles all missing and removed messages against the full label listing before advancing `gmail_history_id`.
+  * **Verbatim `format=raw` Hydration**: Opening an uncached message calls `GetMessageRaw` (`format=raw`), decoding the raw RFC 5322 bytes directly into Maildir and SQLite without stripping `\t` tabs or normalizing non-ASCII bytes—preserving `is_corrupted` detection for SideDiff integrity.
+  * **Trash Soft-Delete**: Deleting a Gmail-backed message calls `users.messages.trash` first (`TrashMessage`) and purges all Gmail-synced SQLite/Maildir copies while leaving local-only folders (`TODO`, `b4-imports`, `Drafts`, `Sent`, `AI-reviews`) intact.
+  * **Bidirectional Color Tag Sync**: `LabelRegistry` maps Undine color tags (`$cl_1`..`$cl_10`, `$label1`..`$label5`, custom `[tags]`) to Gmail user labels `<tag_label_prefix><Tag>` (default `undine/<Tag>`), mapping hex colors onto Gmail's official label palette (`MapToLabelColor`) on label creation and draining `--mcp-stdio` `imap_sync_queue` entries via `ListPendingGmailSyncQueueAfter`.
 
 ### **4.3 b4 & Git Integration (`internal/lkml/b4`)**
 * Detects missing parent threads by inspecting `In-Reply-To` and `References`.
