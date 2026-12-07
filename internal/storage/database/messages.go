@@ -26,6 +26,8 @@ type Message struct {
 	FolderID             int64   `json:"folder_id"`
 	FolderName           string  `json:"folder_name,omitempty"`
 	IMAPUID              *uint32 `json:"imap_uid,omitempty"`
+	GmailMsgID           string  `json:"gmail_msg_id,omitempty"`
+	GmailThreadID        string  `json:"gmail_thread_id,omitempty"`
 	FilePath             string  `json:"file_path"`
 	Subject              string  `json:"subject"`
 	FromName             string  `json:"from_name"`
@@ -89,6 +91,8 @@ type MessageRecord struct {
 	MessageID        string
 	FolderID         int64
 	IMAPUID          *uint32
+	GmailMsgID       string
+	GmailThreadID    string
 	FilePath         string
 	Subject          string
 	FromName         string
@@ -106,6 +110,11 @@ type MessageRecord struct {
 	HasNotes         bool
 	Flags            string
 	ReviewCommitID   string
+}
+
+// HasRemoteRef reports whether the message is backed by a remote IMAP UID or Gmail message ID.
+func (m *Message) HasRemoteRef() bool {
+	return m != nil && ((m.IMAPUID != nil && *m.IMAPUID > 0) || m.GmailMsgID != "")
 }
 
 // InheritCustomTags merges custom color tag flags already set on other folder
@@ -189,13 +198,15 @@ func (d *Database) UpsertMessage(rec MessageRecord) (int64, error) {
 	}
 	query := `
 	INSERT INTO messages (
-		message_id, folder_id, imap_uid, file_path, subject, from_name, from_addr,
+		message_id, folder_id, imap_uid, gmail_msg_id, gmail_thread_id, file_path, subject, from_name, from_addr,
 		to_addr, cc_addr, date, epoch_timestamp, in_reply_to, references_header,
 		body_plain, is_patch, is_read, is_replied, has_notes, flags
-	) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+	) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 	ON CONFLICT(folder_id, message_id) DO UPDATE SET
 		file_path = excluded.file_path,
 		imap_uid = COALESCE(excluded.imap_uid, messages.imap_uid),
+		gmail_msg_id = CASE WHEN excluded.gmail_msg_id != '' THEN excluded.gmail_msg_id ELSE COALESCE(messages.gmail_msg_id, '') END,
+		gmail_thread_id = CASE WHEN excluded.gmail_thread_id != '' THEN excluded.gmail_thread_id ELSE COALESCE(messages.gmail_thread_id, '') END,
 		subject = excluded.subject,
 		from_name = excluded.from_name,
 		from_addr = excluded.from_addr,
@@ -217,6 +228,8 @@ func (d *Database) UpsertMessage(rec MessageRecord) (int64, error) {
 		rec.MessageID,
 		rec.FolderID,
 		rec.IMAPUID,
+		rec.GmailMsgID,
+		rec.GmailThreadID,
 		rec.FilePath,
 		rec.Subject,
 		rec.FromName,
@@ -240,7 +253,7 @@ func (d *Database) UpsertMessage(rec MessageRecord) (int64, error) {
 	return d.finalizeUpsertMessage(rec.FolderID, rec.MessageID, rec.ToAddr, rec.CcAddr, rec.Flags, "message")
 }
 
-// UpsertHeaderSummary inserts or updates an unhydrated IMAP header summary row in SQLite.
+// UpsertHeaderSummary inserts or updates an unhydrated remote header summary row in SQLite.
 func (d *Database) UpsertHeaderSummary(rec MessageRecord) (int64, error) {
 	if d == nil || d.DB == nil {
 		return 0, fmt.Errorf("database is not initialized")
@@ -260,24 +273,35 @@ func (d *Database) UpsertHeaderSummary(rec MessageRecord) (int64, error) {
 
 	query := `
 	INSERT INTO messages (
-		message_id, folder_id, imap_uid, file_path, subject, from_name, from_addr,
+		message_id, folder_id, imap_uid, gmail_msg_id, gmail_thread_id, file_path, subject, from_name, from_addr,
 		to_addr, cc_addr, date, epoch_timestamp, in_reply_to, references_header,
 		body_plain, is_patch, is_read, is_replied, has_notes, flags, review_commit_id
-	) VALUES (?, ?, ?, '', ?, ?, ?, ?, ?, ?, ?, ?, ?, '', 0, ?, ?, 0, ?, ?)
+	) VALUES (?, ?, ?, ?, ?, '', ?, ?, ?, ?, ?, ?, ?, ?, ?, '', 0, ?, ?, 0, ?, ?)
 	ON CONFLICT(folder_id, message_id) DO UPDATE SET
 		imap_uid = COALESCE(excluded.imap_uid, messages.imap_uid),
+		gmail_msg_id = CASE
+			WHEN excluded.gmail_msg_id != '' THEN excluded.gmail_msg_id
+			ELSE COALESCE(messages.gmail_msg_id, '')
+		END,
+		gmail_thread_id = CASE
+			WHEN excluded.gmail_thread_id != '' THEN excluded.gmail_thread_id
+			ELSE COALESCE(messages.gmail_thread_id, '')
+		END,
 		file_path = CASE
-			WHEN excluded.imap_uid IS NOT NULL AND messages.imap_uid IS NOT NULL AND excluded.imap_uid != messages.imap_uid
+			WHEN (excluded.imap_uid IS NOT NULL AND messages.imap_uid IS NOT NULL AND excluded.imap_uid != messages.imap_uid)
+			  OR (excluded.gmail_msg_id != '' AND COALESCE(messages.gmail_msg_id, '') != '' AND excluded.gmail_msg_id != messages.gmail_msg_id)
 			THEN ''
 			ELSE messages.file_path
 		END,
 		body_plain = CASE
-			WHEN excluded.imap_uid IS NOT NULL AND messages.imap_uid IS NOT NULL AND excluded.imap_uid != messages.imap_uid
+			WHEN (excluded.imap_uid IS NOT NULL AND messages.imap_uid IS NOT NULL AND excluded.imap_uid != messages.imap_uid)
+			  OR (excluded.gmail_msg_id != '' AND COALESCE(messages.gmail_msg_id, '') != '' AND excluded.gmail_msg_id != messages.gmail_msg_id)
 			THEN ''
 			ELSE messages.body_plain
 		END,
 		is_patch = CASE
-			WHEN excluded.imap_uid IS NOT NULL AND messages.imap_uid IS NOT NULL AND excluded.imap_uid != messages.imap_uid
+			WHEN (excluded.imap_uid IS NOT NULL AND messages.imap_uid IS NOT NULL AND excluded.imap_uid != messages.imap_uid)
+			  OR (excluded.gmail_msg_id != '' AND COALESCE(messages.gmail_msg_id, '') != '' AND excluded.gmail_msg_id != messages.gmail_msg_id)
 			THEN 0
 			ELSE messages.is_patch
 		END,
@@ -299,7 +323,8 @@ func (d *Database) UpsertHeaderSummary(rec MessageRecord) (int64, error) {
 
 	res, err := d.DB.Exec(
 		query,
-		rec.MessageID, rec.FolderID, rec.IMAPUID, rec.Subject, rec.FromName, rec.FromAddr,
+		rec.MessageID, rec.FolderID, rec.IMAPUID, rec.GmailMsgID, rec.GmailThreadID,
+		rec.Subject, rec.FromName, rec.FromAddr,
 		rec.ToAddr, rec.CcAddr, rec.Date, rec.EpochTimestamp, rec.InReplyTo,
 		rec.ReferencesHeader, readVal, repliedVal, rec.Flags, revCommit,
 	)
@@ -335,13 +360,15 @@ func scanMessageWithExtras(row interface {
 	var m Message
 	var uid sql.NullInt64
 	var isPatch, isRead, isReplied, hasNotes any
+	var gmailMsgID, gmailThreadID sql.NullString
 	var subject, fromName, fromAddr, toAddr, ccAddr sql.NullString
 	var date, inReplyTo, refsHdr, bodyPlain, flags, revCommit sql.NullString
 	var epochTS sql.NullInt64
 
-	dest := make([]any, 0, 23+len(extraDest))
+	dest := make([]any, 0, 25+len(extraDest))
 	dest = append(dest,
-		&m.ID, &m.MessageID, &m.FolderID, &m.FolderName, &uid, &m.FilePath,
+		&m.ID, &m.MessageID, &m.FolderID, &m.FolderName, &uid,
+		&gmailMsgID, &gmailThreadID, &m.FilePath,
 		&subject, &fromName, &fromAddr, &toAddr, &ccAddr,
 		&date, &epochTS, &inReplyTo, &refsHdr,
 		&bodyPlain, &isPatch, &isRead, &isReplied, &hasNotes,
@@ -358,6 +385,8 @@ func scanMessageWithExtras(row interface {
 		u := uint32(uid.Int64)
 		m.IMAPUID = &u
 	}
+	m.GmailMsgID = gmailMsgID.String
+	m.GmailThreadID = gmailThreadID.String
 	m.Subject = subject.String
 	m.FromName = fromName.String
 	m.FromAddr = fromAddr.String
@@ -393,7 +422,8 @@ func scanMessageWithExtras(row interface {
 }
 
 const messageSelectColumnsWithoutBody = `
-	m.id, m.message_id, m.folder_id, f.name AS folder_name, m.imap_uid, m.file_path,
+	m.id, m.message_id, m.folder_id, f.name AS folder_name, m.imap_uid,
+	COALESCE(m.gmail_msg_id, ''), COALESCE(m.gmail_thread_id, ''), m.file_path,
 	m.subject, m.from_name, m.from_addr, m.to_addr, m.cc_addr,
 	m.date, m.epoch_timestamp, m.in_reply_to, m.references_header,
 	'' AS body_plain, m.is_patch, m.is_read, m.is_replied, m.has_notes,
@@ -456,7 +486,8 @@ func (d *Database) ListMessagesForRepliesToMe() ([]*RepliesCandidate, error) {
 }
 
 const messageSelectColumns = `
-	m.id, m.message_id, m.folder_id, f.name AS folder_name, m.imap_uid, m.file_path,
+	m.id, m.message_id, m.folder_id, f.name AS folder_name, m.imap_uid,
+	COALESCE(m.gmail_msg_id, ''), COALESCE(m.gmail_thread_id, ''), m.file_path,
 	m.subject, m.from_name, m.from_addr, m.to_addr, m.cc_addr,
 	m.date, m.epoch_timestamp, m.in_reply_to, m.references_header,
 	m.body_plain, m.is_patch, m.is_read, m.is_replied, m.has_notes,
@@ -857,8 +888,8 @@ func (d *Database) DeleteMessagesByIMAPUIDs(folderID int64, uids []uint32) ([]*M
 	return deleted, nil
 }
 
-// DeleteMessagesWithoutIMAPUID removes any messages in the specified folder that do not have an IMAP UID.
-func (d *Database) DeleteMessagesWithoutIMAPUID(folderID int64) ([]*Message, error) {
+// deleteMessagesByFolderCondition removes messages in folderID matching wherePredicate, returning deleted records.
+func (d *Database) deleteMessagesByFolderCondition(folderID int64, wherePredicate string) ([]*Message, error) {
 	tx, err := d.DB.Begin()
 	if err != nil {
 		return []*Message{}, fmt.Errorf("failed to begin delete transaction: %w", err)
@@ -869,8 +900,8 @@ func (d *Database) DeleteMessagesWithoutIMAPUID(folderID int64) ([]*Message, err
 		SELECT %s
 		FROM messages m
 		JOIN folders f ON m.folder_id = f.id
-		WHERE m.folder_id = ? AND (m.imap_uid IS NULL OR m.imap_uid = 0);
-	`, messageSelectColumns)
+		WHERE m.folder_id = ? AND (%s);
+	`, messageSelectColumns, wherePredicate)
 
 	rows, err := tx.Query(query, folderID)
 	if err != nil {
@@ -888,13 +919,19 @@ func (d *Database) DeleteMessagesWithoutIMAPUID(folderID int64) ([]*Message, err
 	if err := rows.Err(); err != nil {
 		return []*Message{}, err
 	}
-	rows.Close()
+	if err := rows.Close(); err != nil {
+		return []*Message{}, err
+	}
 
-	res, delErr := tx.Exec("DELETE FROM messages WHERE folder_id = ? AND (imap_uid IS NULL OR imap_uid = 0);", folderID)
+	delSQL := fmt.Sprintf("DELETE FROM messages WHERE folder_id = ? AND (%s);", wherePredicate)
+	res, delErr := tx.Exec(delSQL, folderID)
 	if delErr != nil {
 		return []*Message{}, delErr
 	}
-	rowsAffected, _ := res.RowsAffected()
+	rowsAffected, raErr := res.RowsAffected()
+	if raErr != nil {
+		return []*Message{}, fmt.Errorf("failed to inspect affected rows: %w", raErr)
+	}
 
 	if err := tx.Commit(); err != nil {
 		return []*Message{}, fmt.Errorf("failed to commit delete transaction: %w", err)
@@ -904,6 +941,244 @@ func (d *Database) DeleteMessagesWithoutIMAPUID(folderID int64) ([]*Message, err
 		d.MarkInProcessWrite()
 	}
 	return deleted, nil
+}
+
+// DeleteMessagesWithoutIMAPUID removes any messages in the specified folder that do not have an IMAP UID.
+func (d *Database) DeleteMessagesWithoutIMAPUID(folderID int64) ([]*Message, error) {
+	return d.deleteMessagesByFolderCondition(folderID, "imap_uid IS NULL OR imap_uid = 0")
+}
+
+// DeleteMessagesWithoutRemoteRef removes any messages in the specified folder that lack both an IMAP UID and a Gmail message ID.
+func (d *Database) DeleteMessagesWithoutRemoteRef(folderID int64) ([]*Message, error) {
+	return d.deleteMessagesByFolderCondition(folderID, "(imap_uid IS NULL OR imap_uid = 0) AND COALESCE(gmail_msg_id, '') = ''")
+}
+
+// GetFolderGmailMsgIDs retrieves all known Gmail message IDs for a folder.
+func (d *Database) GetFolderGmailMsgIDs(folderID int64) ([]string, error) {
+	rows, err := d.DB.Query(
+		"SELECT gmail_msg_id FROM messages WHERE folder_id = ? AND gmail_msg_id IS NOT NULL AND gmail_msg_id != '';",
+		folderID,
+	)
+	if err != nil {
+		return []string{}, err
+	}
+	defer rows.Close()
+
+	ids := make([]string, 0)
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			return []string{}, err
+		}
+		ids = append(ids, id)
+	}
+	if err := rows.Err(); err != nil {
+		return []string{}, err
+	}
+	return ids, nil
+}
+
+// GetMessagesByGmailMsgID retrieves all message rows across all folders matching the given Gmail message ID.
+func (d *Database) GetMessagesByGmailMsgID(gmailMsgID string) ([]*Message, error) {
+	if gmailMsgID == "" {
+		return []*Message{}, nil
+	}
+	query := fmt.Sprintf(`
+		SELECT %s
+		FROM messages m
+		JOIN folders f ON m.folder_id = f.id
+		WHERE m.gmail_msg_id = ?
+		ORDER BY m.id ASC;
+	`, messageSelectColumns)
+	rows, err := d.DB.Query(query, gmailMsgID)
+	if err != nil {
+		return []*Message{}, err
+	}
+	defer rows.Close()
+
+	result := make([]*Message, 0)
+	for rows.Next() {
+		m, scanErr := scanMessage(rows)
+		if scanErr != nil {
+			return []*Message{}, scanErr
+		}
+		result = append(result, m)
+	}
+	if err := rows.Err(); err != nil {
+		return []*Message{}, err
+	}
+	return result, nil
+}
+
+// DeleteMessagesByGmailMsgIDs removes messages in folderID matching the given Gmail message IDs, returning deleted records.
+func (d *Database) DeleteMessagesByGmailMsgIDs(folderID int64, ids []string) ([]*Message, error) {
+	if len(ids) == 0 {
+		return []*Message{}, nil
+	}
+
+	tx, err := d.DB.Begin()
+	if err != nil {
+		return []*Message{}, fmt.Errorf("failed to begin delete transaction: %w", err)
+	}
+	defer tx.Rollback()
+
+	deleted := make([]*Message, 0, len(ids))
+	query := fmt.Sprintf(`
+		SELECT %s
+		FROM messages m
+		JOIN folders f ON m.folder_id = f.id
+		WHERE m.folder_id = ? AND m.gmail_msg_id = ?;
+	`, messageSelectColumns)
+
+	var anyDeleted bool
+	for _, gid := range ids {
+		if gid == "" {
+			continue
+		}
+		msg, scanErr := scanMessage(tx.QueryRow(query, folderID, gid))
+		res, delErr := tx.Exec("DELETE FROM messages WHERE folder_id = ? AND gmail_msg_id = ?;", folderID, gid)
+		if delErr != nil {
+			return []*Message{}, delErr
+		}
+		rowsAffected, raErr := res.RowsAffected()
+		if raErr != nil {
+			return []*Message{}, fmt.Errorf("failed to inspect affected rows: %w", raErr)
+		}
+		if rowsAffected > 0 {
+			anyDeleted = true
+			if scanErr == nil && msg != nil {
+				deleted = append(deleted, msg)
+			} else {
+				deleted = append(deleted, &Message{
+					FolderID:   folderID,
+					GmailMsgID: gid,
+				})
+			}
+		}
+	}
+
+	if err := tx.Commit(); err != nil {
+		return []*Message{}, fmt.Errorf("failed to commit delete transaction: %w", err)
+	}
+	if anyDeleted {
+		d.MarkInProcessWrite()
+	}
+	return deleted, nil
+}
+
+// DeleteGmailSyncedCopiesByGmailMsgID deletes all remote-synced message rows matching gmailMsgID
+// in non-local-only folders, preserving copies in local-only folders (e.g. TODO, b4-imports, Sent).
+func (d *Database) DeleteGmailSyncedCopiesByGmailMsgID(gmailMsgID string) ([]*Message, error) {
+	if gmailMsgID == "" {
+		return []*Message{}, nil
+	}
+
+	tx, err := d.DB.Begin()
+	if err != nil {
+		return []*Message{}, fmt.Errorf("failed to begin delete transaction: %w", err)
+	}
+	defer tx.Rollback()
+
+	query := fmt.Sprintf(`
+		SELECT %s
+		FROM messages m
+		JOIN folders f ON m.folder_id = f.id
+		WHERE m.gmail_msg_id = ?
+		ORDER BY m.id ASC;
+	`, messageSelectColumns)
+
+	rows, err := tx.Query(query, gmailMsgID)
+	if err != nil {
+		return []*Message{}, err
+	}
+	defer rows.Close()
+
+	deleted := make([]*Message, 0)
+	for rows.Next() {
+		msg, scanErr := scanMessage(rows)
+		if scanErr != nil {
+			return []*Message{}, scanErr
+		}
+		if !IsLocalOnlyFolder(msg.FolderName) {
+			deleted = append(deleted, msg)
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return []*Message{}, err
+	}
+	if err := rows.Close(); err != nil {
+		return []*Message{}, err
+	}
+
+	for _, msg := range deleted {
+		if _, delErr := tx.Exec("DELETE FROM messages WHERE id = ?;", msg.ID); delErr != nil {
+			return []*Message{}, delErr
+		}
+	}
+
+	if err := tx.Commit(); err != nil {
+		return []*Message{}, fmt.Errorf("failed to commit delete transaction: %w", err)
+	}
+	if len(deleted) > 0 {
+		d.MarkInProcessWrite()
+	}
+	return deleted, nil
+}
+
+// GmailTagLabel maps a local Undine tag key to its Gmail label ID and display name.
+type GmailTagLabel struct {
+	TagKey         string `json:"tag_key"`
+	GmailLabelID   string `json:"gmail_label_id"`
+	GmailLabelName string `json:"gmail_label_name"`
+	UpdatedAt      int64  `json:"updated_at"`
+}
+
+// UpsertGmailTagLabel inserts or updates a tag-key to Gmail-label mapping.
+func (d *Database) UpsertGmailTagLabel(tagKey, labelID, labelName string) error {
+	if d == nil || d.DB == nil {
+		return fmt.Errorf("database is not initialized")
+	}
+	_, err := d.DB.Exec(`
+		INSERT INTO gmail_tag_labels (tag_key, gmail_label_id, gmail_label_name, updated_at)
+		VALUES (?, ?, ?, ?)
+		ON CONFLICT(tag_key) DO UPDATE SET
+			gmail_label_id = excluded.gmail_label_id,
+			gmail_label_name = excluded.gmail_label_name,
+			updated_at = excluded.updated_at;
+	`, tagKey, labelID, labelName, time.Now().Unix())
+	if err == nil {
+		d.MarkInProcessWrite()
+	}
+	return err
+}
+
+// ListGmailTagLabels returns all persisted tag-to-Gmail-label mappings ordered by tag key.
+func (d *Database) ListGmailTagLabels() ([]GmailTagLabel, error) {
+	if d == nil || d.DB == nil {
+		return []GmailTagLabel{}, fmt.Errorf("database is not initialized")
+	}
+	rows, err := d.DB.Query(`
+		SELECT tag_key, gmail_label_id, gmail_label_name, updated_at
+		FROM gmail_tag_labels
+		ORDER BY tag_key ASC;
+	`)
+	if err != nil {
+		return []GmailTagLabel{}, err
+	}
+	defer rows.Close()
+
+	labels := make([]GmailTagLabel, 0)
+	for rows.Next() {
+		var l GmailTagLabel
+		if err := rows.Scan(&l.TagKey, &l.GmailLabelID, &l.GmailLabelName, &l.UpdatedAt); err != nil {
+			return []GmailTagLabel{}, err
+		}
+		labels = append(labels, l)
+	}
+	if err := rows.Err(); err != nil {
+		return []GmailTagLabel{}, err
+	}
+	return labels, nil
 }
 
 // ReviewedMessage represents the original patch email or AI review linked to an email.

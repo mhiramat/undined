@@ -27,12 +27,12 @@ func hasRepliedFlagToken(flags string) bool {
 	return false
 }
 
-func ensureRepliedFlagToken(flags string, isIMAP bool) string {
+func ensureRepliedFlagToken(flags string, isRemote bool) string {
 	if hasRepliedFlagToken(flags) {
 		return flags
 	}
 	tokens := strings.Fields(flags)
-	if isIMAP {
+	if isRemote {
 		tokens = append(tokens, `\Answered`)
 	} else {
 		tokens = append(tokens, constants.FlagReplied)
@@ -60,7 +60,25 @@ func New(db *database.Database, md *maildir.MaildirStore) *Store {
 	}
 }
 
+type remoteRef struct {
+	imapUID       *uint32
+	gmailMsgID    string
+	gmailThreadID string
+}
+
+func (r remoteRef) isRemote() bool {
+	return (r.imapUID != nil && *r.imapUID > 0) || r.gmailMsgID != ""
+}
+
 func (s *Store) indexEmailFile(folderID int64, filePath string, imapUID ...uint32) (int64, string, error) {
+	var uidVal *uint32
+	if len(imapUID) > 0 && imapUID[0] > 0 {
+		uidVal = &imapUID[0]
+	}
+	return s.indexEmailFileWithRemote(folderID, filePath, remoteRef{imapUID: uidVal})
+}
+
+func (s *Store) indexEmailFileWithRemote(folderID int64, filePath string, ref remoteRef) (int64, string, error) {
 	if s == nil || s.DB == nil || s.DB.DB == nil {
 		return 0, filePath, fmt.Errorf("mailstore database is not initialized")
 	}
@@ -75,19 +93,18 @@ func (s *Store) indexEmailFile(folderID int64, filePath string, imapUID ...uint3
 		return 0, filePath, fmt.Errorf("failed to parse email file %s: %w", filePath, err)
 	}
 
-	var uidVal *uint32
-	if len(imapUID) > 0 && imapUID[0] > 0 {
-		uidVal = &imapUID[0]
-	}
-
 	flags := maildir.ExtractFlags(filePath)
 	isRead := maildir.IsRead(filePath)
 	isReplied := maildir.IsReplied(filePath)
 
 	msgID := mailid.CleanMsgID(parsed.MessageID)
 	if msgID == "" {
-		// Fallback for draft or synthesized emails without Message-ID
-		msgID = fmt.Sprintf("undine-%d-%d@local", folderID, parsed.EpochTimestamp)
+		// Fallback for draft or synthesized emails without Message-ID.
+		if ref.gmailMsgID != "" {
+			msgID = fmt.Sprintf("gen-gmail-%d-%s", folderID, ref.gmailMsgID)
+		} else {
+			msgID = fmt.Sprintf("undine-%d-%d@local", folderID, parsed.EpochTimestamp)
+		}
 	}
 	if !isReplied && s.DB.HasRepliedEvidence(msgID) {
 		isReplied = true
@@ -110,7 +127,9 @@ func (s *Store) indexEmailFile(folderID int64, filePath string, imapUID ...uint3
 	id, err := s.DB.UpsertMessage(database.MessageRecord{
 		MessageID:        msgID,
 		FolderID:         folderID,
-		IMAPUID:          uidVal,
+		IMAPUID:          ref.imapUID,
+		GmailMsgID:       ref.gmailMsgID,
+		GmailThreadID:    ref.gmailThreadID,
 		FilePath:         filePath,
 		Subject:          parsed.Subject,
 		FromName:         parsed.FromName,
@@ -138,9 +157,17 @@ func (s *Store) IndexEmailFile(folderID int64, filePath string, imapUID ...uint3
 	return id, err
 }
 
-// InsertHeaderSummary parses lightweight IMAP header bytes and persists a
-// header-only message summary without a backing body file.
-func (s *Store) InsertHeaderSummary(folderID int64, imapUID uint32, headersBytes []byte, isRead bool, flags string) (int64, error) {
+// IndexGmailEmailFile reads a raw .eml file downloaded from Gmail, parses it,
+// synchronizes replied and custom tag metadata across folders, and persists it with Gmail IDs.
+func (s *Store) IndexGmailEmailFile(folderID int64, filePath, gmailMsgID, gmailThreadID string) (int64, error) {
+	id, _, err := s.indexEmailFileWithRemote(folderID, filePath, remoteRef{
+		gmailMsgID:    gmailMsgID,
+		gmailThreadID: gmailThreadID,
+	})
+	return id, err
+}
+
+func (s *Store) insertHeaderSummaryWithRemote(folderID int64, ref remoteRef, headersBytes []byte, isRead bool, flags string) (int64, error) {
 	if s == nil || s.DB == nil || s.DB.DB == nil {
 		return 0, fmt.Errorf("mailstore database is not initialized")
 	}
@@ -152,13 +179,19 @@ func (s *Store) InsertHeaderSummary(folderID int64, imapUID uint32, headersBytes
 
 	msgID := mailid.CleanMsgID(parsed.MessageID)
 	if msgID == "" {
-		msgID = fmt.Sprintf("gen-imap-%d-%d", folderID, imapUID)
+		if ref.imapUID != nil && *ref.imapUID > 0 {
+			msgID = fmt.Sprintf("gen-imap-%d-%d", folderID, *ref.imapUID)
+		} else if ref.gmailMsgID != "" {
+			msgID = fmt.Sprintf("gen-gmail-%d-%s", folderID, ref.gmailMsgID)
+		} else {
+			msgID = fmt.Sprintf("gen-remote-%d-%d", folderID, parsed.EpochTimestamp)
+		}
 	}
 
 	isReplied := hasRepliedFlagToken(flags)
 	if !isReplied && s.DB.HasRepliedEvidence(msgID) {
 		isReplied = true
-		flags = ensureRepliedFlagToken(flags, imapUID > 0)
+		flags = ensureRepliedFlagToken(flags, ref.isRemote())
 	}
 	flags = s.DB.InheritCustomTags(msgID, flags)
 
@@ -170,7 +203,9 @@ func (s *Store) InsertHeaderSummary(folderID int64, imapUID uint32, headersBytes
 	return s.DB.UpsertHeaderSummary(database.MessageRecord{
 		MessageID:        msgID,
 		FolderID:         folderID,
-		IMAPUID:          &imapUID,
+		IMAPUID:          ref.imapUID,
+		GmailMsgID:       ref.gmailMsgID,
+		GmailThreadID:    ref.gmailThreadID,
 		Subject:          parsed.Subject,
 		FromName:         parsed.FromName,
 		FromAddr:         parsed.FromAddr,
@@ -185,6 +220,21 @@ func (s *Store) InsertHeaderSummary(folderID int64, imapUID uint32, headersBytes
 		Flags:            flags,
 		ReviewCommitID:   revCommit,
 	})
+}
+
+// InsertHeaderSummary parses lightweight IMAP header bytes and persists a
+// header-only message summary without a backing body file.
+func (s *Store) InsertHeaderSummary(folderID int64, imapUID uint32, headersBytes []byte, isRead bool, flags string) (int64, error) {
+	return s.insertHeaderSummaryWithRemote(folderID, remoteRef{imapUID: &imapUID}, headersBytes, isRead, flags)
+}
+
+// InsertGmailHeaderSummary parses lightweight Gmail header bytes and persists a
+// header-only message summary without a backing body file.
+func (s *Store) InsertGmailHeaderSummary(folderID int64, gmailMsgID, gmailThreadID string, headersBytes []byte, isRead bool, flags string) (int64, error) {
+	return s.insertHeaderSummaryWithRemote(folderID, remoteRef{
+		gmailMsgID:    gmailMsgID,
+		gmailThreadID: gmailThreadID,
+	}, headersBytes, isRead, flags)
 }
 
 // StoreAndIndex writes raw RFC 5322 email bytes into Maildir under folderName

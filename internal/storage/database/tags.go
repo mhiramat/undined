@@ -202,39 +202,42 @@ func syncAllEmailTagsFromFlags(db *sql.DB) error {
 
 // TagUpdateOp describes an atomic tag mutation for a single message copy.
 type TagUpdateOp struct {
-	EmailID         int64
-	FolderID        int64
-	FolderName      string
-	IMAPUID         uint32
-	NewFlags        string
-	AfterTags       []string
-	AddTags         []string
-	RemoveTags      []string
-	EnqueueIMAPSync bool
+	EmailID          int64
+	FolderID         int64
+	FolderName       string
+	IMAPUID          uint32
+	GmailMsgID       string
+	NewFlags         string
+	AfterTags        []string
+	AddTags          []string
+	RemoveTags       []string
+	EnqueueIMAPSync  bool
+	EnqueueGmailSync bool
 }
 
 type sqlExecer interface {
 	Exec(query string, args ...any) (sql.Result, error)
 }
 
-func insertIMAPSyncQueue(ex sqlExecer, emailID, folderID int64, folderName string, imapUID uint32, addTags, removeTags []string, now int64) error {
+func insertRemoteTagSyncQueue(ex sqlExecer, emailID, folderID int64, folderName string, imapUID uint32, gmailMsgID string, addTags, removeTags []string, now int64) error {
 	_, err := ex.Exec(`
 		INSERT INTO imap_sync_queue (
-			email_id, folder_id, folder_name, imap_uid,
+			email_id, folder_id, folder_name, imap_uid, gmail_msg_id,
 			add_tags, remove_tags, status, attempts, last_error, created_at, updated_at
-		) VALUES (?, ?, ?, ?, ?, ?, 'pending', 0, '', ?, ?);
+		) VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', 0, '', ?, ?);
 	`,
 		emailID,
 		folderID,
 		folderName,
 		imapUID,
+		gmailMsgID,
 		strings.Join(addTags, " "),
 		strings.Join(removeTags, " "),
 		now,
 		now,
 	)
 	if err != nil {
-		return fmt.Errorf("enqueue imap tag sync for message %d: %w", emailID, err)
+		return fmt.Errorf("enqueue remote tag sync for message %d: %w", emailID, err)
 	}
 	return nil
 }
@@ -242,6 +245,13 @@ func insertIMAPSyncQueue(ex sqlExecer, emailID, folderID int64, folderName strin
 func shouldEnqueueIMAPTagSync(folderName string, imapUID uint32, addTags, removeTags []string) bool {
 	return strings.TrimSpace(folderName) != "" &&
 		imapUID > 0 &&
+		!IsLocalOnlyFolder(folderName) &&
+		(len(addTags) > 0 || len(removeTags) > 0)
+}
+
+func shouldEnqueueGmailTagSync(folderName, gmailMsgID string, addTags, removeTags []string) bool {
+	return strings.TrimSpace(folderName) != "" &&
+		strings.TrimSpace(gmailMsgID) != "" &&
 		!IsLocalOnlyFolder(folderName) &&
 		(len(addTags) > 0 || len(removeTags) > 0)
 }
@@ -255,7 +265,24 @@ func (d *Database) EnqueueIMAPTagSync(emailID, folderID int64, folderName string
 	if !shouldEnqueueIMAPTagSync(folderName, imapUID, addTags, removeTags) {
 		return nil
 	}
-	if err := insertIMAPSyncQueue(d.DB, emailID, folderID, folderName, imapUID, addTags, removeTags, time.Now().Unix()); err != nil {
+	if err := insertRemoteTagSyncQueue(d.DB, emailID, folderID, folderName, imapUID, "", addTags, removeTags, time.Now().Unix()); err != nil {
+		return err
+	}
+	d.MarkInProcessWrite()
+	return nil
+}
+
+// EnqueueGmailTagSync records a pending Gmail label synchronization job
+// in imap_sync_queue for asynchronous execution by the Gmail poller.
+func (d *Database) EnqueueGmailTagSync(emailID, folderID int64, folderName, gmailMsgID string, addTags, removeTags []string) error {
+	if d == nil || d.DB == nil {
+		return nil
+	}
+	trimmedID := strings.TrimSpace(gmailMsgID)
+	if !shouldEnqueueGmailTagSync(folderName, trimmedID, addTags, removeTags) {
+		return nil
+	}
+	if err := insertRemoteTagSyncQueue(d.DB, emailID, folderID, folderName, 0, trimmedID, addTags, removeTags, time.Now().Unix()); err != nil {
 		return err
 	}
 	d.MarkInProcessWrite()
@@ -264,7 +291,7 @@ func (d *Database) EnqueueIMAPTagSync(emailID, folderID int64, folderName string
 
 // BatchUpdateEmailTags applies all provided tag updates inside a single SQLite
 // transaction, updating messages.flags, email_tags, and conditionally enqueueing
-// remote IMAP flag synchronization jobs in imap_sync_queue.
+// remote IMAP/Gmail tag synchronization jobs in imap_sync_queue.
 func (d *Database) BatchUpdateEmailTags(ops []TagUpdateOp) (int, error) {
 	if len(ops) == 0 {
 		return 0, nil
@@ -286,8 +313,17 @@ func (d *Database) BatchUpdateEmailTags(ops []TagUpdateOp) (int, error) {
 		if err := syncEmailTagsTx(tx, op.EmailID, op.AfterTags, now); err != nil {
 			return 0, err
 		}
+		enqueuedIMAP := false
 		if op.EnqueueIMAPSync && shouldEnqueueIMAPTagSync(op.FolderName, op.IMAPUID, op.AddTags, op.RemoveTags) {
-			if err := insertIMAPSyncQueue(tx, op.EmailID, op.FolderID, op.FolderName, op.IMAPUID, op.AddTags, op.RemoveTags, now); err != nil {
+			if err := insertRemoteTagSyncQueue(tx, op.EmailID, op.FolderID, op.FolderName, op.IMAPUID, "", op.AddTags, op.RemoveTags, now); err != nil {
+				return 0, err
+			}
+			queuedCount++
+			enqueuedIMAP = true
+		}
+		wantGmail := op.EnqueueGmailSync || (op.EnqueueIMAPSync && !enqueuedIMAP)
+		if wantGmail && shouldEnqueueGmailTagSync(op.FolderName, op.GmailMsgID, op.AddTags, op.RemoveTags) {
+			if err := insertRemoteTagSyncQueue(tx, op.EmailID, op.FolderID, op.FolderName, 0, strings.TrimSpace(op.GmailMsgID), op.AddTags, op.RemoveTags, now); err != nil {
 				return 0, err
 			}
 			queuedCount++
@@ -339,13 +375,14 @@ func (d *Database) GetTagCounts(folderName string) (map[string]int, error) {
 	return counts, rows.Err()
 }
 
-// IMAPSyncQueueItem represents a queued remote IMAP keyword flag sync operation.
+// IMAPSyncQueueItem represents a queued remote IMAP or Gmail tag sync operation.
 type IMAPSyncQueueItem struct {
 	ID         int64
 	EmailID    int64
 	FolderID   int64
 	FolderName string
 	IMAPUID    uint32
+	GmailMsgID string
 	AddTags    []string
 	RemoveTags []string
 	Status     string
@@ -355,42 +392,64 @@ type IMAPSyncQueueItem struct {
 	UpdatedAt  int64
 }
 
-// ListPendingIMAPSyncQueue returns pending tag sync jobs ordered FIFO.
-func (d *Database) ListPendingIMAPSyncQueue(limit int) ([]*IMAPSyncQueueItem, error) {
+func (d *Database) listPendingSyncQueue(whereClause string, limit int) ([]IMAPSyncQueueItem, error) {
 	if limit <= 0 {
 		limit = 100
 	}
-	rows, err := d.DB.Query(`
-		SELECT id, email_id, folder_id, folder_name, imap_uid,
+	query := fmt.Sprintf(`
+		SELECT id, email_id, folder_id, folder_name, imap_uid, COALESCE(gmail_msg_id, ''),
 		       add_tags, remove_tags, status, attempts, last_error, created_at, updated_at
 		FROM imap_sync_queue
-		WHERE status = 'pending'
+		WHERE %s
 		ORDER BY id ASC
 		LIMIT ?;
-	`, limit)
+	`, whereClause)
+	rows, err := d.DB.Query(query, limit)
 	if err != nil {
-		return nil, err
+		return []IMAPSyncQueueItem{}, err
 	}
 	defer rows.Close()
 
-	items := make([]*IMAPSyncQueueItem, 0)
+	items := make([]IMAPSyncQueueItem, 0)
 	for rows.Next() {
 		var item IMAPSyncQueueItem
 		var uid int64
 		var addStr, removeStr string
 		if err := rows.Scan(
-			&item.ID, &item.EmailID, &item.FolderID, &item.FolderName, &uid,
+			&item.ID, &item.EmailID, &item.FolderID, &item.FolderName, &uid, &item.GmailMsgID,
 			&addStr, &removeStr, &item.Status, &item.Attempts, &item.LastError,
 			&item.CreatedAt, &item.UpdatedAt,
 		); err != nil {
-			return nil, err
+			return []IMAPSyncQueueItem{}, err
 		}
 		item.IMAPUID = uint32(uid)
 		item.AddTags = strings.Fields(addStr)
 		item.RemoveTags = strings.Fields(removeStr)
-		items = append(items, &item)
+		items = append(items, item)
 	}
-	return items, rows.Err()
+	if err := rows.Err(); err != nil {
+		return []IMAPSyncQueueItem{}, err
+	}
+	return items, nil
+}
+
+// ListPendingIMAPSyncQueue returns pending IMAP tag sync jobs ordered FIFO.
+func (d *Database) ListPendingIMAPSyncQueue(limit int) ([]*IMAPSyncQueueItem, error) {
+	raw, err := d.listPendingSyncQueue("status = 'pending' AND imap_uid > 0 AND COALESCE(gmail_msg_id, '') = ''", limit)
+	if err != nil {
+		return []*IMAPSyncQueueItem{}, err
+	}
+	items := make([]*IMAPSyncQueueItem, len(raw))
+	for i := range raw {
+		item := raw[i]
+		items[i] = &item
+	}
+	return items, nil
+}
+
+// ListPendingGmailSyncQueue returns pending Gmail label sync jobs ordered FIFO.
+func (d *Database) ListPendingGmailSyncQueue(limit int) ([]IMAPSyncQueueItem, error) {
+	return d.listPendingSyncQueue("status = 'pending' AND COALESCE(gmail_msg_id, '') != ''", limit)
 }
 
 // MarkIMAPSyncQueueDone marks a queued IMAP tag sync job as completed.
@@ -403,6 +462,11 @@ func (d *Database) MarkIMAPSyncQueueDone(id int64) error {
 		d.MarkInProcessWrite()
 	}
 	return err
+}
+
+// MarkGmailSyncQueueDone marks a queued Gmail label sync job as completed.
+func (d *Database) MarkGmailSyncQueueDone(id int64) error {
+	return d.MarkIMAPSyncQueueDone(id)
 }
 
 // MarkIMAPSyncQueueFailed increments attempts and records an error on a pending queued job,
@@ -428,7 +492,18 @@ func (d *Database) MarkIMAPSyncQueueFailed(id int64, errMsg string, maxAttempts 
 // CountPendingIMAPSyncQueue returns the number of pending IMAP tag sync items.
 func (d *Database) CountPendingIMAPSyncQueue() (int, error) {
 	var cnt int
-	err := d.DB.QueryRow("SELECT COUNT(*) FROM imap_sync_queue WHERE status = 'pending';").Scan(&cnt)
+	err := d.DB.QueryRow(
+		"SELECT COUNT(*) FROM imap_sync_queue WHERE status = 'pending' AND imap_uid > 0 AND COALESCE(gmail_msg_id, '') = '';",
+	).Scan(&cnt)
+	return cnt, err
+}
+
+// CountPendingGmailSyncQueue returns the number of pending Gmail label sync items.
+func (d *Database) CountPendingGmailSyncQueue() (int, error) {
+	var cnt int
+	err := d.DB.QueryRow(
+		"SELECT COUNT(*) FROM imap_sync_queue WHERE status = 'pending' AND COALESCE(gmail_msg_id, '') != '';",
+	).Scan(&cnt)
 	return cnt, err
 }
 

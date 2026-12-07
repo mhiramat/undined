@@ -258,7 +258,11 @@ func TestReconcileBaseCommitPatchesOnStartup(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewDatabase failed: %v", err)
 	}
-	t.Cleanup(func() { _ = db.Close() })
+	t.Cleanup(func() {
+		if err := db.Close(); err != nil {
+			t.Errorf("db.Close failed: %v", err)
+		}
+	})
 
 	b4Folder, err := db.GetOrCreateFolder(constants.FolderB4Imports, false)
 	if err != nil {
@@ -309,5 +313,103 @@ func TestReconcileBaseCommitPatchesOnStartup(t *testing.T) {
 	}
 	if !reconciled.IsPatch {
 		t.Errorf("reconciled.IsPatch = false, want true after reconcileBaseCommitPatches")
+	}
+}
+
+func TestStartupSanitizeGmailMetadataAndStalePaths(t *testing.T) {
+	tmpDir := t.TempDir()
+	dbPath := filepath.Join(tmpDir, "gmail_reconcile.db")
+	db, err := database.NewDatabase(dbPath)
+	if err != nil {
+		t.Fatalf("NewDatabase failed: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := db.Close(); err != nil {
+			t.Errorf("db.Close failed: %v", err)
+		}
+	})
+
+	todoFolder, err := db.GetFolderByName(constants.FolderTODO)
+	if err != nil {
+		t.Fatalf("GetFolderByName(TODO) failed: %v", err)
+	}
+	gmailFolder, err := db.GetOrCreateProviderFolder("INBOX", constants.SyncProviderGmail, true)
+	if err != nil {
+		t.Fatalf("GetOrCreateProviderFolder(INBOX) failed: %v", err)
+	}
+	sentFolder, err := db.GetFolderByName(constants.FolderSent)
+	if err != nil {
+		t.Fatalf("GetFolderByName(Sent) failed: %v", err)
+	}
+
+	store := maildir.NewMaildirStore(tmpDir)
+	rawTodo := []byte("Message-ID: <todo-gmail-stray@kernel.org>\r\nFrom: Dev <dev@example.com>\r\nSubject: [PATCH] stray gmail meta\r\n\r\nBody\r\n")
+	todoPath, err := store.AddMessage(constants.FolderTODO, rawTodo, constants.FlagSeen)
+	if err != nil {
+		t.Fatalf("AddMessage(TODO) failed: %v", err)
+	}
+
+	// Local TODO message erroneously carrying stray gmail_msg_id and gmail_thread_id.
+	resTodo, err := db.DB.Exec(`
+		INSERT INTO messages (message_id, folder_id, gmail_msg_id, gmail_thread_id, file_path, subject, from_addr, body_plain, is_read, is_replied, flags)
+		VALUES ('todo-gmail-stray@kernel.org', ?, 'gm-stray', 'gt-stray', ?, '[PATCH] stray gmail meta', 'dev@example.com', 'Body', 0, 1, '\Answered $cl_1');
+	`, todoFolder.ID, todoPath)
+	if err != nil {
+		t.Fatalf("INSERT stray TODO message failed: %v", err)
+	}
+	todoID, err := resTodo.LastInsertId()
+	if err != nil {
+		t.Fatalf("LastInsertId(todo) failed: %v", err)
+	}
+
+	// Gmail INBOX message with missing stale file_path and a Sent reply matching its Message-ID.
+	missingGmailPath := filepath.Join(tmpDir, "INBOX", "cur", "missing.localhost:2,S")
+	resGmail, err := db.DB.Exec(`
+		INSERT INTO messages (message_id, folder_id, gmail_msg_id, gmail_thread_id, file_path, subject, from_addr, body_plain, is_read, is_replied, flags)
+		VALUES ('gmail-stale-path@kernel.org', ?, 'gm-inbox-1', 'gt-inbox-1', ?, '[PATCH] gmail', 'dev@example.com', 'Body', 1, 0, '\Seen');
+	`, gmailFolder.ID, missingGmailPath)
+	if err != nil {
+		t.Fatalf("INSERT Gmail message failed: %v", err)
+	}
+	gmailID, err := resGmail.LastInsertId()
+	if err != nil {
+		t.Fatalf("LastInsertId(gmail) failed: %v", err)
+	}
+
+	if _, err := db.DB.Exec(`
+		INSERT INTO messages (message_id, folder_id, file_path, in_reply_to, subject, from_addr, body_plain, is_read, flags)
+		VALUES ('sent-reply-gmail@kernel.org', ?, '', '<gmail-stale-path@kernel.org>', 'Re: [PATCH] gmail', 'dev@example.com', 'Ack', 1, 'S');
+	`, sentFolder.ID); err != nil {
+		t.Fatalf("INSERT Sent reply failed: %v", err)
+	}
+
+	if err := New(db, store).ReconcileOnStartup(); err != nil {
+		t.Fatalf("ReconcileOnStartup failed: %v", err)
+	}
+
+	todoAfter, err := db.GetMessageByID(todoID)
+	if err != nil {
+		t.Fatalf("GetMessageByID(todoID) failed: %v", err)
+	}
+	if todoAfter.GmailMsgID != "" || todoAfter.GmailThreadID != "" {
+		t.Errorf("todoAfter Gmail IDs = (%q, %q), want empty on local folder", todoAfter.GmailMsgID, todoAfter.GmailThreadID)
+	}
+	if !todoAfter.IsRead || todoAfter.IsReplied || todoAfter.Flags != "S $cl_1" {
+		t.Errorf("todoAfter = {IsRead:%v IsReplied:%v Flags:%q}, want true/false/\"S $cl_1\"",
+			todoAfter.IsRead, todoAfter.IsReplied, todoAfter.Flags)
+	}
+
+	gmailAfter, err := db.GetMessageByID(gmailID)
+	if err != nil {
+		t.Fatalf("GetMessageByID(gmailID) failed: %v", err)
+	}
+	if gmailAfter.GmailMsgID != "gm-inbox-1" || gmailAfter.GmailThreadID != "gt-inbox-1" {
+		t.Errorf("gmailAfter Gmail IDs = (%q, %q), want (gm-inbox-1, gt-inbox-1)", gmailAfter.GmailMsgID, gmailAfter.GmailThreadID)
+	}
+	if gmailAfter.FilePath != "" {
+		t.Errorf("gmailAfter.FilePath = %q, want empty string for missing stale file", gmailAfter.FilePath)
+	}
+	if !gmailAfter.IsReplied || !strings.Contains(gmailAfter.Flags, `\Answered`) {
+		t.Errorf("gmailAfter = {IsReplied:%v Flags:%q}, want IsReplied=true and \\Answered", gmailAfter.IsReplied, gmailAfter.Flags)
 	}
 }

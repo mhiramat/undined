@@ -148,3 +148,97 @@ func TestMailStoreNilAndUninitializedGuards(t *testing.T) {
 		t.Error("hasRepliedFlagToken(\"Reviewed\") = true, want false for non-system tag")
 	}
 }
+
+func TestGmailHeaderSummaryAndIndexEmailFile(t *testing.T) {
+	ms, db := setupTestMailStore(t)
+
+	gmailFolder, err := db.GetOrCreateProviderFolder("INBOX", constants.SyncProviderGmail, true)
+	if err != nil {
+		t.Fatalf("GetOrCreateProviderFolder(INBOX) failed: %v", err)
+	}
+
+	hdrBytes := []byte("Message-ID: <gmail-patch-1@kernel.org>\r\n" +
+		"From: Kernel Developer <dev@example.com>\r\n" +
+		"To: linux-trace-kernel@vger.kernel.org\r\n" +
+		"Subject: [PATCH] tracing: gmail sync test\r\n" +
+		"Date: Mon, 12 Oct 2026 10:00:00 +0000\r\n\r\n")
+
+	hdrID, err := ms.InsertGmailHeaderSummary(gmailFolder.ID, "gm-101", "gt-101", hdrBytes, true, `\Seen $cl_1`)
+	if err != nil {
+		t.Fatalf("InsertGmailHeaderSummary failed: %v", err)
+	}
+	hdrMsg, err := db.GetMessageByID(hdrID)
+	if err != nil {
+		t.Fatalf("GetMessageByID(%d) failed: %v", hdrID, err)
+	}
+	if hdrMsg.GmailMsgID != "gm-101" || hdrMsg.GmailThreadID != "gt-101" {
+		t.Errorf("hdrMsg Gmail IDs = (%q, %q), want (gm-101, gt-101)", hdrMsg.GmailMsgID, hdrMsg.GmailThreadID)
+	}
+	if hdrMsg.IMAPUID != nil {
+		t.Errorf("hdrMsg.IMAPUID = %v, want nil", *hdrMsg.IMAPUID)
+	}
+	if !hdrMsg.HasRemoteRef() {
+		t.Error("hdrMsg.HasRemoteRef() = false, want true")
+	}
+
+	// Simulate Sent reply so re-sync and file indexing inherit replied state.
+	sentRaw := []byte("Message-ID: <reply-gmail-1@example.com>\r\n" +
+		"From: Reviewer <rev@example.com>\r\n" +
+		"To: Kernel Developer <dev@example.com>\r\n" +
+		"In-Reply-To: <gmail-patch-1@kernel.org>\r\n" +
+		"Subject: Re: [PATCH] tracing: gmail sync test\r\n\r\nReviewed.\n")
+	if _, _, err := ms.StoreAndIndex(constants.FolderSent, false, sentRaw, constants.FlagSeen); err != nil {
+		t.Fatalf("StoreAndIndex(Sent) failed: %v", err)
+	}
+
+	// Index full downloaded .eml file into Gmail folder.
+	if err := ms.Maildir.EnsureFolder("INBOX"); err != nil {
+		t.Fatalf("EnsureFolder(INBOX) failed: %v", err)
+	}
+	fullRaw := append(hdrBytes, []byte("Body text.\n---\ndiff --git a/a.c b/a.c\n--- a/a.c\n+++ b/a.c\n@@ -1 +1 @@\n-x\n+y\n")...)
+	savedPath, err := ms.Maildir.AddMessage("INBOX", fullRaw, constants.FlagSeen)
+	if err != nil {
+		t.Fatalf("AddMessage(INBOX) failed: %v", err)
+	}
+
+	indexedID, err := ms.IndexGmailEmailFile(gmailFolder.ID, savedPath, "gm-101", "gt-101")
+	if err != nil {
+		t.Fatalf("IndexGmailEmailFile failed: %v", err)
+	}
+	if indexedID != hdrID {
+		t.Errorf("IndexGmailEmailFile id = %d, want %d", indexedID, hdrID)
+	}
+	fullMsg, err := db.GetMessageByID(indexedID)
+	if err != nil {
+		t.Fatalf("GetMessageByID(%d) failed: %v", indexedID, err)
+	}
+	if !fullMsg.IsReplied || !fullMsg.IsPatch || !strings.Contains(fullMsg.Flags, "$cl_1") {
+		t.Errorf("fullMsg = {IsReplied:%v IsPatch:%v Flags:%q}, want IsReplied=true IsPatch=true and $cl_1",
+			fullMsg.IsReplied, fullMsg.IsPatch, fullMsg.Flags)
+	}
+	if !maildir.IsReplied(fullMsg.FilePath) {
+		t.Errorf("fullMsg.FilePath = %q, want Maildir R flag on disk", fullMsg.FilePath)
+	}
+
+	// Fallback Message-ID generation when header lacks Message-ID.
+	noMidID, err := ms.InsertGmailHeaderSummary(gmailFolder.ID, "gm-202", "gt-202", []byte("Subject: No Mid\r\n\r\n"), false, "")
+	if err != nil {
+		t.Fatalf("InsertGmailHeaderSummary(no Message-ID) failed: %v", err)
+	}
+	noMidMsg, err := db.GetMessageByID(noMidID)
+	if err != nil {
+		t.Fatalf("GetMessageByID(%d) failed: %v", noMidID, err)
+	}
+	if !strings.HasPrefix(noMidMsg.MessageID, "gen-gmail-") {
+		t.Errorf("noMidMsg.MessageID = %q, want gen-gmail- prefix", noMidMsg.MessageID)
+	}
+
+	// Nil store guard.
+	var nilStore *Store
+	if _, err := nilStore.InsertGmailHeaderSummary(1, "gm-1", "gt-1", nil, false, ""); err == nil {
+		t.Error("(*Store)(nil).InsertGmailHeaderSummary() = nil error, want error")
+	}
+	if _, err := nilStore.IndexGmailEmailFile(1, "missing.eml", "gm-1", "gt-1"); err == nil {
+		t.Error("(*Store)(nil).IndexGmailEmailFile() = nil error, want error")
+	}
+}

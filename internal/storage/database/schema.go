@@ -6,7 +6,10 @@ CREATE TABLE IF NOT EXISTS folders (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     name TEXT UNIQUE NOT NULL,
     last_synced_uid INTEGER DEFAULT 0,
-    sync_enabled BOOLEAN DEFAULT 1
+    sync_enabled BOOLEAN DEFAULT 1,
+    sync_provider TEXT DEFAULT '',
+    gmail_label_id TEXT DEFAULT '',
+    gmail_history_id TEXT DEFAULT ''
 );
 
 CREATE TABLE IF NOT EXISTS messages (
@@ -14,6 +17,8 @@ CREATE TABLE IF NOT EXISTS messages (
     message_id TEXT NOT NULL,
     folder_id INTEGER NOT NULL REFERENCES folders(id),
     imap_uid INTEGER,
+    gmail_msg_id TEXT DEFAULT '',
+    gmail_thread_id TEXT DEFAULT '',
     file_path TEXT NOT NULL,
     subject TEXT,
     from_name TEXT,
@@ -108,6 +113,7 @@ CREATE TABLE IF NOT EXISTS imap_sync_queue (
     folder_id INTEGER NOT NULL REFERENCES folders(id) ON DELETE CASCADE,
     folder_name TEXT NOT NULL,
     imap_uid INTEGER NOT NULL,
+    gmail_msg_id TEXT DEFAULT '',
     add_tags TEXT NOT NULL DEFAULT '',
     remove_tags TEXT NOT NULL DEFAULT '',
     status TEXT NOT NULL DEFAULT 'pending',
@@ -117,12 +123,20 @@ CREATE TABLE IF NOT EXISTS imap_sync_queue (
     updated_at INTEGER NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS gmail_tag_labels (
+    tag_key TEXT PRIMARY KEY,
+    gmail_label_id TEXT NOT NULL,
+    gmail_label_name TEXT NOT NULL,
+    updated_at INTEGER NOT NULL
+);
+
 CREATE INDEX IF NOT EXISTS idx_messages_in_reply_to ON messages(in_reply_to);
 CREATE INDEX IF NOT EXISTS idx_messages_folder ON messages(folder_id);
 CREATE INDEX IF NOT EXISTS idx_messages_epoch ON messages(epoch_timestamp DESC);
 CREATE INDEX IF NOT EXISTS idx_messages_msgid ON messages(message_id);
 CREATE INDEX IF NOT EXISTS idx_messages_folder_msgid ON messages(folder_id, message_id);
 CREATE INDEX IF NOT EXISTS idx_messages_imap_uid ON messages(folder_id, imap_uid);
+CREATE INDEX IF NOT EXISTS idx_messages_gmail_id ON messages(folder_id, gmail_msg_id);
 CREATE INDEX IF NOT EXISTS idx_messages_flags ON messages(flags);
 CREATE INDEX IF NOT EXISTS idx_messages_is_replied ON messages(is_replied);
 CREATE INDEX IF NOT EXISTS idx_messages_review_commit_id ON messages(review_commit_id);
@@ -144,6 +158,7 @@ CREATE INDEX IF NOT EXISTS idx_patch_series_items_rfc_msgid ON patch_series_item
 
 CREATE INDEX IF NOT EXISTS idx_email_tags_tag ON email_tags(tag, email_id);
 CREATE INDEX IF NOT EXISTS idx_imap_sync_queue_status ON imap_sync_queue(status, id);
+CREATE INDEX IF NOT EXISTS idx_gmail_tag_labels_id ON gmail_tag_labels(gmail_label_id);
 
 CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(
     message_id UNINDEXED,

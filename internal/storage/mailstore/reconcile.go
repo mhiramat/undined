@@ -142,7 +142,7 @@ func (s *Store) reconcileSentReplies() error {
 	}
 
 	msgRows, err := s.DB.DB.Query(`
-		SELECT m.id, m.message_id, m.imap_uid, m.file_path, m.is_replied, m.flags
+		SELECT m.id, m.message_id, m.imap_uid, COALESCE(m.gmail_msg_id, ''), m.file_path, m.is_replied, m.flags
 		FROM messages m
 		JOIN folders f ON m.folder_id = f.id
 		WHERE f.name NOT IN (?, ?);
@@ -165,11 +165,11 @@ func (s *Store) reconcileSentReplies() error {
 
 	for msgRows.Next() {
 		var id int64
-		var msgID string
+		var msgID, gmailMsgID string
 		var uid sql.NullInt64
 		var filePath, flags sql.NullString
 		var isReplied bool
-		if err := msgRows.Scan(&id, &msgID, &uid, &filePath, &isReplied, &flags); err != nil {
+		if err := msgRows.Scan(&id, &msgID, &uid, &gmailMsgID, &filePath, &isReplied, &flags); err != nil {
 			return err
 		}
 
@@ -189,7 +189,7 @@ func (s *Store) reconcileSentReplies() error {
 			}
 		}
 
-		newFlags := ensureRepliedFlagToken(flags.String, uid.Valid)
+		newFlags := ensureRepliedFlagToken(flags.String, uid.Valid || gmailMsgID != "")
 		if !isReplied || newPath != curPath || newFlags != flags.String {
 			updates = append(updates, replyUpdate{
 				id:       id,
@@ -258,7 +258,7 @@ type localMsgSanitizeUpdate struct {
 
 func (s *Store) collectLocalFolderUpdates() ([]localMsgSanitizeUpdate, error) {
 	rows, err := s.DB.DB.Query(`
-		SELECT m.id, m.imap_uid, m.file_path, m.is_read, m.is_replied, m.flags
+		SELECT m.id, m.imap_uid, COALESCE(m.gmail_msg_id, ''), COALESCE(m.gmail_thread_id, ''), m.file_path, m.is_read, m.is_replied, m.flags
 		FROM messages m
 		JOIN folders f ON m.folder_id = f.id
 		WHERE f.name IN (?, ?, ?, ?, ?, ?, ?);
@@ -280,26 +280,28 @@ func (s *Store) collectLocalFolderUpdates() ([]localMsgSanitizeUpdate, error) {
 	for rows.Next() {
 		var id int64
 		var uid sql.NullInt64
+		var gmailMsgID, gmailThreadID string
 		var filePath, flags sql.NullString
 		var curRead, curReplied bool
-		if err := rows.Scan(&id, &uid, &filePath, &curRead, &curReplied, &flags); err != nil {
+		if err := rows.Scan(&id, &uid, &gmailMsgID, &gmailThreadID, &filePath, &curRead, &curReplied, &flags); err != nil {
 			return nil, err
 		}
 
 		curFlags := flags.String
 		hadIMAPUID := uid.Valid
+		hadGmailMeta := gmailMsgID != "" || gmailThreadID != ""
 
 		expectedRead := curRead
 		expectedReplied := curReplied
 		expectedFlags := curFlags
 
-		if filePath.String != "" && (hadIMAPUID || isMaildirFilePath(filePath.String)) {
+		if filePath.String != "" && (hadIMAPUID || hadGmailMeta || isMaildirFilePath(filePath.String)) {
 			expectedRead = maildir.IsRead(filePath.String)
 			expectedReplied = maildir.IsReplied(filePath.String)
 			expectedFlags = sanitizeLocalMessageFlags(curFlags, filePath.String)
 		}
 
-		if hadIMAPUID || expectedRead != curRead || expectedReplied != curReplied || expectedFlags != curFlags {
+		if hadIMAPUID || hadGmailMeta || expectedRead != curRead || expectedReplied != curReplied || expectedFlags != curFlags {
 			readInt := 0
 			if expectedRead {
 				readInt = 1
@@ -325,13 +327,13 @@ func (s *Store) collectLocalFolderUpdates() ([]localMsgSanitizeUpdate, error) {
 	return updates, nil
 }
 
-func (s *Store) collectStaleIMAPFileIDs() ([]int64, error) {
-	imapRows, err := s.DB.DB.Query(`
+func (s *Store) collectStaleRemoteFileIDs() ([]int64, error) {
+	remoteRows, err := s.DB.DB.Query(`
 		SELECT m.id, m.file_path
 		FROM messages m
 		JOIN folders f ON m.folder_id = f.id
 		WHERE f.name NOT IN (?, ?, ?, ?, ?, ?, ?)
-		  AND m.imap_uid IS NOT NULL
+		  AND (m.imap_uid IS NOT NULL OR COALESCE(m.gmail_msg_id, '') != '')
 		  AND m.file_path != '';
 	`,
 		constants.FolderB4Imports,
@@ -345,13 +347,13 @@ func (s *Store) collectStaleIMAPFileIDs() ([]int64, error) {
 	if err != nil {
 		return nil, err
 	}
-	defer imapRows.Close()
+	defer remoteRows.Close()
 
 	var staleFileIDs []int64
-	for imapRows.Next() {
+	for remoteRows.Next() {
 		var id int64
 		var fp string
-		if err := imapRows.Scan(&id, &fp); err != nil {
+		if err := remoteRows.Scan(&id, &fp); err != nil {
 			return nil, err
 		}
 		if fp != "" {
@@ -360,10 +362,10 @@ func (s *Store) collectStaleIMAPFileIDs() ([]int64, error) {
 			}
 		}
 	}
-	if err := imapRows.Err(); err != nil {
+	if err := remoteRows.Err(); err != nil {
 		return nil, err
 	}
-	if err := imapRows.Close(); err != nil {
+	if err := remoteRows.Close(); err != nil {
 		return nil, err
 	}
 	return staleFileIDs, nil
@@ -374,7 +376,7 @@ func (s *Store) sanitizeLocalFolderMessages() error {
 	if err != nil {
 		return err
 	}
-	staleFileIDs, err := s.collectStaleIMAPFileIDs()
+	staleFileIDs, err := s.collectStaleRemoteFileIDs()
 	if err != nil {
 		return err
 	}
@@ -390,7 +392,7 @@ func (s *Store) sanitizeLocalFolderMessages() error {
 	defer tx.Rollback()
 
 	if len(updates) > 0 {
-		stmt, err := tx.Prepare("UPDATE messages SET imap_uid = NULL, is_read = ?, is_replied = ?, flags = ? WHERE id = ?;")
+		stmt, err := tx.Prepare("UPDATE messages SET imap_uid = NULL, gmail_msg_id = '', gmail_thread_id = '', is_read = ?, is_replied = ?, flags = ? WHERE id = ?;")
 		if err != nil {
 			return err
 		}
@@ -412,6 +414,6 @@ func (s *Store) sanitizeLocalFolderMessages() error {
 		return err
 	}
 	s.DB.MarkInProcessWrite()
-	log.Printf("[mailstore] sanitized %d local folder message(s) and %d stale IMAP file path(s)", len(updates), len(staleFileIDs))
+	log.Printf("[mailstore] sanitized %d local folder message(s) and %d stale remote file path(s)", len(updates), len(staleFileIDs))
 	return nil
 }

@@ -10,41 +10,73 @@ import (
 	"undined-go/internal/mailid"
 )
 
-// initDB runs safe schema migrations, creates tables and indexes, and seeds standard folders.
-func initDB(db *sql.DB) error {
-	// 1. Safe Migration Ordering: If messages table exists, check and add missing columns BEFORE SchemaSQL
+type columnMigration struct {
+	name string
+	ddl  string
+}
+
+func ensureTableColumns(db *sql.DB, tableName string, migrations []columnMigration) error {
 	var count int
-	err := db.QueryRow("SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='messages';").Scan(&count)
+	err := db.QueryRow(
+		"SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name=?;",
+		tableName,
+	).Scan(&count)
 	if err != nil {
-		return fmt.Errorf("failed to check messages table: %w", err)
+		return fmt.Errorf("failed to check %s table: %w", tableName, err)
+	}
+	if count == 0 {
+		return nil
 	}
 
-	if count > 0 {
-		// Existing messages table: inspect columns
-		cols, err := getTableColumns(db, "messages")
-		if err != nil {
-			return fmt.Errorf("failed to get messages table columns: %w", err)
-		}
+	cols, err := getTableColumns(db, tableName)
+	if err != nil {
+		return fmt.Errorf("failed to get %s table columns: %w", tableName, err)
+	}
 
-		migrationColumns := []struct {
-			name string
-			ddl  string
-		}{
-			{"imap_uid", "ALTER TABLE messages ADD COLUMN imap_uid INTEGER;"},
-			{"flags", "ALTER TABLE messages ADD COLUMN flags TEXT DEFAULT '';"},
-			{"review_commit_id", "ALTER TABLE messages ADD COLUMN review_commit_id TEXT;"},
-			{"has_notes", "ALTER TABLE messages ADD COLUMN has_notes BOOLEAN DEFAULT 0;"},
-			{"is_replied", "ALTER TABLE messages ADD COLUMN is_replied BOOLEAN DEFAULT 0;"},
-		}
-
-		for _, col := range migrationColumns {
-			if _, exists := cols[col.name]; !exists {
-				if _, err := db.Exec(col.ddl); err != nil && !strings.Contains(err.Error(), "duplicate column") {
-					return fmt.Errorf("migration failed for column %s: %w", col.name, err)
-				}
+	for _, col := range migrations {
+		if _, exists := cols[col.name]; !exists {
+			if _, err := db.Exec(col.ddl); err != nil && !strings.Contains(err.Error(), "duplicate column") {
+				return fmt.Errorf("migration failed for %s.%s: %w", tableName, col.name, err)
 			}
 		}
+	}
+	return nil
+}
 
+// initDB runs safe schema migrations, creates tables and indexes, and seeds standard folders.
+func initDB(db *sql.DB) error {
+	// 1. Safe Migration Ordering: Inspect existing tables and add missing columns BEFORE SchemaSQL
+	if err := ensureTableColumns(db, "folders", []columnMigration{
+		{name: "sync_provider", ddl: "ALTER TABLE folders ADD COLUMN sync_provider TEXT DEFAULT '';"},
+		{name: "gmail_label_id", ddl: "ALTER TABLE folders ADD COLUMN gmail_label_id TEXT DEFAULT '';"},
+		{name: "gmail_history_id", ddl: "ALTER TABLE folders ADD COLUMN gmail_history_id TEXT DEFAULT '';"},
+	}); err != nil {
+		return err
+	}
+
+	if err := ensureTableColumns(db, "messages", []columnMigration{
+		{name: "imap_uid", ddl: "ALTER TABLE messages ADD COLUMN imap_uid INTEGER;"},
+		{name: "gmail_msg_id", ddl: "ALTER TABLE messages ADD COLUMN gmail_msg_id TEXT DEFAULT '';"},
+		{name: "gmail_thread_id", ddl: "ALTER TABLE messages ADD COLUMN gmail_thread_id TEXT DEFAULT '';"},
+		{name: "flags", ddl: "ALTER TABLE messages ADD COLUMN flags TEXT DEFAULT '';"},
+		{name: "review_commit_id", ddl: "ALTER TABLE messages ADD COLUMN review_commit_id TEXT;"},
+		{name: "has_notes", ddl: "ALTER TABLE messages ADD COLUMN has_notes BOOLEAN DEFAULT 0;"},
+		{name: "is_replied", ddl: "ALTER TABLE messages ADD COLUMN is_replied BOOLEAN DEFAULT 0;"},
+	}); err != nil {
+		return err
+	}
+
+	if err := ensureTableColumns(db, "imap_sync_queue", []columnMigration{
+		{name: "gmail_msg_id", ddl: "ALTER TABLE imap_sync_queue ADD COLUMN gmail_msg_id TEXT DEFAULT '';"},
+	}); err != nil {
+		return err
+	}
+
+	var msgTableCount int
+	if err := db.QueryRow("SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='messages';").Scan(&msgTableCount); err != nil {
+		return fmt.Errorf("failed to check messages table: %w", err)
+	}
+	if msgTableCount > 0 {
 		// 2. Check for legacy single-column UNIQUE(message_id) constraint
 		hasLegacyUnique, err := hasSingleColumnUniqueMsgID(db)
 		if err != nil {
@@ -377,6 +409,8 @@ func migrateToCompositeUnique(db *sql.DB) error {
 			message_id TEXT NOT NULL,
 			folder_id INTEGER NOT NULL REFERENCES folders(id),
 			imap_uid INTEGER,
+			gmail_msg_id TEXT DEFAULT '',
+			gmail_thread_id TEXT DEFAULT '',
 			file_path TEXT NOT NULL,
 			subject TEXT,
 			from_name TEXT,
@@ -398,12 +432,12 @@ func migrateToCompositeUnique(db *sql.DB) error {
 			UNIQUE(folder_id, message_id)
 		);`,
 		`INSERT INTO messages_new (
-			id, message_id, folder_id, imap_uid, file_path, subject, from_name, from_addr,
+			id, message_id, folder_id, imap_uid, gmail_msg_id, gmail_thread_id, file_path, subject, from_name, from_addr,
 			to_addr, cc_addr, date, epoch_timestamp, in_reply_to, references_header,
 			body_plain, is_patch, is_read, is_replied, has_notes, flags, review_commit_id, created_at
 		)
 		SELECT
-			id, message_id, folder_id, imap_uid, file_path, subject, from_name, from_addr,
+			id, message_id, folder_id, imap_uid, COALESCE(gmail_msg_id, ''), COALESCE(gmail_thread_id, ''), file_path, subject, from_name, from_addr,
 			to_addr, cc_addr, date, epoch_timestamp, in_reply_to, references_header,
 			body_plain, is_patch, is_read, is_replied, has_notes, flags, review_commit_id, created_at
 		FROM messages;`,

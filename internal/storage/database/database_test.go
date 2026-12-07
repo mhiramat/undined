@@ -1243,3 +1243,504 @@ func TestSearchWithOptions_RestrictMessageIDs(t *testing.T) {
 		t.Fatalf("large restriction = (%v, %v), want [%d]", largeRes, err, id1)
 	}
 }
+
+func TestPreGmailSchemaMigration(t *testing.T) {
+	tmpDir := t.TempDir()
+	dbPath := filepath.Join(tmpDir, "pre_gmail.db")
+
+	rawDB, err := sql.Open("sqlite3", dbPath)
+	if err != nil {
+		t.Fatalf("sql.Open failed: %v", err)
+	}
+
+	preGmailDDL := `
+	CREATE TABLE folders (
+		id INTEGER PRIMARY KEY AUTOINCREMENT,
+		name TEXT UNIQUE NOT NULL,
+		last_synced_uid INTEGER DEFAULT 0,
+		sync_enabled BOOLEAN DEFAULT 1
+	);
+
+	CREATE TABLE messages (
+		id INTEGER PRIMARY KEY AUTOINCREMENT,
+		message_id TEXT NOT NULL,
+		folder_id INTEGER NOT NULL REFERENCES folders(id),
+		imap_uid INTEGER,
+		file_path TEXT NOT NULL,
+		subject TEXT,
+		from_name TEXT,
+		from_addr TEXT,
+		to_addr TEXT,
+		cc_addr TEXT,
+		date TEXT,
+		epoch_timestamp INTEGER,
+		in_reply_to TEXT,
+		references_header TEXT,
+		body_plain TEXT,
+		is_patch BOOLEAN DEFAULT 0,
+		is_read BOOLEAN DEFAULT 0,
+		is_replied BOOLEAN DEFAULT 0,
+		has_notes BOOLEAN DEFAULT 0,
+		flags TEXT DEFAULT '',
+		review_commit_id TEXT,
+		created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+		UNIQUE(folder_id, message_id)
+	);
+
+	CREATE TABLE imap_sync_queue (
+		id INTEGER PRIMARY KEY AUTOINCREMENT,
+		email_id INTEGER NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
+		folder_id INTEGER NOT NULL REFERENCES folders(id) ON DELETE CASCADE,
+		folder_name TEXT NOT NULL,
+		imap_uid INTEGER NOT NULL,
+		add_tags TEXT NOT NULL DEFAULT '',
+		remove_tags TEXT NOT NULL DEFAULT '',
+		status TEXT NOT NULL DEFAULT 'pending',
+		attempts INTEGER NOT NULL DEFAULT 0,
+		last_error TEXT NOT NULL DEFAULT '',
+		created_at INTEGER NOT NULL,
+		updated_at INTEGER NOT NULL
+	);
+
+	INSERT INTO folders (id, name, last_synced_uid, sync_enabled) VALUES (10, 'INBOX', 55, 1);
+	INSERT INTO messages (id, message_id, folder_id, imap_uid, file_path, subject, from_addr, body_plain)
+	VALUES (100, 'pre-gmail-1@kernel.org', 10, 55, '', 'Pre-Gmail Subject', 'dev@kernel.org', 'Body text');
+	INSERT INTO imap_sync_queue (id, email_id, folder_id, folder_name, imap_uid, add_tags, status, created_at, updated_at)
+	VALUES (1, 100, 10, 'INBOX', 55, '$cl_1', 'pending', 1000, 1000);
+	`
+	if _, err := rawDB.Exec(preGmailDDL); err != nil {
+		rawDB.Close()
+		t.Fatalf("failed to seed pre-Gmail schema: %v", err)
+	}
+	if err := rawDB.Close(); err != nil {
+		t.Fatalf("rawDB.Close failed: %v", err)
+	}
+
+	db, err := NewDatabase(dbPath)
+	if err != nil {
+		t.Fatalf("NewDatabase on pre-Gmail DB failed: %v", err)
+	}
+	defer db.Close()
+
+	// Verify idx_messages_gmail_id was created cleanly.
+	var idxCount int
+	if err := db.DB.QueryRow(
+		"SELECT COUNT(*) FROM sqlite_master WHERE type='index' AND name='idx_messages_gmail_id';",
+	).Scan(&idxCount); err != nil {
+		t.Fatalf("query sqlite_master for idx_messages_gmail_id failed: %v", err)
+	}
+	if idxCount != 1 {
+		t.Errorf("idx_messages_gmail_id count = %d, want 1", idxCount)
+	}
+
+	// Verify existing rows survived migration and new columns scan cleanly.
+	folder, err := db.GetFolderByID(10)
+	if err != nil {
+		t.Fatalf("GetFolderByID(10) failed: %v", err)
+	}
+	if folder.SyncProvider != "" || folder.GmailLabelID != "" || folder.GmailHistoryID != "" {
+		t.Errorf("migrated folder = %+v, want empty Gmail fields", folder)
+	}
+
+	msg, err := db.GetMessageByID(100)
+	if err != nil {
+		t.Fatalf("GetMessageByID(100) failed: %v", err)
+	}
+	if msg.GmailMsgID != "" || msg.GmailThreadID != "" || !msg.HasRemoteRef() {
+		t.Errorf("migrated msg = {GmailMsgID:%q GmailThreadID:%q HasRemoteRef:%v}, want empty Gmail IDs and HasRemoteRef=true",
+			msg.GmailMsgID, msg.GmailThreadID, msg.HasRemoteRef())
+	}
+
+	pendingIMAP, err := db.ListPendingIMAPSyncQueue(10)
+	if err != nil {
+		t.Fatalf("ListPendingIMAPSyncQueue failed: %v", err)
+	}
+	if len(pendingIMAP) != 1 || pendingIMAP[0].ID != 1 || pendingIMAP[0].GmailMsgID != "" {
+		t.Errorf("ListPendingIMAPSyncQueue = %+v, want 1 migrated IMAP item", pendingIMAP)
+	}
+}
+
+func TestGmailFolderMessageAndTagLabelCRUD(t *testing.T) {
+	tmpDir := t.TempDir()
+	db, err := NewDatabase(filepath.Join(tmpDir, "gmail_crud.db"))
+	if err != nil {
+		t.Fatalf("NewDatabase failed: %v", err)
+	}
+	defer db.Close()
+
+	// Empty label table returns initialized non-nil slice.
+	initLabels, err := db.ListGmailTagLabels()
+	if err != nil {
+		t.Fatalf("ListGmailTagLabels(empty) failed: %v", err)
+	}
+	if initLabels == nil || len(initLabels) != 0 {
+		t.Errorf("ListGmailTagLabels(empty) = %#v, want non-nil empty slice", initLabels)
+	}
+
+	// Provider folder creation and upgrade from empty provider.
+	plainFolder, err := db.GetOrCreateFolder("LKML", true)
+	if err != nil {
+		t.Fatalf("GetOrCreateFolder(LKML) failed: %v", err)
+	}
+	if plainFolder.SyncProvider != "" {
+		t.Errorf("plainFolder.SyncProvider = %q, want empty", plainFolder.SyncProvider)
+	}
+	upgraded, err := db.GetOrCreateProviderFolder("LKML", constants.SyncProviderGmail, true)
+	if err != nil {
+		t.Fatalf("GetOrCreateProviderFolder(LKML) failed: %v", err)
+	}
+	if upgraded.ID != plainFolder.ID || upgraded.SyncProvider != constants.SyncProviderGmail {
+		t.Errorf("upgraded folder = %+v, want ID=%d SyncProvider=%q", upgraded, plainFolder.ID, constants.SyncProviderGmail)
+	}
+
+	// Update Gmail metadata without clobbering existing fields when empty string is passed.
+	if err := db.UpdateFolderGmailMeta(upgraded.ID, "Label_123", "9001"); err != nil {
+		t.Fatalf("UpdateFolderGmailMeta failed: %v", err)
+	}
+	if err := db.UpdateFolderGmailMeta(upgraded.ID, "Label_456", ""); err != nil {
+		t.Fatalf("UpdateFolderGmailMeta(label only) failed: %v", err)
+	}
+	if err := db.UpdateFolderGmailHistoryID(upgraded.ID, "9002"); err != nil {
+		t.Fatalf("UpdateFolderGmailHistoryID failed: %v", err)
+	}
+	reloadedFolder, err := db.GetFolderByName("LKML")
+	if err != nil {
+		t.Fatalf("GetFolderByName(LKML) failed: %v", err)
+	}
+	if reloadedFolder.GmailLabelID != "Label_456" || reloadedFolder.GmailHistoryID != "9002" {
+		t.Errorf("reloadedFolder Gmail meta = (%q, %q), want (Label_456, 9002)",
+			reloadedFolder.GmailLabelID, reloadedFolder.GmailHistoryID)
+	}
+
+	// Verify ListFolders exposes Gmail metadata too.
+	allFolders, err := db.ListFolders()
+	if err != nil {
+		t.Fatalf("ListFolders failed: %v", err)
+	}
+	var foundLKML bool
+	for _, f := range allFolders {
+		if f.ID == upgraded.ID {
+			foundLKML = true
+			if f.SyncProvider != constants.SyncProviderGmail || f.GmailLabelID != "Label_456" || f.GmailHistoryID != "9002" {
+				t.Errorf("ListFolders LKML = %+v, want gmail/Label_456/9002", f)
+			}
+		}
+	}
+	if !foundLKML {
+		t.Fatalf("ListFolders missing LKML folder")
+	}
+
+	// Upsert Gmail message and test UpsertHeaderSummary cache invalidation on gmail_msg_id change.
+	inboxFolder, err := db.GetOrCreateProviderFolder("INBOX", constants.SyncProviderGmail, true)
+	if err != nil {
+		t.Fatalf("GetOrCreateProviderFolder(INBOX) failed: %v", err)
+	}
+	todoFolder, err := db.GetFolderByName(constants.FolderTODO)
+	if err != nil {
+		t.Fatalf("GetFolderByName(TODO) failed: %v", err)
+	}
+
+	const sharedMid = "gmail-dup@kernel.org"
+	gID1, err := db.UpsertMessage(MessageRecord{
+		MessageID:      sharedMid,
+		FolderID:       inboxFolder.ID,
+		GmailMsgID:     "gmsg-1",
+		GmailThreadID:  "gthr-1",
+		FilePath:       "cached1.eml",
+		Subject:        "[PATCH] old copy",
+		FromAddr:       "dev@kernel.org",
+		BodyPlain:      "cached body",
+		IsPatch:        true,
+		EpochTimestamp: 1000,
+	})
+	if err != nil {
+		t.Fatalf("UpsertMessage(gmsg-1) failed: %v", err)
+	}
+
+	// Same gmail_msg_id header upsert preserves cached body/file/patch.
+	if _, err := db.UpsertHeaderSummary(MessageRecord{
+		MessageID:      sharedMid,
+		FolderID:       inboxFolder.ID,
+		GmailMsgID:     "gmsg-1",
+		GmailThreadID:  "gthr-1",
+		Subject:        "[PATCH] old copy",
+		FromAddr:       "dev@kernel.org",
+		EpochTimestamp: 1000,
+	}); err != nil {
+		t.Fatalf("UpsertHeaderSummary(same gmsg-1) failed: %v", err)
+	}
+	sameMsg, err := db.GetMessageByID(gID1)
+	if err != nil {
+		t.Fatalf("GetMessageByID(gID1) failed: %v", err)
+	}
+	if sameMsg.FilePath != "cached1.eml" || sameMsg.BodyPlain != "cached body" || !sameMsg.IsPatch || !sameMsg.HasRemoteRef() {
+		t.Errorf("same gmail_msg_id altered cached fields: %+v", sameMsg)
+	}
+
+	// Different gmail_msg_id for same Message-ID clears stale cached body fields.
+	if _, err := db.UpsertHeaderSummary(MessageRecord{
+		MessageID:      sharedMid,
+		FolderID:       inboxFolder.ID,
+		GmailMsgID:     "gmsg-2",
+		GmailThreadID:  "gthr-2",
+		Subject:        "[PATCH] new copy",
+		FromAddr:       "dev@kernel.org",
+		EpochTimestamp: 2000,
+	}); err != nil {
+		t.Fatalf("UpsertHeaderSummary(gmsg-2) failed: %v", err)
+	}
+	changedMsg, err := db.GetMessageByID(gID1)
+	if err != nil {
+		t.Fatalf("GetMessageByID(gID1 after change) failed: %v", err)
+	}
+	if changedMsg.GmailMsgID != "gmsg-2" || changedMsg.GmailThreadID != "gthr-2" {
+		t.Errorf("changedMsg Gmail IDs = (%q, %q), want (gmsg-2, gthr-2)", changedMsg.GmailMsgID, changedMsg.GmailThreadID)
+	}
+	if changedMsg.FilePath != "" || changedMsg.BodyPlain != "" || changedMsg.IsPatch {
+		t.Errorf("changedMsg stale cache not cleared: file=%q body=%q is_patch=%v",
+			changedMsg.FilePath, changedMsg.BodyPlain, changedMsg.IsPatch)
+	}
+
+	// Insert same gmail_msg_id in LKML (remote) and TODO (local-only), plus an orphan without remote ref.
+	if _, err := db.UpsertHeaderSummary(MessageRecord{
+		MessageID:     sharedMid,
+		FolderID:      upgraded.ID,
+		GmailMsgID:    "gmsg-2",
+		GmailThreadID: "gthr-2",
+		Subject:       "[PATCH] new copy",
+		FromAddr:      "dev@kernel.org",
+	}); err != nil {
+		t.Fatalf("UpsertHeaderSummary(LKML) failed: %v", err)
+	}
+	todoID, err := db.UpsertMessage(MessageRecord{
+		MessageID:     sharedMid,
+		FolderID:      todoFolder.ID,
+		GmailMsgID:    "gmsg-2",
+		GmailThreadID: "gthr-2",
+		FilePath:      "todo.eml",
+		Subject:       "[PATCH] new copy",
+		FromAddr:      "dev@kernel.org",
+	})
+	if err != nil {
+		t.Fatalf("UpsertMessage(TODO) failed: %v", err)
+	}
+	if _, err := db.UpsertMessage(MessageRecord{
+		MessageID: "orphan-in-inbox@kernel.org",
+		FolderID:  inboxFolder.ID,
+		Subject:   "Orphan",
+	}); err != nil {
+		t.Fatalf("UpsertMessage(orphan) failed: %v", err)
+	}
+
+	// DeleteMessagesWithoutRemoteRef deletes only the orphan without IMAP UID or GmailMsgID.
+	orphans, err := db.DeleteMessagesWithoutRemoteRef(inboxFolder.ID)
+	if err != nil {
+		t.Fatalf("DeleteMessagesWithoutRemoteRef failed: %v", err)
+	}
+	if len(orphans) != 1 || orphans[0].MessageID != "orphan-in-inbox@kernel.org" {
+		t.Errorf("DeleteMessagesWithoutRemoteRef = %+v, want [orphan-in-inbox@kernel.org]", orphans)
+	}
+
+	folderIDs, err := db.GetFolderGmailMsgIDs(inboxFolder.ID)
+	if err != nil {
+		t.Fatalf("GetFolderGmailMsgIDs failed: %v", err)
+	}
+	if len(folderIDs) != 1 || folderIDs[0] != "gmsg-2" {
+		t.Errorf("GetFolderGmailMsgIDs = %v, want [gmsg-2]", folderIDs)
+	}
+
+	allCopies, err := db.GetMessagesByGmailMsgID("gmsg-2")
+	if err != nil {
+		t.Fatalf("GetMessagesByGmailMsgID failed: %v", err)
+	}
+	if len(allCopies) != 3 {
+		t.Fatalf("len(GetMessagesByGmailMsgID) = %d, want 3", len(allCopies))
+	}
+
+	// DeleteGmailSyncedCopiesByGmailMsgID deletes INBOX + LKML copies, preserving TODO copy.
+	deletedRemote, err := db.DeleteGmailSyncedCopiesByGmailMsgID("gmsg-2")
+	if err != nil {
+		t.Fatalf("DeleteGmailSyncedCopiesByGmailMsgID failed: %v", err)
+	}
+	if len(deletedRemote) != 2 {
+		t.Fatalf("len(DeleteGmailSyncedCopiesByGmailMsgID) = %d, want 2", len(deletedRemote))
+	}
+	remainingCopies, err := db.GetMessagesByGmailMsgID("gmsg-2")
+	if err != nil {
+		t.Fatalf("GetMessagesByGmailMsgID(after delete) failed: %v", err)
+	}
+	if len(remainingCopies) != 1 || remainingCopies[0].ID != todoID {
+		t.Errorf("remaining copies after DeleteGmailSyncedCopiesByGmailMsgID = %+v, want only TODO id=%d", remainingCopies, todoID)
+	}
+
+	// DeleteMessagesByGmailMsgIDs on a specific folder.
+	if _, err := db.UpsertHeaderSummary(MessageRecord{
+		MessageID:  "del-by-gid@kernel.org",
+		FolderID:   inboxFolder.ID,
+		GmailMsgID: "gmsg-del-1",
+		Subject:    "To delete",
+	}); err != nil {
+		t.Fatalf("UpsertHeaderSummary(del) failed: %v", err)
+	}
+	delFolderMsgs, err := db.DeleteMessagesByGmailMsgIDs(inboxFolder.ID, []string{"gmsg-del-1"})
+	if err != nil {
+		t.Fatalf("DeleteMessagesByGmailMsgIDs failed: %v", err)
+	}
+	if len(delFolderMsgs) != 1 || delFolderMsgs[0].GmailMsgID != "gmsg-del-1" {
+		t.Errorf("DeleteMessagesByGmailMsgIDs = %+v, want [gmsg-del-1]", delFolderMsgs)
+	}
+
+	// GmailTagLabel CRUD.
+	if err := db.UpsertGmailTagLabel("$cl_2", "Label_2", "undine/Important"); err != nil {
+		t.Fatalf("UpsertGmailTagLabel($cl_2) failed: %v", err)
+	}
+	if err := db.UpsertGmailTagLabel("$cl_1", "Label_1", "undine/Review"); err != nil {
+		t.Fatalf("UpsertGmailTagLabel($cl_1) failed: %v", err)
+	}
+	if err := db.UpsertGmailTagLabel("$cl_1", "Label_1b", "undine/Review-Updated"); err != nil {
+		t.Fatalf("UpsertGmailTagLabel($cl_1 update) failed: %v", err)
+	}
+	labels, err := db.ListGmailTagLabels()
+	if err != nil {
+		t.Fatalf("ListGmailTagLabels failed: %v", err)
+	}
+	if len(labels) != 2 {
+		t.Fatalf("len(ListGmailTagLabels) = %d, want 2", len(labels))
+	}
+	if labels[0].TagKey != "$cl_1" || labels[0].GmailLabelID != "Label_1b" || labels[0].GmailLabelName != "undine/Review-Updated" {
+		t.Errorf("labels[0] = %+v, want updated $cl_1", labels[0])
+	}
+	if labels[1].TagKey != "$cl_2" || labels[1].GmailLabelID != "Label_2" {
+		t.Errorf("labels[1] = %+v, want $cl_2", labels[1])
+	}
+}
+
+func TestProviderIsolatedTagSyncQueues(t *testing.T) {
+	tmpDir := t.TempDir()
+	db, err := NewDatabase(filepath.Join(tmpDir, "provider_queues.db"))
+	if err != nil {
+		t.Fatalf("NewDatabase failed: %v", err)
+	}
+	defer db.Close()
+
+	imapFolder, err := db.GetOrCreateProviderFolder("IMAP-INBOX", constants.SyncProviderIMAP, true)
+	if err != nil {
+		t.Fatalf("GetOrCreateProviderFolder(IMAP-INBOX) failed: %v", err)
+	}
+	gmailFolder, err := db.GetOrCreateProviderFolder("GMAIL-INBOX", constants.SyncProviderGmail, true)
+	if err != nil {
+		t.Fatalf("GetOrCreateProviderFolder(GMAIL-INBOX) failed: %v", err)
+	}
+
+	uid10 := uint32(10)
+	imapMsgID, err := db.UpsertHeaderSummary(MessageRecord{
+		MessageID: "imap-q@kernel.org",
+		FolderID:  imapFolder.ID,
+		IMAPUID:   &uid10,
+		Subject:   "IMAP msg",
+	})
+	if err != nil {
+		t.Fatalf("UpsertHeaderSummary(IMAP) failed: %v", err)
+	}
+	gmailMsgDBID, err := db.UpsertHeaderSummary(MessageRecord{
+		MessageID:     "gmail-q@kernel.org",
+		FolderID:      gmailFolder.ID,
+		GmailMsgID:    "gmail-msg-100",
+		GmailThreadID: "gmail-thr-100",
+		Subject:       "Gmail msg",
+	})
+	if err != nil {
+		t.Fatalf("UpsertHeaderSummary(Gmail) failed: %v", err)
+	}
+
+	// Enqueue one via EnqueueGmailTagSync and skip invalid inputs.
+	if err := db.EnqueueGmailTagSync(gmailMsgDBID, gmailFolder.ID, constants.FolderDrafts, "gmail-msg-100", []string{"$cl_1"}, nil); err != nil {
+		t.Fatalf("EnqueueGmailTagSync(local folder) failed: %v", err)
+	}
+	if err := db.EnqueueGmailTagSync(gmailMsgDBID, gmailFolder.ID, gmailFolder.Name, "", []string{"$cl_1"}, nil); err != nil {
+		t.Fatalf("EnqueueGmailTagSync(empty gmail id) failed: %v", err)
+	}
+	if err := db.EnqueueGmailTagSync(gmailMsgDBID, gmailFolder.ID, gmailFolder.Name, "gmail-msg-100", []string{"$cl_1"}, nil); err != nil {
+		t.Fatalf("EnqueueGmailTagSync(valid) failed: %v", err)
+	}
+
+	// Enqueue one IMAP and one Gmail via BatchUpdateEmailTags.
+	queued, err := db.BatchUpdateEmailTags([]TagUpdateOp{
+		{
+			EmailID:         imapMsgID,
+			FolderID:        imapFolder.ID,
+			FolderName:      imapFolder.Name,
+			IMAPUID:         10,
+			NewFlags:        `\Seen $cl_2`,
+			AfterTags:       []string{"$cl_2"},
+			AddTags:         []string{"$cl_2"},
+			EnqueueIMAPSync: true,
+		},
+		{
+			EmailID:          gmailMsgDBID,
+			FolderID:         gmailFolder.ID,
+			FolderName:       gmailFolder.Name,
+			GmailMsgID:       "gmail-msg-100",
+			NewFlags:         `\Seen $cl_2`,
+			AfterTags:        []string{"$cl_2"},
+			AddTags:          []string{"$cl_2"},
+			EnqueueGmailSync: true,
+		},
+	})
+	if err != nil {
+		t.Fatalf("BatchUpdateEmailTags failed: %v", err)
+	}
+	if queued != 2 {
+		t.Fatalf("BatchUpdateEmailTags queued = %d, want 2", queued)
+	}
+
+	imapCount, err := db.CountPendingIMAPSyncQueue()
+	if err != nil {
+		t.Fatalf("CountPendingIMAPSyncQueue failed: %v", err)
+	}
+	if imapCount != 1 {
+		t.Errorf("CountPendingIMAPSyncQueue = %d, want 1", imapCount)
+	}
+
+	gmailCount, err := db.CountPendingGmailSyncQueue()
+	if err != nil {
+		t.Fatalf("CountPendingGmailSyncQueue failed: %v", err)
+	}
+	if gmailCount != 2 {
+		t.Errorf("CountPendingGmailSyncQueue = %d, want 2", gmailCount)
+	}
+
+	imapItems, err := db.ListPendingIMAPSyncQueue(10)
+	if err != nil {
+		t.Fatalf("ListPendingIMAPSyncQueue failed: %v", err)
+	}
+	if len(imapItems) != 1 || imapItems[0].IMAPUID != 10 || imapItems[0].GmailMsgID != "" {
+		t.Errorf("ListPendingIMAPSyncQueue = %+v, want only IMAP UID 10 item", imapItems)
+	}
+
+	gmailItems, err := db.ListPendingGmailSyncQueue(10)
+	if err != nil {
+		t.Fatalf("ListPendingGmailSyncQueue failed: %v", err)
+	}
+	if len(gmailItems) != 2 {
+		t.Fatalf("len(ListPendingGmailSyncQueue) = %d, want 2", len(gmailItems))
+	}
+	for _, item := range gmailItems {
+		if item.GmailMsgID != "gmail-msg-100" || item.IMAPUID != 0 {
+			t.Errorf("Gmail queue item = %+v, want GmailMsgID=gmail-msg-100 IMAPUID=0", item)
+		}
+		if err := db.MarkGmailSyncQueueDone(item.ID); err != nil {
+			t.Fatalf("MarkGmailSyncQueueDone(%d) failed: %v", item.ID, err)
+		}
+	}
+
+	// IMAP item must remain pending after draining Gmail queue.
+	imapAfter, err := db.ListPendingIMAPSyncQueue(10)
+	if err != nil || len(imapAfter) != 1 {
+		t.Errorf("ListPendingIMAPSyncQueue after Gmail drain = (%+v, %v), want 1 item remaining", imapAfter, err)
+	}
+	gmailAfter, err := db.ListPendingGmailSyncQueue(10)
+	if err != nil || gmailAfter == nil || len(gmailAfter) != 0 {
+		t.Errorf("ListPendingGmailSyncQueue after drain = (%#v, %v), want non-nil empty slice", gmailAfter, err)
+	}
+}
