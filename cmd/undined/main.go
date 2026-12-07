@@ -267,6 +267,9 @@ func main() {
 	if len(os.Args) > 1 && os.Args[1] == "config" {
 		os.Exit(runConfigCommand(os.Args[2:]))
 	}
+	if len(os.Args) > 1 && os.Args[1] == "auth" {
+		os.Exit(runAuthCommand(os.Args[2:]))
+	}
 
 	var configPath string
 	var host string
