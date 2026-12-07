@@ -444,3 +444,73 @@ base-commit: 6628e7d4c6b25c8d18f1345e3a20d21829aae7e4
 		t.Errorf("ExtractBaseCommit(-malicious-flag) = %q, want empty string", gotNeg)
 	}
 }
+
+func TestParsePatch_InlineLongTrailingSignatureNotInHunk(t *testing.T) {
+	text := "Subject: [PATCH] tracing: handle inline signature\n\n" +
+		"Signed-off-by: Kernel Developer <dev@example.com>\n" +
+		"---\n" +
+		"diff --git a/kernel/trace/fprobe.c b/kernel/trace/fprobe.c\n" +
+		"--- a/kernel/trace/fprobe.c\n" +
+		"+++ b/kernel/trace/fprobe.c\n" +
+		"@@ -10,1 +10,1 @@\n" +
+		"-\told();\n" +
+		"+\tnew();\n" +
+		"-- Kernel Developer <dev@example.com> (Linux Kernel Subsystem)\n"
+
+	parsed := ParsePatch(text)
+	if !parsed.IsPatch {
+		t.Fatalf("ParsePatch(...).IsPatch = false, want true (BodyContinuesAfter=%v, Postscript=%q)", parsed.BodyContinuesAfter, parsed.Postscript)
+	}
+	if parsed.BodyContinuesAfter {
+		t.Fatalf("parsed.BodyContinuesAfter = true, want false for inline >30-char signature")
+	}
+	if len(parsed.Files) != 1 || len(parsed.Files[0].Hunks) != 1 {
+		t.Fatalf("unexpected parsed files/hunks: %+v", parsed.Files)
+	}
+	for _, row := range parsed.Files[0].Hunks[0].PairedRows {
+		if strings.Contains(row.Left.Content, "Kernel Developer") {
+			t.Errorf("trailing inline signature leaked into diff hunk paired row: %+v", row)
+		}
+	}
+	wantSig := "-- Kernel Developer <dev@example.com> (Linux Kernel Subsystem)"
+	if !strings.Contains(parsed.Postscript, wantSig) {
+		t.Errorf("parsed.Postscript = %q, want substring %q", parsed.Postscript, wantSig)
+	}
+}
+
+func TestParsePatch_DeletedDashDashAndVersionInsideActiveHunk(t *testing.T) {
+	text := "Update markdown and version fixture.\n\n" +
+		"Signed-off-by: Kernel Developer <dev@example.com>\n" +
+		"---\n" +
+		"diff --git a/README.md b/README.md\n" +
+		"--- a/README.md\n" +
+		"+++ b/README.md\n" +
+		"@@ -1,4 +1,2 @@\n" +
+		" Title\n" +
+		"-- item\n" +
+		"-- \n" +
+		" 2.47.0\n" +
+		"-- \n" +
+		"2.47.0\n"
+
+	parsed := ParsePatch(text)
+	if !parsed.IsPatch {
+		t.Fatalf("ParsePatch(...).IsPatch = false, want true (BodyContinuesAfter=%v, Postscript=%q)", parsed.BodyContinuesAfter, parsed.Postscript)
+	}
+	if parsed.BodyContinuesAfter {
+		t.Fatalf("parsed.BodyContinuesAfter = true, want false")
+	}
+	if len(parsed.Files) != 1 || len(parsed.Files[0].Hunks) != 1 {
+		t.Fatalf("len(files/hunks) = (%d), want 1 file and 1 hunk", len(parsed.Files))
+	}
+	unif := parsed.Files[0].Hunks[0].UnifiedLines
+	if len(unif) != 4 {
+		t.Fatalf("len(UnifiedLines) = %d (%+v), want 4 preserved hunk lines", len(unif), unif)
+	}
+	if unif[2].Type != "del" || unif[2].Content != "- " {
+		t.Errorf("UnifiedLines[2] = %+v, want del of \"- \"", unif[2])
+	}
+	if unif[3].Type != "ctx" || unif[3].Content != "2.47.0" {
+		t.Errorf("UnifiedLines[3] = %+v, want ctx of \"2.47.0\"", unif[3])
+	}
+}

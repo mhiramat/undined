@@ -163,6 +163,9 @@ func TestSeriesRESTEndpoints(t *testing.T) {
 	if len(detail.Items) != 2 || !strings.Contains(detail.Items[1].Body, "\tnew();") {
 		t.Fatalf("unexpected detail items: %+v", detail.Items)
 	}
+	if len(detail.Warnings) != 0 {
+		t.Errorf("len(detail.Warnings) = %d (%+v), want 0", len(detail.Warnings), detail.Warnings)
+	}
 
 	// 3. PUT /api/series/{id}/headers
 	resp = doReq(http.MethodPut, "/api/series/"+seriesID+"/headers", map[string]any{

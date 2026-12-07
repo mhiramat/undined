@@ -157,7 +157,7 @@ func stageSampleSeriesForTest(t *testing.T, mgr *Manager, count int) string {
 	for i := 0; i < count; i++ {
 		msgID := smtp.GenerateGitSendEmailMessageID(now, 12345, i+1, "dev@kernel.org")
 		subj := fmt.Sprintf("[PATCH %d/%d] fprobe: step %d", i, count-1, i)
-		body := fmt.Sprintf("Body for patch %d.\n\nSigned-off-by: Kernel Developer <dev@kernel.org>\n---\n kernel/trace/fprobe.c | 2 +-\n\ndiff --git a/kernel/trace/fprobe.c b/kernel/trace/fprobe.c\n--- a/kernel/trace/fprobe.c\n+++ b/kernel/trace/fprobe.c\n@@ -1,2 +1,2 @@\n-\told_%d();\n+\tnew_%d();\n", i, i, i)
+		body := fmt.Sprintf("Body for patch %d.\n\nSigned-off-by: Kernel Developer <dev@kernel.org>\n---\n kernel/trace/fprobe.c | 2 +-\n\ndiff --git a/kernel/trace/fprobe.c b/kernel/trace/fprobe.c\n--- a/kernel/trace/fprobe.c\n+++ b/kernel/trace/fprobe.c\n@@ -1,1 +1,1 @@\n-\told_%d();\n+\tnew_%d();\n", i, i, i)
 		if i == 0 {
 			body = "Cover letter overview.\n"
 		}
@@ -359,6 +359,99 @@ func TestValidatePatchDiffWarnings(t *testing.T) {
 		if !codes[want] {
 			t.Errorf("missing expected warning code %q in %+v", want, warnings)
 		}
+	}
+}
+
+func TestValidatePatchDiffTrailingSignatureAndHunkBoundaries(t *testing.T) {
+	baseHeader := "Fix probe cleanup.\n\nSigned-off-by: Kernel Developer <dev@example.com>\n---\ndiff --git a/kernel/foo.c b/kernel/foo.c\n--- a/kernel/foo.c\n+++ b/kernel/foo.c\n@@ -1,2 +1,2 @@\n context();\n-\told();\n+\tnew();\n"
+
+	validCases := []struct {
+		name string
+		body string
+	}{
+		{
+			name: "standard_git_format_patch_signature",
+			body: baseHeader + "-- \n2.47.0\n",
+		},
+		{
+			name: "blank_line_and_plus_indented_signature",
+			body: baseHeader + "\n-- \nKernel Developer\n+81-00-0000\n+        spaces in sig\n",
+		},
+		{
+			name: "inline_signature_directly_after_hunk",
+			body: baseHeader + "-- Kernel Developer <dev@example.com>\n",
+		},
+		{
+			name: "inline_signature_after_blank_line",
+			body: baseHeader + "\n-- Kernel Developer <dev@example.com>\n-- line in sig\n",
+		},
+		{
+			name: "base_commit_before_signature",
+			body: baseHeader + "\nbase-commit: 6628e7d4c6b25c8d18f1345e3a20d21829aae7e4\n-- \n2.47.0\n",
+		},
+		{
+			name: "no_signature_ending_with_newline",
+			body: baseHeader,
+		},
+		{
+			name: "inline_signature_without_trailing_space",
+			body: baseHeader + "--\nKernel Developer\n",
+		},
+		{
+			name: "deleted_markdown_list_item_inside_hunk_before_signature",
+			body: "Update doc.\n\nSigned-off-by: Kernel Developer <dev@example.com>\n---\ndiff --git a/README.md b/README.md\n--- a/README.md\n+++ b/README.md\n@@ -1,3 +1,1 @@\n Title\n-- item\n-- \n-- \n2.47.0\n",
+		},
+		{
+			name: "deleted_sql_comment_and_added_plus_pair_inside_active_hunk",
+			body: "Update SQL comment.\n\nSigned-off-by: Kernel Developer <dev@example.com>\n---\ndiff --git a/query.sql b/query.sql\n--- a/query.sql\n+++ b/query.sql\n@@ -1,1 +1,1 @@\n--- old comment\n+++ new note\n\n-- \nKernel Developer\n",
+		},
+		{
+			name: "unified_diff_without_diff_git_header",
+			body: "Doc update.\n\nSigned-off-by: Kernel Developer <dev@example.com>\n---\n--- a/notes.txt\n+++ b/notes.txt\n@@ -1,1 +1,1 @@\n-old\n+new\n\n-- \nKernel Developer\n",
+		},
+	}
+
+	for _, tc := range validCases {
+		t.Run(tc.name, func(t *testing.T) {
+			warnings := ValidatePatchDiff(1, tc.body)
+			if len(warnings) != 0 {
+				t.Errorf("ValidatePatchDiff(1, body) = %+v, want 0 warnings", warnings)
+			}
+		})
+	}
+
+	brokenCases := []struct {
+		name string
+		body string
+	}{
+		{
+			name: "extra_added_line_before_trailing_signature",
+			body: baseHeader + "+\textra_added();\n\n-- \nKernel Developer\n",
+		},
+		{
+			name: "extra_deleted_line_before_trailing_signature",
+			body: baseHeader + "-\textra_deleted();\n\n-- \nKernel Developer\n",
+		},
+		{
+			name: "spurious_dash_dash_line_between_two_hunks",
+			body: "Fix two hunks.\n\nSigned-off-by: Kernel Developer <dev@example.com>\n---\ndiff --git a/kernel/foo.c b/kernel/foo.c\n--- a/kernel/foo.c\n+++ b/kernel/foo.c\n@@ -1,2 +1,2 @@\n context();\n-\told();\n+\tnew();\n-- extra\n@@ -10,1 +10,1 @@\n-\told2();\n+\tnew2();\n",
+		},
+	}
+
+	for _, tc := range brokenCases {
+		t.Run(tc.name, func(t *testing.T) {
+			warnings := ValidatePatchDiff(1, tc.body)
+			hasMismatch := false
+			for _, w := range warnings {
+				if w.Code == "diff_hunk_mismatch" {
+					hasMismatch = true
+					break
+				}
+			}
+			if !hasMismatch {
+				t.Errorf("ValidatePatchDiff(1, body) = %+v, want diff_hunk_mismatch", warnings)
+			}
+		})
 	}
 }
 

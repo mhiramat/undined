@@ -460,11 +460,33 @@ func sendSeriesItemRaw(sender service.MailSender, opts seriesSendOpts) (string, 
 	return "", err
 }
 
+func isUnifiedFileHeaderPair(lines []string, idx int, strictPaths bool) bool {
+	if idx+1 >= len(lines) {
+		return false
+	}
+	oldHdr, newHdr := lines[idx], lines[idx+1]
+	if strictPaths {
+		return (strings.HasPrefix(oldHdr, "--- a/") || strings.HasPrefix(oldHdr, "--- /dev/null")) &&
+			(strings.HasPrefix(newHdr, "+++ b/") || strings.HasPrefix(newHdr, "+++ /dev/null"))
+	}
+	return strings.HasPrefix(oldHdr, "--- ") && strings.HasPrefix(newHdr, "+++ ")
+}
+
+func hasDiffOrHunkHeaderAfter(lines []string, idx int) bool {
+	for j := idx + 1; j < len(lines); j++ {
+		next := lines[j]
+		if strings.HasPrefix(next, "diff --git ") || hunkHeaderRe.MatchString(next) || isUnifiedFileHeaderPair(lines, j, true) {
+			return true
+		}
+	}
+	return false
+}
+
 // ValidatePatchDiff performs lightweight, non-blocking sanity checks on a non-cover-letter patch body.
 func ValidatePatchDiff(seqIndex int, body string) []ValidationWarning {
 	warnings := make([]ValidationWarning, 0)
 	normalized := strings.ReplaceAll(body, "\r\n", "\n")
-	lines := strings.Split(normalized, "\n")
+	normalized = strings.ReplaceAll(normalized, "\r", "\n")
 
 	if !strings.Contains(normalized, "Signed-off-by:") {
 		warnings = append(warnings, ValidationWarning{
@@ -472,6 +494,12 @@ func ValidatePatchDiff(seqIndex int, body string) []ValidationWarning {
 			Code:     "missing_signed_off_by",
 			Message:  fmt.Sprintf("Patch %d is missing a Signed-off-by: trailer.", seqIndex),
 		})
+	}
+
+	trimmedBody := strings.TrimSuffix(normalized, "\n")
+	var lines []string
+	if trimmedBody != "" {
+		lines = strings.Split(trimmedBody, "\n")
 	}
 
 	inDiff := false
@@ -489,7 +517,8 @@ func ValidatePatchDiff(seqIndex int, body string) []ValidationWarning {
 		inHunk = false
 	}
 
-	for _, line := range lines {
+	for i := 0; i < len(lines); i++ {
+		line := lines[i]
 		if strings.HasPrefix(line, "diff --git ") {
 			checkHunk()
 			inDiff = true
@@ -497,6 +526,17 @@ func ValidatePatchDiff(seqIndex int, body string) []ValidationWarning {
 			if len(parts) >= 4 {
 				currentFile = strings.TrimPrefix(parts[3], "b/")
 			}
+			continue
+		}
+		strictFileHdr := inHunk && (actualOld != expectedOld || actualNew != expectedNew)
+		if isUnifiedFileHeaderPair(lines, i, strictFileHdr) {
+			checkHunk()
+			inDiff = true
+			newFile := strings.TrimSpace(strings.TrimPrefix(lines[i+1], "+++ "))
+			if parts := strings.Fields(newFile); len(parts) > 0 {
+				currentFile = strings.TrimPrefix(parts[0], "b/")
+			}
+			i++
 			continue
 		}
 		if !inDiff {
@@ -518,14 +558,21 @@ func ValidatePatchDiff(seqIndex int, body string) []ValidationWarning {
 			inHunk = true
 			continue
 		}
+		// Ignore trailing email signature blocks ("-- ..." or "--" followed by lines) at the end
+		// of the body once outside an active @@ hunk or after its declared line counts are satisfied.
+		hunkSatisfied := !inHunk || (actualOld == expectedOld && actualNew == expectedNew)
+		if hunkSatisfied && (strings.HasPrefix(line, "-- ") || (line == "--" && i+1 < len(lines))) && !hasDiffOrHunkHeaderAfter(lines, i) {
+			checkHunk()
+			break
+		}
 		if !inHunk {
 			continue
 		}
-		if line == "-- " || strings.HasPrefix(line, "--- ") || strings.HasPrefix(line, "+++ ") {
-			checkHunk()
+		if strings.HasPrefix(line, `\ No newline at end of file`) {
 			continue
 		}
-		if strings.HasPrefix(line, `\ No newline at end of file`) {
+		if line == "" && actualOld == expectedOld && actualNew == expectedNew {
+			checkHunk()
 			continue
 		}
 		if strings.HasPrefix(line, "+") {

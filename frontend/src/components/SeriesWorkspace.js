@@ -80,18 +80,104 @@ function formatItemBadge(status, isEdited) {
   return `<span class="series-item-badge draft">Draft</span>`;
 }
 
-function renderDiffPreviewHtml(body) {
-  const lines = String(body || "").replace(/\r\n/g, "\n").split("\n");
+function isUnifiedFileHeaderPair(lines, idx, strictPaths) {
+  if (idx + 1 >= lines.length) return false;
+  const oldHdr = lines[idx];
+  const newHdr = lines[idx + 1];
+  if (strictPaths) {
+    return (
+      (oldHdr.startsWith("--- a/") || oldHdr.startsWith("--- /dev/null")) &&
+      (newHdr.startsWith("+++ b/") || newHdr.startsWith("+++ /dev/null"))
+    );
+  }
+  return oldHdr.startsWith("--- ") && newHdr.startsWith("+++ ");
+}
+
+function hasDiffOrHunkHeaderAfter(lines, idx) {
+  for (let j = idx + 1; j < lines.length; j++) {
+    const next = lines[j];
+    if (next.startsWith("diff --git ") || /^@@ -\d+(?:,\d+)? \+\d+(?:,\d+)? @@/.test(next) || isUnifiedFileHeaderPair(lines, j, true)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+export function renderDiffPreviewHtml(body) {
+  const normalized = String(body || "").replace(/\r\n/g, "\n").replace(/\r/g, "\n");
+  const lines = normalized.split("\n");
+  const hunkRe = /^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@/;
   let inDiff = false;
+  let inHunk = false;
+  let inTrailingSignature = false;
+  let expectedOld = 0;
+  let expectedNew = 0;
+  let actualOld = 0;
+  let actualNew = 0;
+  let expectingPlusFileHdr = false;
+
   return lines
-    .map((line) => {
-      if (line.startsWith("diff --git ")) inDiff = true;
+    .map((line, i) => {
+      if (inTrailingSignature) {
+        return `<div class="series-diff-line">${escapeHtml(line) || " "}</div>`;
+      }
+      if (line.startsWith("diff --git ")) {
+        inDiff = true;
+        inHunk = false;
+        expectingPlusFileHdr = false;
+        return `<div class="series-diff-line">${escapeHtml(line) || " "}</div>`;
+      }
+      if (!inDiff && isUnifiedFileHeaderPair(lines, i, false)) {
+        inDiff = true;
+        inHunk = false;
+        expectingPlusFileHdr = true;
+        return `<div class="series-diff-line diff-file-hdr">${escapeHtml(line) || " "}</div>`;
+      }
       let cls = "series-diff-line";
       if (inDiff) {
-        if (line.startsWith("+++") || line.startsWith("---")) cls += " diff-file-hdr";
-        else if (line.startsWith("@@")) cls += " diff-hunk-hdr";
-        else if (line.startsWith("+")) cls += " diff-add";
-        else if (line.startsWith("-")) cls += " diff-del";
+        const m = line.match(hunkRe);
+        const hunkSatisfied = !inHunk || (actualOld >= expectedOld && actualNew >= expectedNew);
+        const isSigStart = line.startsWith("-- ") || (line === "--" && i + 1 < lines.length);
+        if (m) {
+          expectedOld = m[2] != null ? parseInt(m[2], 10) : 1;
+          expectedNew = m[4] != null ? parseInt(m[4], 10) : 1;
+          actualOld = 0;
+          actualNew = 0;
+          inHunk = true;
+          expectingPlusFileHdr = false;
+          cls += " diff-hunk-hdr";
+        } else if (hunkSatisfied && isSigStart && !hasDiffOrHunkHeaderAfter(lines, i)) {
+          inHunk = false;
+          inDiff = false;
+          inTrailingSignature = true;
+        } else if (expectingPlusFileHdr && line.startsWith("+++ ")) {
+          inHunk = false;
+          expectingPlusFileHdr = false;
+          cls += " diff-file-hdr";
+        } else if (isUnifiedFileHeaderPair(lines, i, inHunk && !hunkSatisfied)) {
+          inHunk = false;
+          expectingPlusFileHdr = true;
+          cls += " diff-file-hdr";
+        } else if (inHunk) {
+          if (line.startsWith("\\ No newline at end of file")) {
+            // marker line, does not advance old/new hunk counts
+          } else if (line === "" && actualOld >= expectedOld && actualNew >= expectedNew) {
+            inHunk = false;
+          } else if (line.startsWith("+")) {
+            actualNew++;
+            cls += " diff-add";
+          } else if (line.startsWith("-")) {
+            actualOld++;
+            cls += " diff-del";
+          } else if (line.startsWith(" ") || line === "") {
+            actualOld++;
+            actualNew++;
+          } else {
+            inHunk = false;
+          }
+        } else if (line.startsWith("+++") || line.startsWith("---")) {
+          cls += " diff-file-hdr";
+        }
       }
       return `<div class="${cls}">${escapeHtml(line) || " "}</div>`;
     })

@@ -67,7 +67,7 @@ import { store } from "../frontend/src/store.js";
 import { EVENT_MESSAGE_SELECTED } from "../frontend/src/constants.js";
 import { NotificationChannel } from "../frontend/src/events.js";
 import { renderViewerPane } from "../frontend/src/components/ViewerPane.js";
-import { renderSeriesWorkspace } from "../frontend/src/components/SeriesWorkspace.js";
+import { renderSeriesWorkspace, renderDiffPreviewHtml } from "../frontend/src/components/SeriesWorkspace.js";
 import { getCachedMessageDetail, setCachedMessageDetail, clearMessageDetailCache } from "../frontend/src/api.js";
 
 function createViewerMockContainer() {
@@ -528,4 +528,69 @@ test("SeriesWorkspace edit mode uses shared editor toolbar (no Acked/Reviewed), 
     globalThis.confirm = origConfirm;
     store.selectSeries(null);
   }
+});
+
+test("renderDiffPreviewHtml ignores trailing '-- ' signature outside @@ hunks while preserving '--' deletions inside hunks", () => {
+  const patchBody = [
+    "Fix something important.",
+    "",
+    "Signed-off-by: Kernel Developer <dev@example.com>",
+    "---",
+    "diff --git a/README.md b/README.md",
+    "--- a/README.md",
+    "+++ b/README.md",
+    "@@ -1,3 +1,2 @@",
+    " Header",
+    "-- deleted bullet",
+    " Footer",
+    "",
+    "-- ",
+    "Kernel Developer",
+    "-sig-phone-or-bullet",
+    "+sig-note",
+  ].join("\n");
+
+  const html = renderDiffPreviewHtml(patchBody);
+
+  assert.ok(
+    html.includes('<div class="series-diff-line diff-del">-- deleted bullet</div>'),
+    `Expected deleted bullet inside active hunk to have diff-del, got:\n${html}`
+  );
+  assert.ok(
+    html.includes('<div class="series-diff-line">-- </div>'),
+    `Expected trailing signature delimiter '-- ' outside hunk not to have diff-del, got:\n${html}`
+  );
+  assert.ok(
+    html.includes('<div class="series-diff-line">-sig-phone-or-bullet</div>'),
+    `Expected '-' line inside trailing signature not to have diff-del, got:\n${html}`
+  );
+  assert.ok(
+    html.includes('<div class="series-diff-line">+sig-note</div>'),
+    `Expected '+' line inside trailing signature not to have diff-add, got:\n${html}`
+  );
+
+  const sqlHunkAndNoSpaceSig = [
+    "diff --git a/query.sql b/query.sql",
+    "--- a/query.sql",
+    "+++ b/query.sql",
+    "@@ -1,1 +1,1 @@",
+    "--- old comment",
+    "+++ new note",
+    "--",
+    "Kernel Developer",
+    "-sig-phone",
+  ].join("\n");
+  const sqlHtml = renderDiffPreviewHtml(sqlHunkAndNoSpaceSig);
+  assert.ok(
+    sqlHtml.includes('<div class="series-diff-line diff-del">--- old comment</div>'),
+    `Expected '--- old comment' inside active hunk to keep diff-del, got:\n${sqlHtml}`
+  );
+  assert.ok(
+    sqlHtml.includes('<div class="series-diff-line diff-add">+++ new note</div>'),
+    `Expected '+++ new note' inside active hunk to keep diff-add, got:\n${sqlHtml}`
+  );
+  assert.ok(
+    sqlHtml.includes('<div class="series-diff-line">-sig-phone</div>'),
+    `Expected signature after standalone '--' not to have diff-del, got:\n${sqlHtml}`
+  );
 });

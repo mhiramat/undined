@@ -45,6 +45,22 @@ func isGitVersionLine(line string) bool {
 	return gitVersionRegex.MatchString(strings.TrimSpace(line))
 }
 
+func isUnifiedHeaderPair(lines []string, idx int) bool {
+	return idx+1 < len(lines) &&
+		strings.HasPrefix(lines[idx], "--- a/") &&
+		strings.HasPrefix(lines[idx+1], "+++ b/")
+}
+
+func hasMoreDiffAfter(lines []string, idx int) bool {
+	for j := idx + 1; j < len(lines); j++ {
+		next := lines[j]
+		if diffGitRegex.MatchString(next) || hunkHeaderRegex.MatchString(next) || isUnifiedHeaderPair(lines, j) {
+			return true
+		}
+	}
+	return false
+}
+
 // DiffCell represents a single cell in a side-by-side diff table.
 type DiffCell struct {
 	LineNo  *int   `json:"line_no"`
@@ -127,7 +143,7 @@ func HasBodyAfterDiff(lines []string) bool {
 
 	trimmedFirst := strings.TrimSpace(firstNonEmpty)
 	// Standard email / git signature separators: "-- ", "--", "---", "-- <name>"
-	if isSignatureSeparator(firstNonEmpty) || isSignatureSeparator(trimmedFirst) || (strings.HasPrefix(trimmedFirst, "--") && len(trimmedFirst) <= 30) {
+	if isSignatureSeparator(firstNonEmpty) || isSignatureSeparator(trimmedFirst) || strings.HasPrefix(firstNonEmpty, "-- ") || (strings.HasPrefix(trimmedFirst, "--") && len(trimmedFirst) <= 30) {
 		return false
 	}
 
@@ -304,6 +320,7 @@ func Parse(text string) *ParsedEmailDiff {
 	var currentFile *DiffFile
 	var currentHunk *Hunk
 	var hunkRawLines []string
+	var hunkOldSeen, hunkNewSeen int
 
 	isCorrupted := false
 	corruptedReason := ""
@@ -337,6 +354,8 @@ func Parse(text string) *ParsedEmailDiff {
 			}
 			currentHunk = nil
 			hunkRawLines = nil
+			hunkOldSeen = 0
+			hunkNewSeen = 0
 		}
 	}
 
@@ -365,7 +384,7 @@ func Parse(text string) *ParsedEmailDiff {
 				currentFile = &DiffFile{OldPath: NormalizePath(m[1]), NewPath: NormalizePath(m[2]), Hunks: make([]*Hunk, 0)}
 				idx++
 				continue
-			} else if strings.HasPrefix(line, "--- a/") && idx+1 < total && strings.HasPrefix(lines[idx+1], "+++ b/") {
+			} else if isUnifiedHeaderPair(lines, idx) {
 				state = "DIFF"
 				commitFile()
 				checkLineForNonASCII(line)
@@ -381,12 +400,38 @@ func Parse(text string) *ParsedEmailDiff {
 				continue
 			}
 		} else if state == "DIFF" {
-			if isSignatureSeparator(line) || isGitVersionLine(line) {
-				state = "POSTSCRIPT"
-				commitFile()
-				postscriptLines = append(postscriptLines, line)
-				idx++
-				continue
+			// Transition into POSTSCRIPT only when no diff headers follow and an active hunk's
+			// '-' deletions or git-version footers cannot be mistaken for diff content.
+			hunkSatisfied := currentHunk == nil || (hunkOldSeen >= currentHunk.OldCount && hunkNewSeen >= currentHunk.NewCount)
+			if !hasMoreDiffAfter(lines, idx) {
+				isDiffPrefixed := len(line) > 0 && (line[0] == ' ' || line[0] == '+' || line[0] == '-')
+				if isGitVersionLine(line) && (hunkSatisfied || !isDiffPrefixed) {
+					state = "POSTSCRIPT"
+					commitFile()
+					postscriptLines = append(postscriptLines, line)
+					idx++
+					continue
+				}
+				if hunkSatisfied && strings.HasPrefix(line, "-- ") {
+					state = "POSTSCRIPT"
+					commitFile()
+					postscriptLines = append(postscriptLines, line)
+					idx++
+					continue
+				}
+				if isSignatureSeparator(line) {
+					wouldSatisfy := currentHunk != nil && strings.HasPrefix(line, "-") &&
+						hunkOldSeen+1 == currentHunk.OldCount && hunkNewSeen == currentHunk.NewCount
+					nextIsHunkLine := idx+1 < total && len(lines[idx+1]) > 0 &&
+						(lines[idx+1][0] == ' ' || lines[idx+1][0] == '+' || lines[idx+1][0] == '-' || lines[idx+1][0] == '\\')
+					if hunkSatisfied || (!wouldSatisfy && !nextIsHunkLine) {
+						state = "POSTSCRIPT"
+						commitFile()
+						postscriptLines = append(postscriptLines, line)
+						idx++
+						continue
+					}
+				}
 			}
 
 			checkLineForNonASCII(line)
@@ -398,7 +443,7 @@ func Parse(text string) *ParsedEmailDiff {
 				continue
 			}
 
-			if strings.HasPrefix(line, "--- a/") && idx+1 < total && strings.HasPrefix(lines[idx+1], "+++ b/") {
+			if isUnifiedHeaderPair(lines, idx) {
 				checkLineForNonASCII(lines[idx+1])
 				oldP := NormalizePath(strings.TrimPrefix(line, "--- a/"))
 				newP := NormalizePath(strings.TrimPrefix(lines[idx+1], "+++ b/"))
@@ -440,6 +485,8 @@ func Parse(text string) *ParsedEmailDiff {
 					PairedRows:   make([]PairedRow, 0),
 					UnifiedLines: make([]UnifiedLine, 0),
 				}
+				hunkOldSeen = 0
+				hunkNewSeen = 0
 				idx++
 				continue
 			}
@@ -448,6 +495,15 @@ func Parse(text string) *ParsedEmailDiff {
 				r, _ := utf8.DecodeRuneInString(line)
 				if len(line) > 0 && (line[0] == '+' || line[0] == '-' || line[0] == ' ' || line[0] == '\\' || unicode.IsSpace(r) || (isCorrupted && !isSignatureSeparator(line) && !isGitVersionLine(line) && !strings.HasPrefix(line, ">"))) {
 					hunkRawLines = append(hunkRawLines, line)
+					switch {
+					case line[0] == '+':
+						hunkNewSeen++
+					case line[0] == '-':
+						hunkOldSeen++
+					case line[0] == ' ' || unicode.IsSpace(r):
+						hunkOldSeen++
+						hunkNewSeen++
+					}
 					idx++
 					continue
 				} else {
@@ -472,7 +528,7 @@ func Parse(text string) *ParsedEmailDiff {
 					}
 					if hunkHeaderRegex.MatchString(lines[lookahead]) ||
 						diffGitRegex.MatchString(lines[lookahead]) ||
-						(strings.HasPrefix(lines[lookahead], "--- a/") && lookahead+1 < total && strings.HasPrefix(lines[lookahead+1], "+++ b/")) {
+						isUnifiedHeaderPair(lines, lookahead) {
 						hasMoreDiff = true
 					}
 					break
