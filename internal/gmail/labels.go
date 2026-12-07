@@ -508,6 +508,21 @@ func (r *LabelRegistry) TagLabelID(tagKey string) (string, bool) {
 	return r.cachedTagLabelID(canonKey)
 }
 
+// TagKeyForLabelID returns the canonical Undine tag key associated with a Gmail label ID, if known.
+func (r *LabelRegistry) TagKeyForLabelID(labelID string) (string, bool) {
+	if r == nil {
+		return "", false
+	}
+	trimmed := strings.TrimSpace(labelID)
+	if trimmed == "" {
+		return "", false
+	}
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	tagKey, ok := r.labelIDToTagKey[trimmed]
+	return tagKey, ok && tagKey != ""
+}
+
 func (r *LabelRegistry) cachedTagLabelID(canonKey string) (string, bool) {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
