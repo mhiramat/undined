@@ -20,6 +20,7 @@ import (
 
 	"undined-go/internal/config"
 	"undined-go/internal/constants"
+	"undined-go/internal/events"
 	"undined-go/internal/imap"
 	"undined-go/internal/patchwork"
 	"undined-go/internal/security"
@@ -3151,5 +3152,121 @@ func TestAPIRepliesToMe(t *testing.T) {
 	}
 	if msgs[1].MessageID != "api-reply-2@example.com" || msgs[1].IsFromMe || msgs[1].ThreadDepth != 1 {
 		t.Fatalf("unexpected child reply: %+v", msgs[1])
+	}
+}
+
+type mockFolderSynchronizer struct {
+	syncing    bool
+	syncCount  int
+	eventsHub  *events.Hub
+	cancelled  bool
+	queueDrain int
+}
+
+func (m *mockFolderSynchronizer) Start(context.Context) {}
+func (m *mockFolderSynchronizer) SetEvents(hub *events.Hub) {
+	m.eventsHub = hub
+}
+func (m *mockFolderSynchronizer) IsFolderSyncing(int64) bool { return m.syncing }
+func (m *mockFolderSynchronizer) SyncFullFolder(int64, string) (int, error) {
+	return m.syncCount, nil
+}
+func (m *mockFolderSynchronizer) GetSyncStatus(folderID int64) imap.SyncStatus {
+	return imap.SyncStatus{FolderID: folderID, Status: "completed", Synced: m.syncCount}
+}
+func (m *mockFolderSynchronizer) CancelFolderSync(int64) bool {
+	m.cancelled = true
+	return true
+}
+func (m *mockFolderSynchronizer) ProcessTagSyncQueue() (int, error) {
+	return m.queueDrain, nil
+}
+
+func TestAPIFolderSynchronizerRouting(t *testing.T) {
+	tmpDir := t.TempDir()
+	db, err := database.NewDatabase(filepath.Join(tmpDir, "syncer.db"))
+	if err != nil {
+		t.Fatalf("NewDatabase failed: %v", err)
+	}
+	defer db.Close()
+
+	cfg := config.NewDefaultConfig()
+	store := maildir.NewMaildirStore(filepath.Join(tmpDir, "maildir"))
+	sec, err := security.NewSecurityManager("127.0.0.1", 0, tmpDir, false)
+	if err != nil {
+		t.Fatalf("NewSecurityManager failed: %v", err)
+	}
+	hub := events.NewHub()
+	mockSync := &mockFolderSynchronizer{syncCount: 12}
+
+	var nilSMTP *smtp.Client
+	srv := NewServerWithDeps(Dependencies{
+		Config:   cfg,
+		DB:       db,
+		Maildir:  store,
+		Security: sec,
+		Syncer:   mockSync,
+		SMTP:     nilSMTP,
+		Events:   hub,
+	})
+	if srv.SMTP != nil {
+		t.Fatalf("srv.SMTP = %#v, want nil for typed-nil *smtp.Client", srv.SMTP)
+	}
+	if mockSync.eventsHub != hub {
+		t.Errorf("mockSync.eventsHub = %v, want %v", mockSync.eventsHub, hub)
+	}
+
+	gmailFolder, err := db.GetOrCreateProviderFolder("Gmail-INBOX", constants.SyncProviderGmail, true)
+	if err != nil {
+		t.Fatalf("GetOrCreateProviderFolder failed: %v", err)
+	}
+
+	ts := httptest.NewServer(srv.Router())
+	defer ts.Close()
+	client := ts.Client()
+
+	// POST /api/folders/{id}/sync-full routes through s.Syncer even when s.IMAP is nil.
+	reqSync, err := http.NewRequest("POST", fmt.Sprintf("%s/api/folders/%d/sync-full", ts.URL, gmailFolder.ID), nil)
+	if err != nil {
+		t.Fatalf("http.NewRequest sync-full failed: %v", err)
+	}
+	reqSync.Header.Set("Authorization", "Bearer "+sec.Token)
+	respSync, err := client.Do(reqSync)
+	if err != nil {
+		t.Fatalf("POST sync-full failed: %v", err)
+	}
+	defer respSync.Body.Close()
+	if respSync.StatusCode != http.StatusOK {
+		t.Fatalf("sync-full status = %d, want 200", respSync.StatusCode)
+	}
+
+	// GET /api/folders/{id}/sync-status
+	reqStatus, err := http.NewRequest("GET", fmt.Sprintf("%s/api/folders/%d/sync-status", ts.URL, gmailFolder.ID), nil)
+	if err != nil {
+		t.Fatalf("http.NewRequest sync-status failed: %v", err)
+	}
+	reqStatus.Header.Set("Authorization", "Bearer "+sec.Token)
+	respStatus, err := client.Do(reqStatus)
+	if err != nil {
+		t.Fatalf("GET sync-status failed: %v", err)
+	}
+	defer respStatus.Body.Close()
+	if respStatus.StatusCode != http.StatusOK {
+		t.Fatalf("sync-status status = %d, want 200", respStatus.StatusCode)
+	}
+
+	// POST /api/folders/{id}/sync-cancel
+	reqCancel, err := http.NewRequest("POST", fmt.Sprintf("%s/api/folders/%d/sync-cancel", ts.URL, gmailFolder.ID), nil)
+	if err != nil {
+		t.Fatalf("http.NewRequest sync-cancel failed: %v", err)
+	}
+	reqCancel.Header.Set("Authorization", "Bearer "+sec.Token)
+	respCancel, err := client.Do(reqCancel)
+	if err != nil {
+		t.Fatalf("POST sync-cancel failed: %v", err)
+	}
+	defer respCancel.Body.Close()
+	if respCancel.StatusCode != http.StatusOK || !mockSync.cancelled {
+		t.Fatalf("sync-cancel status=%d cancelled=%v, want (200, true)", respCancel.StatusCode, mockSync.cancelled)
 	}
 }

@@ -42,7 +42,8 @@ type Dependencies struct {
 	Maildir     *maildir.MaildirStore
 	Security    *security.SecurityManager
 	IMAP        *imap.Poller
-	SMTP        *smtp.Client
+	Syncer      service.FolderSynchronizer
+	SMTP        service.MailSender
 	B4          *b4.B4Runner
 	Review      *review.Runner
 	Patchwork   *patchwork.Client
@@ -64,7 +65,8 @@ type Server struct {
 	Maildir     *maildir.MaildirStore
 	Security    *security.SecurityManager
 	IMAP        *imap.Poller
-	SMTP        *smtp.Client
+	Syncer      service.FolderSynchronizer
+	SMTP        service.MailSender
 	B4          *b4.B4Runner
 	Review      *review.Runner
 	Patchwork   *patchwork.Client
@@ -83,17 +85,35 @@ type Server struct {
 	logWriter io.Writer
 }
 
+func (s *Server) syncer() service.FolderSynchronizer {
+	if s == nil {
+		return nil
+	}
+	if syncer := service.NormalizeFolderSynchronizer(s.Syncer); syncer != nil {
+		return syncer
+	}
+	if s.IMAP != nil {
+		return s.IMAP
+	}
+	return nil
+}
+
 // NewServerWithDeps initializes the HTTP API Server using explicitly injected dependencies
 // without constructing transport/domain managers (such as translate.Client or series.Manager)
 // internally.
 func NewServerWithDeps(deps Dependencies) *Server {
+	syncer := service.NormalizeFolderSynchronizer(deps.Syncer)
+	if syncer == nil && deps.IMAP != nil {
+		syncer = deps.IMAP
+	}
 	s := &Server{
 		Config:      deps.Config,
 		DB:          deps.DB,
 		Maildir:     deps.Maildir,
 		Security:    deps.Security,
 		IMAP:        deps.IMAP,
-		SMTP:        deps.SMTP,
+		Syncer:      syncer,
+		SMTP:        service.NormalizeMailSender(deps.SMTP),
 		B4:          deps.B4,
 		Review:      deps.Review,
 		Patchwork:   deps.Patchwork,
@@ -111,7 +131,11 @@ func NewServerWithDeps(deps Dependencies) *Server {
 		s.Bootstrap = NewBootstrapStore()
 	}
 	if s.Events != nil {
-		if s.IMAP != nil {
+		activeSyncer := s.syncer()
+		if activeSyncer != nil {
+			activeSyncer.SetEvents(s.Events)
+		}
+		if s.IMAP != nil && activeSyncer != s.IMAP {
 			s.IMAP.SetEvents(s.Events)
 		}
 		if s.Review != nil {
@@ -188,7 +212,11 @@ func (s *Server) SetEventHub(hub *events.Hub) {
 	if s.Drafts != nil {
 		s.Drafts.SetEvents(pub)
 	}
-	if s.IMAP != nil {
+	activeSyncer := s.syncer()
+	if activeSyncer != nil {
+		activeSyncer.SetEvents(hub)
+	}
+	if s.IMAP != nil && activeSyncer != s.IMAP {
 		s.IMAP.SetEvents(hub)
 	}
 	if s.Review != nil {
@@ -202,22 +230,43 @@ func (s *Server) SetEventHub(hub *events.Hub) {
 // SetIMAP overrides or sets the IMAP Poller and updates dependent services.
 func (s *Server) SetIMAP(poller *imap.Poller) {
 	s.IMAP = poller
+	if _, isIMAPSyncer := s.Syncer.(*imap.Poller); isIMAPSyncer || service.NormalizeFolderSynchronizer(s.Syncer) == nil {
+		if poller != nil {
+			s.Syncer = poller
+		} else {
+			s.Syncer = nil
+		}
+	}
 	if s.IMAP != nil {
 		s.IMAP.SetEvents(s.Events)
 	}
 	if s.Messages != nil {
 		s.Messages.SetIMAP(poller, service.NewLiveIMAPSyncer(poller))
+		if activeSyncer := service.NormalizeFolderSynchronizer(s.Syncer); activeSyncer != nil {
+			if _, isIMAPSyncer := activeSyncer.(*imap.Poller); !isIMAPSyncer {
+				if rfs, ok := activeSyncer.(service.RemoteFlagSyncer); ok {
+					s.Messages.SetRemoteFlagSyncer(rfs)
+				}
+				if h, ok := activeSyncer.(service.RemoteMessageHydrator); ok {
+					s.Messages.SetRemoteHydrator(h)
+				}
+				if tr, ok := activeSyncer.(service.RemoteTrasher); ok {
+					s.Messages.SetRemoteTrasher(tr)
+				}
+			}
+		}
 	}
 }
 
-// SetSMTP overrides or sets the SMTP client and updates dependent services.
-func (s *Server) SetSMTP(client *smtp.Client) {
-	s.SMTP = client
+// SetSMTP overrides or sets the mail sender and updates dependent services.
+func (s *Server) SetSMTP(client service.MailSender) {
+	normalized := service.NormalizeMailSender(client)
+	s.SMTP = normalized
 	if s.Drafts != nil {
-		s.Drafts.SetSMTP(client)
+		s.Drafts.SetSMTP(normalized)
 	}
 	if s.Series != nil {
-		s.Series.SMTP = client
+		s.Series.SMTP = normalized
 	}
 }
 
@@ -690,13 +739,13 @@ func (s *Server) StartDataVersionWatcher(ctx context.Context, checkInterval time
 					s.Events.Publish("system.resync_required", map[string]any{
 						"reason": "external_db_change",
 					})
-					if s.IMAP != nil && ctx.Err() == nil {
+					if syncer := s.syncer(); syncer != nil && ctx.Err() == nil {
 						go func() {
 							if ctx.Err() != nil {
 								return
 							}
-							if _, qErr := s.IMAP.ProcessTagSyncQueue(); qErr != nil {
-								log.Printf("Warning: IMAP tag sync queue flush after external DB change failed: %v", qErr)
+							if _, qErr := syncer.ProcessTagSyncQueue(); qErr != nil {
+								log.Printf("Warning: tag sync queue flush after external DB change failed: %v", qErr)
 							}
 						}()
 					}

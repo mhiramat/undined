@@ -144,7 +144,7 @@ type SendMessageResult struct {
 }
 
 // DraftService coordinates composer quote merging, attachment resolution, Maildir/SQLite
-// draft persistence, and SMTP sending with post-send replied/draft cleanup.
+// draft persistence, and outbound transmission with post-send replied/draft cleanup.
 type DraftService struct {
 	cfg       *config.Config
 	db        *database.Database
@@ -153,17 +153,17 @@ type DraftService struct {
 	messages  *MessageService
 	comments  *CommentService
 	mu        sync.RWMutex
-	smtp      *smtp.Client
+	smtp      MailSender
 	events    EventPublisher
 }
 
-// NewDraftService constructs a DraftService wiring storage, composer collaborators, SMTP, and SSE.
+// NewDraftService constructs a DraftService wiring storage, composer collaborators, mail sender, and SSE.
 func NewDraftService(
 	cfg *config.Config,
 	db *database.Database,
 	store *maildir.MaildirStore,
 	ms *MailStore,
-	smtpClient *smtp.Client,
+	sender MailSender,
 	messages *MessageService,
 	comments *CommentService,
 	publisher EventPublisher,
@@ -185,7 +185,7 @@ func NewDraftService(
 		mailStore: ms,
 		messages:  messages,
 		comments:  comments,
-		smtp:      smtpClient,
+		smtp:      NormalizeMailSender(sender),
 		events:    pub,
 	}
 }
@@ -200,14 +200,14 @@ func (s *DraftService) SetEvents(publisher EventPublisher) {
 	s.events = SafeEventPublisher(publisher)
 }
 
-// SetSMTP overrides the SMTP client used by SendMessage.
-func (s *DraftService) SetSMTP(client *smtp.Client) {
+// SetSMTP overrides the mail sender used by SendMessage.
+func (s *DraftService) SetSMTP(client MailSender) {
 	if s == nil {
 		return
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.smtp = client
+	s.smtp = NormalizeMailSender(client)
 }
 
 func (s *DraftService) publisher() EventPublisher {
@@ -219,13 +219,13 @@ func (s *DraftService) publisher() EventPublisher {
 	return SafeEventPublisher(s.events)
 }
 
-func (s *DraftService) smtpClient() *smtp.Client {
+func (s *DraftService) smtpClient() MailSender {
 	if s == nil {
 		return nil
 	}
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	return s.smtp
+	return NormalizeMailSender(s.smtp)
 }
 
 func (s *DraftService) signature() string {

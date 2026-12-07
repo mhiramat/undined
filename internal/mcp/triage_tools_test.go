@@ -977,3 +977,105 @@ func TestMCPGetEmailAndThreadContextOptInHydrate(t *testing.T) {
 		t.Fatalf("get_thread_context(hydrate=true) entries = %+v, want hydrated reply1 and hydration_error on reply2", threadEntries)
 	}
 }
+
+type mockMCPGmailHydrator struct {
+	calls int
+	fn    func(msg *database.Message) (*database.Message, error)
+}
+
+func (m *mockMCPGmailHydrator) HydrateRemoteMessage(msg *database.Message) (*database.Message, error) {
+	m.calls++
+	return m.fn(msg)
+}
+
+func TestMCPThreadContextGmailOptInHydrate(t *testing.T) {
+	ctx := context.Background()
+	srv, db, _, _, _ := setupTriageTestServer(t)
+
+	localFolder, err := db.GetOrCreateFolder(constants.FolderTODO, false)
+	if err != nil {
+		t.Fatalf("GetOrCreateFolder(TODO) failed: %v", err)
+	}
+	gmailFolder, err := db.GetOrCreateProviderFolder("Gmail-INBOX", constants.SyncProviderGmail, true)
+	if err != nil {
+		t.Fatalf("GetOrCreateProviderFolder(Gmail-INBOX) failed: %v", err)
+	}
+
+	if _, err := db.UpsertMessage(database.MessageRecord{
+		FolderID:  localFolder.ID,
+		MessageID: "gm-thread-root@kernel.org",
+		Subject:   "[PATCH] gmail thread root",
+		FromAddr:  "dev@kernel.org",
+		Date:      "Mon, 1 Jan 2026 00:00:00 +0000",
+		BodyPlain: "Root patch body\n",
+	}); err != nil {
+		t.Fatalf("UpsertMessage(root) failed: %v", err)
+	}
+
+	// Unhydrated copy without remote ref in local folder, plus unhydrated Gmail-backed duplicate.
+	if _, err := db.UpsertHeaderSummary(database.MessageRecord{
+		FolderID:         localFolder.ID,
+		MessageID:        "gm-thread-reply@example.com",
+		InReplyTo:        "<gm-thread-root@kernel.org>",
+		ReferencesHeader: "<gm-thread-root@kernel.org>",
+		Subject:          "Re: [PATCH] gmail thread root",
+		FromAddr:         "reviewer@example.com",
+		Date:             "Mon, 1 Jan 2026 01:00:00 +0000",
+	}); err != nil {
+		t.Fatalf("UpsertHeaderSummary(local dup) failed: %v", err)
+	}
+	gmailReplyID, err := db.UpsertHeaderSummary(database.MessageRecord{
+		FolderID:         gmailFolder.ID,
+		MessageID:        "gm-thread-reply@example.com",
+		GmailMsgID:       "gm-reply-msg-1",
+		InReplyTo:        "<gm-thread-root@kernel.org>",
+		ReferencesHeader: "<gm-thread-root@kernel.org>",
+		Subject:          "Re: [PATCH] gmail thread root",
+		FromAddr:         "reviewer@example.com",
+		Date:             "Mon, 1 Jan 2026 01:00:00 +0000",
+	})
+	if err != nil {
+		t.Fatalf("UpsertHeaderSummary(gmail reply) failed: %v", err)
+	}
+
+	hydrator := &mockMCPGmailHydrator{
+		fn: func(msg *database.Message) (*database.Message, error) {
+			if msg.GmailMsgID != "gm-reply-msg-1" || msg.ID != gmailReplyID {
+				return nil, fmt.Errorf("unexpected gmail message %+v", msg)
+			}
+			if err := db.HydrateMessageBody(msg.ID, "", "Fetched reply body via Gmail API", false); err != nil {
+				return nil, err
+			}
+			return db.GetMessageByID(msg.ID)
+		},
+	}
+	srv.Messages.SetRemoteHydrator(hydrator)
+
+	threadRaw, err := srv.CallTool(ctx, "get_thread_context", map[string]interface{}{
+		"message_id":  "gm-thread-root@kernel.org",
+		"deduplicate": true,
+		"hydrate":     true,
+	})
+	if err != nil {
+		t.Fatalf("get_thread_context(hydrate=true) failed: %v", err)
+	}
+	entries, ok := threadRaw.([]map[string]interface{})
+	if !ok || len(entries) != 2 {
+		t.Fatalf("thread entries = %#v, want 2 entries", threadRaw)
+	}
+	if hydrator.calls != 1 {
+		t.Errorf("hydrator.calls = %d, want 1", hydrator.calls)
+	}
+	var foundReply bool
+	for _, entry := range entries {
+		if entry["message_id"] == "gm-thread-reply@example.com" {
+			foundReply = true
+			if entry["body_hydrated"] != true || entry["body_plain"] != "Fetched reply body via Gmail API" {
+				t.Errorf("reply entry = %+v, want hydrated Gmail body", entry)
+			}
+		}
+	}
+	if !foundReply {
+		t.Errorf("missing gm-thread-reply@example.com in thread entries: %+v", entries)
+	}
+}

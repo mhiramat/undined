@@ -88,23 +88,24 @@ func (s *Server) handleSyncFullFolder(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if s.IMAP == nil {
-		http.Error(w, "IMAP synchronizer not configured", http.StatusInternalServerError)
+	syncer := s.syncer()
+	if syncer == nil {
+		http.Error(w, "Mail synchronizer not configured", http.StatusInternalServerError)
 		return
 	}
 
-	if s.IMAP.IsFolderSyncing(folderID) {
+	if syncer.IsFolderSyncing(folderID) {
 		http.Error(w, "Sync already in progress for this folder", http.StatusConflict)
 		return
 	}
 
-	count, err := s.IMAP.SyncFullFolder(folderID, folder.Name)
+	count, err := syncer.SyncFullFolder(folderID, folder.Name)
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
 
-	syncStatus := s.IMAP.GetSyncStatus(folderID)
+	syncStatus := syncer.GetSyncStatus(folderID)
 	statusStr := syncStatus.Status
 	if statusStr == "" {
 		statusStr = "completed"
@@ -133,12 +134,13 @@ func (s *Server) handleGetFolderSyncStatus(w http.ResponseWriter, r *http.Reques
 		return
 	}
 
-	if s.IMAP == nil {
-		http.Error(w, "IMAP not configured", http.StatusInternalServerError)
+	syncer := s.syncer()
+	if syncer == nil {
+		http.Error(w, "Mail synchronizer not configured", http.StatusInternalServerError)
 		return
 	}
 
-	st := s.IMAP.GetSyncStatus(folderID)
+	st := syncer.GetSyncStatus(folderID)
 	writeJSON(w, http.StatusOK, st)
 }
 
@@ -156,12 +158,13 @@ func (s *Server) handleCancelFolderSync(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 
-	if s.IMAP == nil {
-		http.Error(w, "IMAP not configured", http.StatusInternalServerError)
+	syncer := s.syncer()
+	if syncer == nil {
+		http.Error(w, "Mail synchronizer not configured", http.StatusInternalServerError)
 		return
 	}
 
-	cancelled := s.IMAP.CancelFolderSync(folderID)
+	cancelled := syncer.CancelFolderSync(folderID)
 	writeJSON(w, http.StatusOK, map[string]any{
 		"status":    "ok",
 		"cancelled": cancelled,

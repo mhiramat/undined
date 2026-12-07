@@ -164,7 +164,7 @@ func stageSampleSeriesForTest(t *testing.T, mgr *Manager, count int) string {
 			inReply = rootMsgID
 			refs = rootMsgID
 		}
-		raw, _ := mgr.SMTP.BuildPlainTextMessage(smtp.PlainTextMessageOptions{
+		raw, _ := smtp.BuildPlainTextMessage(mgr.Config, smtp.PlainTextMessageOptions{
 			To:         "linux-kernel@vger.kernel.org",
 			Cc:         "linux-trace-kernel@vger.kernel.org",
 			Subject:    subj,
@@ -664,5 +664,41 @@ func TestTestSendSelfIsolatesMessageIDsAndThread(t *testing.T) {
 		if strings.HasPrefix(sm.Subject, "[TEST]") {
 			t.Errorf("Sent folder contains unexpected [TEST] message: %q", sm.Subject)
 		}
+	}
+}
+
+func TestManagerTypedNilMailSenderAndGmailHostDisplay(t *testing.T) {
+	tmpDir := t.TempDir()
+	db, err := database.NewDatabase(filepath.Join(tmpDir, "test.db"))
+	if err != nil {
+		t.Fatalf("NewDatabase failed: %v", err)
+	}
+	defer db.Close()
+
+	store := maildir.NewMaildirStore(filepath.Join(tmpDir, "maildir"))
+	cfg := config.NewDefaultConfig()
+	cfg.SMTP.Host = "smtp.example.com"
+	cfg.Gmail.Enabled = true
+	cfg.Gmail.UseForSend = true
+
+	var nilSMTP *smtp.Client
+	mgr := NewManager(cfg, db, store, nilSMTP, nil)
+	if mgr.SMTP != nil {
+		t.Fatalf("mgr.SMTP = %#v, want nil after NormalizeMailSender(typed-nil)", mgr.SMTP)
+	}
+	if _, err := mgr.TestSendSelf("missing"); err == nil {
+		t.Errorf("TestSendSelf(typed-nil) succeeded, want error")
+	}
+	if err := mgr.StartSend("missing"); err == nil {
+		t.Errorf("StartSend(typed-nil) succeeded, want error")
+	}
+
+	seriesID := stageSampleSeriesForTest(t, mgr, 2)
+	detail, err := mgr.LoadDetail(seriesID)
+	if err != nil {
+		t.Fatalf("LoadDetail failed: %v", err)
+	}
+	if detail.SMTPHost != "Gmail REST API (HTTPS)" {
+		t.Errorf("detail.SMTPHost = %q, want %q", detail.SMTPHost, "Gmail REST API (HTTPS)")
 	}
 }

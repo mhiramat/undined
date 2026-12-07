@@ -25,7 +25,19 @@ func (s *Server) messageService() *service.MessageService {
 	if s.Messages != nil {
 		return s.Messages
 	}
-	return service.NewMessageService(s.Config, s.DB, s.Maildir, s.IMAP, service.NewLiveIMAPSyncer(s.IMAP), service.NewEventPublisher(s.Events))
+	svc := service.NewMessageService(s.Config, s.DB, s.Maildir, s.IMAP, service.NewLiveIMAPSyncer(s.IMAP), service.NewEventPublisher(s.Events))
+	if syncer := s.syncer(); syncer != nil {
+		if h, ok := syncer.(service.RemoteMessageHydrator); ok {
+			svc.SetRemoteHydrator(h)
+		}
+		if rfs, ok := syncer.(service.RemoteFlagSyncer); ok {
+			svc.SetRemoteFlagSyncer(rfs)
+		}
+		if tr, ok := syncer.(service.RemoteTrasher); ok {
+			svc.SetRemoteTrasher(tr)
+		}
+	}
+	return svc
 }
 
 func (s *Server) resolveMessage(idOrMsgID string) (*database.Message, error) {

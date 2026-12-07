@@ -483,8 +483,8 @@ func (s *Server) toolGetThreadContext(args map[string]interface{}) (interface{},
 					// Prefer locally hydrated copy (with non-empty cached body) over unhydrated copy.
 					entry.primary = m
 					entry.hydrated = true
-				} else if !entry.hydrated && !hydrated && entry.primary.IMAPUID == nil && m.IMAPUID != nil {
-					// If neither copy is hydrated locally, prefer an IMAP-backed copy for opt-in hydration.
+				} else if !entry.hydrated && !hydrated && !entry.primary.HasRemoteRef() && m.HasRemoteRef() {
+					// If neither copy is hydrated locally, prefer a remote-backed copy for opt-in hydration.
 					entry.primary = m
 				}
 
@@ -510,7 +510,7 @@ func (s *Server) toolGetThreadContext(args map[string]interface{}) (interface{},
 
 			for _, key := range order {
 				entry := entries[key]
-				if hydrate && !entry.hydrated && entry.primary.IMAPUID != nil {
+				if hydrate && !entry.hydrated && entry.primary.HasRemoteRef() {
 					if imapFetches >= maxThreadHydratePerCall {
 						entry.hydrationErr = fmt.Sprintf("hydration limit reached (%d per call); call get_email(hydrate=true) for remaining messages", maxThreadHydratePerCall)
 					} else {
@@ -536,7 +536,7 @@ func (s *Server) toolGetThreadContext(args map[string]interface{}) (interface{},
 			for _, m := range msgs {
 				hydrated := s.tryHydrateFromLocalDisk(m)
 				hydrationErr := ""
-				if hydrate && !hydrated && m.IMAPUID != nil {
+				if hydrate && !hydrated && m.HasRemoteRef() {
 					if imapFetches >= maxThreadHydratePerCall {
 						hydrationErr = fmt.Sprintf("hydration limit reached (%d per call); call get_email(hydrate=true) for remaining messages", maxThreadHydratePerCall)
 					} else {

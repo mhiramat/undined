@@ -18,6 +18,7 @@ import (
 	"undined-go/internal/config"
 	"undined-go/internal/constants"
 	"undined-go/internal/events"
+	"undined-go/internal/service"
 	"undined-go/internal/smtp"
 	"undined-go/internal/storage/database"
 	"undined-go/internal/storage/maildir"
@@ -68,12 +69,12 @@ type Detail struct {
 	IsSendingNow bool                `json:"is_sending_now"`
 }
 
-// Manager coordinates patch series draft mutations and sequential SMTP sending.
+// Manager coordinates patch series draft mutations and sequential mail sending.
 type Manager struct {
 	Config  *config.Config
 	DB      *database.Database
 	Maildir *maildir.MaildirStore
-	SMTP    *smtp.Client
+	SMTP    service.MailSender
 	Events  *events.Hub
 
 	mu            sync.Mutex
@@ -87,17 +88,24 @@ type Manager struct {
 }
 
 // NewManager creates a new patch series Manager.
-func NewManager(cfg *config.Config, db *database.Database, store *maildir.MaildirStore, smtpClient *smtp.Client, hub *events.Hub) *Manager {
+func NewManager(cfg *config.Config, db *database.Database, store *maildir.MaildirStore, smtpClient service.MailSender, hub *events.Hub) *Manager {
 	return &Manager{
 		Config:        cfg,
 		DB:            db,
 		Maildir:       store,
-		SMTP:          smtpClient,
+		SMTP:          service.NormalizeMailSender(smtpClient),
 		Events:        hub,
 		activeCancels: make(map[string]context.CancelFunc),
 		mutating:      make(map[string]bool),
 		stagingKeys:   make(map[string]bool),
 	}
+}
+
+func (m *Manager) mailSender() service.MailSender {
+	if m == nil {
+		return nil
+	}
+	return service.NormalizeMailSender(m.SMTP)
 }
 
 func (m *Manager) acquireMutation(seriesID string) error {
@@ -492,7 +500,11 @@ func (m *Manager) LoadDetail(seriesID string) (*Detail, error) {
 	fromEmail := m.fromEmailAddress()
 	smtpHost := ""
 	if m.Config != nil {
-		smtpHost = m.Config.SMTP.Host
+		if m.Config.Gmail.Enabled && m.Config.Gmail.UseForSend {
+			smtpHost = "Gmail REST API (HTTPS)"
+		} else {
+			smtpHost = m.Config.SMTP.Host
+		}
 	}
 
 	return &Detail{
@@ -778,7 +790,8 @@ func (m *Manager) DiscardSeries(seriesID string) error {
 // TestSendSelf transmits the series only to smtp.from_email with [TEST] subject prefix
 // and isolated per-run Message-IDs without writing to Sent, marking items sent, or deleting Drafts files.
 func (m *Manager) TestSendSelf(seriesID string) (int, error) {
-	if m.SMTP == nil {
+	sender := m.mailSender()
+	if sender == nil {
 		return 0, errors.New("SMTP client not configured")
 	}
 	fromEmail := ""
@@ -835,7 +848,7 @@ func (m *Manager) TestSendSelf(seriesID string) (int, error) {
 			false,
 			testNow.Add(time.Duration(i)*time.Second),
 		)
-		if _, _, err := m.SMTP.SendRawMessageNoSave(raw, []string{fromEmail}); err != nil {
+		if _, _, err := sender.SendRawMessageNoSave(raw, []string{fromEmail}); err != nil {
 			return sentCount, fmt.Errorf("test send item %d failed: %w", item.SeqIndex, err)
 		}
 		sentCount++
@@ -843,9 +856,9 @@ func (m *Manager) TestSendSelf(seriesID string) (int, error) {
 	return sentCount, nil
 }
 
-// StartSend starts or resumes sequential human-initiated SMTP transmission for remaining unsent items.
+// StartSend starts or resumes sequential human-initiated mail transmission for remaining unsent items.
 func (m *Manager) StartSend(seriesID string) error {
-	if m.SMTP == nil {
+	if m.mailSender() == nil {
 		return fmt.Errorf("%w: SMTP client not configured", ErrInvalidInput)
 	}
 
@@ -1008,7 +1021,14 @@ func (m *Manager) runSequentialSend(ctx context.Context, seriesID string) {
 		effCc := mergeUniqueAddrs(series.CcAddrs, item.ExtraCc)
 		recipients := extractEnvelopeRecipients(effTo, effCc)
 
-		if _, _, sendErr := m.SMTP.SendRawMessage(rawToSend, recipients); sendErr != nil {
+		sender := m.mailSender()
+		var sendErr error
+		if sender == nil {
+			sendErr = errors.New("SMTP client not configured")
+		} else {
+			_, _, sendErr = sender.SendRawMessage(rawToSend, recipients)
+		}
+		if sendErr != nil {
 			if dbErr := m.DB.UpdatePatchSeriesItemStatus(seriesID, item.SeqIndex, database.SeriesItemStatusFailed, sendErr.Error(), nil); dbErr != nil {
 				log.Printf("[series] failed to record item %s[%d] failure: %v", seriesID, item.SeqIndex, dbErr)
 			}

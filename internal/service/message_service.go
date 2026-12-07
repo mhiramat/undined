@@ -182,19 +182,22 @@ type IMAPBodyFetcher interface {
 }
 
 // MessageService coordinates message resolution, read-path hydration, read/replied/tag
-// state mutations with cross-folder propagation, IMAP synchronization, and SSE events.
+// state mutations with cross-folder propagation, remote provider synchronization, and SSE events.
 type MessageService struct {
-	cfg         *config.Config
-	db          *database.Database
-	maildir     *maildir.MaildirStore
-	mu          sync.RWMutex
-	poller      *imap.Poller // Optional daemon poller used only for lazy body hydration.
-	bodyFetcher IMAPBodyFetcher
-	imapSync    IMAPSyncer
-	events      EventPublisher
+	cfg            *config.Config
+	db             *database.Database
+	maildir        *maildir.MaildirStore
+	mu             sync.RWMutex
+	poller         *imap.Poller // Optional daemon poller used only for lazy body hydration.
+	bodyFetcher    IMAPBodyFetcher
+	remoteHydrator RemoteMessageHydrator
+	imapSync       IMAPSyncer
+	remoteFlagSync RemoteFlagSyncer
+	remoteTrasher  RemoteTrasher
+	events         EventPublisher
 }
 
-// NewMessageService creates a MessageService combining storage, IMAP sync, and SSE publishing.
+// NewMessageService creates a MessageService combining storage, IMAP/remote sync, and SSE publishing.
 func NewMessageService(
 	cfg *config.Config,
 	db *database.Database,
@@ -203,16 +206,20 @@ func NewMessageService(
 	syncer IMAPSyncer,
 	publisher EventPublisher,
 ) *MessageService {
+	safeSyncer := SafeIMAPSyncer(syncer)
 	svc := &MessageService{
 		cfg:      cfg,
 		db:       db,
 		maildir:  store,
 		poller:   poller,
-		imapSync: SafeIMAPSyncer(syncer),
+		imapSync: safeSyncer,
 		events:   SafeEventPublisher(publisher),
 	}
 	if poller != nil {
 		svc.bodyFetcher = poller
+	}
+	if rfs, ok := safeSyncer.(RemoteFlagSyncer); ok && !isNilInterfaceValue(rfs) {
+		svc.remoteFlagSync = rfs
 	}
 	return svc
 }
@@ -240,7 +247,13 @@ func (s *MessageService) SetIMAP(poller *imap.Poller, syncer IMAPSyncer) {
 	} else {
 		s.bodyFetcher = nil
 	}
-	s.imapSync = SafeIMAPSyncer(syncer)
+	safeSyncer := SafeIMAPSyncer(syncer)
+	s.imapSync = safeSyncer
+	if rfs, ok := safeSyncer.(RemoteFlagSyncer); ok && !isNilInterfaceValue(rfs) {
+		s.remoteFlagSync = rfs
+	} else {
+		s.remoteFlagSync = nil
+	}
 }
 
 // SetBodyFetcher sets a custom on-demand IMAP body fetcher (e.g. for testing).
@@ -250,12 +263,58 @@ func (s *MessageService) SetBodyFetcher(fetcher IMAPBodyFetcher) {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if isNilInterfaceValue(fetcher) {
+		s.bodyFetcher = nil
+		return
+	}
 	s.bodyFetcher = fetcher
 }
 
-// HasBodyFetcher reports whether an on-demand IMAP body fetcher is configured.
+// SetRemoteHydrator configures a multi-provider remote body hydrator (IMAP/Gmail).
+func (s *MessageService) SetRemoteHydrator(hydrator RemoteMessageHydrator) {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if isNilInterfaceValue(hydrator) {
+		s.remoteHydrator = nil
+		return
+	}
+	s.remoteHydrator = hydrator
+}
+
+// SetRemoteFlagSyncer configures a multi-provider remote flag/tag syncer (IMAP/Gmail).
+func (s *MessageService) SetRemoteFlagSyncer(syncer RemoteFlagSyncer) {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if isNilInterfaceValue(syncer) {
+		s.remoteFlagSync = nil
+		return
+	}
+	s.remoteFlagSync = syncer
+}
+
+// SetRemoteTrasher configures a remote message trasher (e.g. Gmail Trash API).
+func (s *MessageService) SetRemoteTrasher(trasher RemoteTrasher) {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if isNilInterfaceValue(trasher) {
+		s.remoteTrasher = nil
+		return
+	}
+	s.remoteTrasher = trasher
+}
+
+// HasBodyFetcher reports whether an on-demand remote body hydrator or IMAP fetcher is configured.
 func (s *MessageService) HasBodyFetcher() bool {
-	return s.getBodyFetcher() != nil
+	return s.getBodyFetcher() != nil || s.getRemoteHydrator() != nil
 }
 
 func (s *MessageService) getBodyFetcher() IMAPBodyFetcher {
@@ -265,6 +324,24 @@ func (s *MessageService) getBodyFetcher() IMAPBodyFetcher {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	return s.bodyFetcher
+}
+
+func (s *MessageService) getRemoteHydrator() RemoteMessageHydrator {
+	if s == nil {
+		return nil
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.remoteHydrator
+}
+
+func (s *MessageService) getRemoteTrasher() RemoteTrasher {
+	if s == nil {
+		return nil
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.remoteTrasher
 }
 
 func (s *MessageService) publisher() EventPublisher {
@@ -285,15 +362,38 @@ func (s *MessageService) getIMAP() (*imap.Poller, IMAPSyncer) {
 	return s.poller, SafeIMAPSyncer(s.imapSync)
 }
 
+func (s *MessageService) getRemoteSyncers() (IMAPSyncer, RemoteFlagSyncer) {
+	if s == nil {
+		return NoOpIMAPSyncer{}, NoOpIMAPSyncer{}
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	safeSyncer := SafeIMAPSyncer(s.imapSync)
+	rfs := s.remoteFlagSync
+	if isNilInterfaceValue(rfs) {
+		if candidate, ok := safeSyncer.(RemoteFlagSyncer); ok && !isNilInterfaceValue(candidate) {
+			rfs = candidate
+		} else {
+			rfs = nil
+		}
+	}
+	return safeSyncer, rfs
+}
+
 func (s *MessageService) hasDB() bool {
 	return s != nil && s.db != nil && s.db.DB != nil
 }
 
-func dispatchIMAPSync(syncer IMAPSyncer, fn func()) {
-	if syncer == nil {
+func dispatchRemoteSync(syncer IMAPSyncer, rfs RemoteFlagSyncer, fn func()) {
+	if _, isLive := syncer.(*LiveIMAPSyncer); isLive {
+		go fn()
 		return
 	}
-	if _, isLive := syncer.(*LiveIMAPSyncer); isLive {
+	if _, isCoord := syncer.(*MultiProviderCoordinator); isCoord {
+		go fn()
+		return
+	}
+	if _, isCoord := rfs.(*MultiProviderCoordinator); isCoord {
 		go fn()
 		return
 	}
@@ -373,22 +473,44 @@ func (s *MessageService) ResolveAndHydrateFromDisk(idOrMsgID string) (*database.
 	return msg, nil
 }
 
-// EnsureHydrated lazily fetches missing IMAP bodies for msg without publishing SSE events.
+// EnsureHydrated lazily fetches missing remote bodies (Gmail or IMAP) for msg without publishing SSE events.
 func (s *MessageService) EnsureHydrated(msg *database.Message) *database.Message {
 	if msg == nil || !s.hasDB() {
 		return msg
 	}
 	needHydrate := msg.FilePath == ""
-	if !needHydrate && msg.IMAPUID != nil {
+	if !needHydrate && msg.HasRemoteRef() {
 		if _, err := os.Stat(msg.FilePath); os.IsNotExist(err) {
 			needHydrate = true
 		}
 	}
-	fetcher := s.getBodyFetcher()
-	if needHydrate && msg.IMAPUID != nil && fetcher != nil {
-		folder, fErr := s.db.GetFolderByID(msg.FolderID)
-		if fErr == nil && folder != nil {
-			hydrated, hErr := fetcher.FetchAndHydrateMessage(folder.Name, msg.FolderID, *msg.IMAPUID, msg.ID)
+	if !needHydrate || !msg.HasRemoteRef() {
+		return msg
+	}
+
+	if msg.GmailMsgID != "" {
+		if hydrator := s.getRemoteHydrator(); hydrator != nil {
+			hydrated, hErr := hydrator.HydrateRemoteMessage(msg)
+			if hErr == nil && hydrated != nil {
+				return hydrated
+			}
+		}
+		return msg
+	}
+
+	if msg.IMAPUID != nil && *msg.IMAPUID > 0 {
+		if fetcher := s.getBodyFetcher(); fetcher != nil {
+			folder, fErr := s.db.GetFolderByID(msg.FolderID)
+			if fErr == nil && folder != nil {
+				hydrated, hErr := fetcher.FetchAndHydrateMessage(folder.Name, msg.FolderID, *msg.IMAPUID, msg.ID)
+				if hErr == nil && hydrated != nil {
+					return hydrated
+				}
+			}
+			return msg
+		}
+		if hydrator := s.getRemoteHydrator(); hydrator != nil {
+			hydrated, hErr := hydrator.HydrateRemoteMessage(msg)
 			if hErr == nil && hydrated != nil {
 				return hydrated
 			}
@@ -397,10 +519,10 @@ func (s *MessageService) EnsureHydrated(msg *database.Message) *database.Message
 	return msg
 }
 
-// HydrateFromIMAP downloads the full RFC822 body for msg from IMAP on demand when
-// the message is not yet cached locally on disk. It never marks the message as read
-// (IMAP fetch uses BODY.PEEK[]) and never emits SSE events.
-// Returns (resultingMsg, fetchedFromIMAP, err).
+// HydrateFromIMAP downloads the full RFC822 body for msg from its remote provider
+// (Gmail or IMAP) on demand when not yet cached locally on disk. It never marks
+// the message as read and never emits SSE events.
+// Returns (resultingMsg, fetchedFromRemote, err).
 func (s *MessageService) HydrateFromIMAP(msg *database.Message) (*database.Message, bool, error) {
 	if msg == nil || !s.hasDB() {
 		return msg, false, nil
@@ -414,11 +536,33 @@ func (s *MessageService) HydrateFromIMAP(msg *database.Message) (*database.Messa
 			return msg, false, nil
 		}
 	}
-	if msg.IMAPUID == nil {
+	if !msg.HasRemoteRef() {
 		return msg, false, nil
 	}
+
+	if msg.GmailMsgID != "" {
+		hydrator := s.getRemoteHydrator()
+		if hydrator == nil {
+			return msg, false, errors.New("Gmail hydration is not configured")
+		}
+		hydrated, err := hydrator.HydrateRemoteMessage(msg)
+		if err != nil {
+			return msg, false, err
+		}
+		if hydrated == nil {
+			return msg, false, fmt.Errorf("Gmail hydration returned empty message for ID %d", msg.ID)
+		}
+		if hydrated.FolderName == "" && msg.FolderID > 0 {
+			if folder, fErr := s.db.GetFolderByID(msg.FolderID); fErr == nil && folder != nil {
+				hydrated.FolderName = folder.Name
+			}
+		}
+		return hydrated, true, nil
+	}
+
 	fetcher := s.getBodyFetcher()
-	if fetcher == nil {
+	hydrator := s.getRemoteHydrator()
+	if fetcher == nil && hydrator == nil {
 		return msg, false, errors.New("IMAP hydration is not configured")
 	}
 	folder, err := s.db.GetFolderByID(msg.FolderID)
@@ -428,7 +572,12 @@ func (s *MessageService) HydrateFromIMAP(msg *database.Message) (*database.Messa
 	if folder == nil {
 		return msg, false, fmt.Errorf("folder %d not found for hydration", msg.FolderID)
 	}
-	hydrated, err := fetcher.FetchAndHydrateMessage(folder.Name, msg.FolderID, *msg.IMAPUID, msg.ID)
+	var hydrated *database.Message
+	if fetcher != nil {
+		hydrated, err = fetcher.FetchAndHydrateMessage(folder.Name, msg.FolderID, *msg.IMAPUID, msg.ID)
+	} else {
+		hydrated, err = hydrator.HydrateRemoteMessage(msg)
+	}
 	if err != nil {
 		return msg, false, err
 	}
@@ -532,11 +681,48 @@ func (s *MessageService) Search(query string, limit int) ([]*database.SearchResu
 }
 
 // DeleteMessage deletes the resolved message from SQLite and its backing Maildir file.
+// For Gmail-backed messages in synced folders, it moves the remote message to Trash first
+// and removes all non-local-only Gmail-synced copies on success while keeping local copies intact.
 func (s *MessageService) DeleteMessage(idOrMsgID string) (*database.Message, error) {
 	msg, err := s.ResolveMessageURLOrID(idOrMsgID)
 	if err != nil {
 		return nil, err
 	}
+
+	trasher := s.getRemoteTrasher()
+	if msg.GmailMsgID != "" && !database.IsLocalOnlyFolder(msg.FolderName) && trasher != nil {
+		if err := trasher.TrashRemoteMessage(msg); err != nil {
+			return nil, err
+		}
+		deletedCopies, err := s.db.DeleteGmailSyncedCopiesByGmailMsgID(msg.GmailMsgID)
+		if err != nil {
+			return nil, err
+		}
+		deletedTarget := false
+		for _, copyMsg := range deletedCopies {
+			if copyMsg == nil {
+				continue
+			}
+			if copyMsg.ID == msg.ID {
+				deletedTarget = true
+			}
+			if copyMsg.FilePath != "" && s.maildir != nil {
+				// Best-effort cleanup of Maildir file after DB row deletion succeeds.
+				_ = s.maildir.DeleteMessage(copyMsg.FilePath)
+			}
+		}
+		if !deletedTarget {
+			if err := s.db.DeleteMessage(msg.ID); err != nil {
+				return nil, err
+			}
+			if msg.FilePath != "" && s.maildir != nil {
+				// Best-effort cleanup of Maildir file after DB row deletion succeeds.
+				_ = s.maildir.DeleteMessage(msg.FilePath)
+			}
+		}
+		return msg, nil
+	}
+
 	if err := s.db.DeleteMessage(msg.ID); err != nil {
 		return nil, err
 	}
@@ -582,10 +768,18 @@ type systemFlagUpdateSpec struct {
 	matchTokens    []string
 	setDBState     func(id int64, val bool) error
 	syncIMAP       func(syncer IMAPSyncer, folderName string, uid uint32, val bool) error
+	syncRemote     func(rfs RemoteFlagSyncer, msg *database.Message, val bool) error
 	flagLabel      string
 }
 
-func (s *MessageService) applySystemFlagUpdate(msg *database.Message, spec systemFlagUpdateSpec, syncer IMAPSyncer, pub EventPublisher) (string, error) {
+func (s *MessageService) applySystemFlagUpdate(
+	msg *database.Message,
+	spec systemFlagUpdateSpec,
+	syncer IMAPSyncer,
+	rfs RemoteFlagSyncer,
+	skipRemoteSync bool,
+	pub EventPublisher,
+) (string, error) {
 	if err := spec.setDBState(msg.ID, spec.stateVal); err != nil {
 		return msg.FilePath, fmt.Errorf("update %s in database for message %d: %w", spec.stateKey, msg.ID, err)
 	}
@@ -612,18 +806,27 @@ func (s *MessageService) applySystemFlagUpdate(msg *database.Message, spec syste
 		}
 	}
 
-	if msg.IMAPUID != nil && *msg.IMAPUID > 0 && msg.FolderName != "" {
-		msgID := msg.ID
-		folderName := msg.FolderName
-		uid := *msg.IMAPUID
+	if !skipRemoteSync && msg.HasRemoteRef() && !database.IsLocalOnlyFolder(msg.FolderName) {
+		msgCopy := *msg
 		val := spec.stateVal
 		label := spec.flagLabel
-		fn := spec.syncIMAP
-		dispatchIMAPSync(syncer, func() {
-			if err := fn(syncer, folderName, uid, val); err != nil {
-				log.Printf("Warning: failed to update IMAP %s flag for message %d (UID %d in %s): %v", label, msgID, uid, folderName, err)
-			}
-		})
+		if rfs != nil && spec.syncRemote != nil {
+			fn := spec.syncRemote
+			dispatchRemoteSync(syncer, rfs, func() {
+				if err := fn(rfs, &msgCopy, val); err != nil {
+					log.Printf("Warning: failed to update remote %s flag for message %d (%s): %v", label, msgCopy.ID, msgCopy.FolderName, err)
+				}
+			})
+		} else if msg.IMAPUID != nil && *msg.IMAPUID > 0 && msg.FolderName != "" && syncer != nil && spec.syncIMAP != nil {
+			folderName := msg.FolderName
+			uid := *msg.IMAPUID
+			fn := spec.syncIMAP
+			dispatchRemoteSync(syncer, rfs, func() {
+				if err := fn(syncer, folderName, uid, val); err != nil {
+					log.Printf("Warning: failed to update IMAP %s flag for message %d (UID %d in %s): %v", label, msgCopy.ID, uid, folderName, err)
+				}
+			})
+		}
 	}
 
 	pub.Publish("message.updated", map[string]any{
@@ -638,14 +841,14 @@ func (s *MessageService) applySystemFlagUpdate(msg *database.Message, spec syste
 	return newPath, nil
 }
 
-// SetRead updates read state in SQLite, Maildir flags, remote IMAP via IMAPSyncer, and SSE.
+// SetRead updates read state in SQLite, Maildir flags, remote IMAP/Gmail via syncers, and SSE.
 func (s *MessageService) SetRead(idOrMsgID string, isRead bool) (*SetReadResult, error) {
 	msg, err := s.ResolveMessageURLOrID(idOrMsgID)
 	if err != nil {
 		return nil, err
 	}
 
-	_, syncer := s.getIMAP()
+	syncer, rfs := s.getRemoteSyncers()
 	newPath, err := s.applySystemFlagUpdate(msg, systemFlagUpdateSpec{
 		stateKey:       "is_read",
 		stateVal:       isRead,
@@ -656,8 +859,11 @@ func (s *MessageService) SetRead(idOrMsgID string, isRead bool) (*SetReadResult,
 		syncIMAP: func(syncer IMAPSyncer, folderName string, uid uint32, val bool) error {
 			return syncer.MarkMessageRead(folderName, uid, val)
 		},
+		syncRemote: func(rfs RemoteFlagSyncer, target *database.Message, val bool) error {
+			return rfs.MarkMessageReadMsg(target, val)
+		},
 		flagLabel: "read",
-	}, syncer, s.publisher())
+	}, syncer, rfs, false, s.publisher())
 	if err != nil {
 		return nil, err
 	}
@@ -690,7 +896,7 @@ func (s *MessageService) markCopiesReplied(target *database.Message, isReplied b
 
 	primaryNewPath := target.FilePath
 	pub := s.publisher()
-	_, syncer := s.getIMAP()
+	syncer, rfs := s.getRemoteSyncers()
 	spec := systemFlagUpdateSpec{
 		stateKey:       "is_replied",
 		stateVal:       isReplied,
@@ -701,12 +907,24 @@ func (s *MessageService) markCopiesReplied(target *database.Message, isReplied b
 		syncIMAP: func(syncer IMAPSyncer, folderName string, uid uint32, val bool) error {
 			return syncer.MarkMessageReplied(folderName, uid, val)
 		},
+		syncRemote: func(rfs RemoteFlagSyncer, target *database.Message, val bool) error {
+			return rfs.MarkMessageRepliedMsg(target, val)
+		},
 		flagLabel: "replied",
 	}
 
+	seenGmailIDs := make(map[string]bool)
 	var firstErr error
 	for _, msg := range targets {
-		newPath, err := s.applySystemFlagUpdate(msg, spec, syncer, pub)
+		skipRemote := false
+		if msg.GmailMsgID != "" && !database.IsLocalOnlyFolder(msg.FolderName) {
+			if seenGmailIDs[msg.GmailMsgID] {
+				skipRemote = true
+			} else {
+				seenGmailIDs[msg.GmailMsgID] = true
+			}
+		}
+		newPath, err := s.applySystemFlagUpdate(msg, spec, syncer, rfs, skipRemote, pub)
 		if err != nil && firstErr == nil {
 			firstErr = err
 		}
@@ -768,6 +986,43 @@ func computeFlagTokenDiff(oldFlags, newFlags string) (addFlags, removeFlags []st
 		}
 	}
 	return addFlags, removeFlags
+}
+
+func dispatchCustomTagSync(syncer IMAPSyncer, rfs RemoteFlagSyncer, target *database.Message, addTags, removeTags []string) {
+	if target == nil || (len(addTags) == 0 && len(removeTags) == 0) {
+		return
+	}
+	if target.GmailMsgID != "" {
+		if rfs != nil {
+			msgCopy := *target
+			dispatchRemoteSync(syncer, rfs, func() {
+				if err := rfs.UpdateMessageCustomTagsMsg(&msgCopy, addTags, removeTags); err != nil {
+					log.Printf("Warning: failed to update Gmail custom tags for message %d (gmail_msg_id=%s): %v", msgCopy.ID, msgCopy.GmailMsgID, err)
+				}
+			})
+		}
+		return
+	}
+	if target.IMAPUID != nil && *target.IMAPUID > 0 && target.FolderName != "" {
+		if rfs != nil {
+			msgCopy := *target
+			dispatchRemoteSync(syncer, rfs, func() {
+				if err := rfs.UpdateMessageCustomTagsMsg(&msgCopy, addTags, removeTags); err != nil {
+					log.Printf("Warning: failed to update IMAP custom tags for message %d (UID %d in %s): %v", msgCopy.ID, *msgCopy.IMAPUID, msgCopy.FolderName, err)
+				}
+			})
+		} else if syncer != nil {
+			tID := target.ID
+			folderID := target.FolderID
+			folderName := target.FolderName
+			uid := *target.IMAPUID
+			dispatchRemoteSync(syncer, rfs, func() {
+				if err := syncer.UpdateMessageCustomTags(tID, folderID, folderName, uid, addTags, removeTags); err != nil {
+					log.Printf("Warning: failed to update IMAP custom tags for message %d (UID %d in %s): %v", tID, uid, folderName, err)
+				}
+			})
+		}
+	}
 }
 
 // SetTag toggles, adds, removes, replaces, or clears custom color tags on the
@@ -899,7 +1154,8 @@ func (s *MessageService) SetTag(idOrMsgID string, tag *string, action string) (*
 	newFlags := buildUpdatedFlags(msg.Flags)
 	msgTags, tagKey, tagName, tagColor := resolveMessageTags(s.cfg, newFlags)
 	pub := s.publisher()
-	_, syncer := s.getIMAP()
+	syncer, rfs := s.getRemoteSyncers()
+	seenGmailIDs := make(map[string]bool)
 
 	for _, targetMsg := range targets {
 		targetNewFlags := buildUpdatedFlags(targetMsg.Flags)
@@ -907,18 +1163,17 @@ func (s *MessageService) SetTag(idOrMsgID string, tag *string, action string) (*
 			log.Printf("Warning: failed to update flags for message %d: %v", targetMsg.ID, err)
 		}
 
-		if targetMsg.IMAPUID != nil && *targetMsg.IMAPUID > 0 && targetMsg.FolderName != "" {
+		if targetMsg.HasRemoteRef() && !database.IsLocalOnlyFolder(targetMsg.FolderName) {
 			addFlags, removeFlags := computeFlagTokenDiff(targetMsg.Flags, targetNewFlags)
 			if len(addFlags) > 0 || len(removeFlags) > 0 {
-				tID := targetMsg.ID
-				folderID := targetMsg.FolderID
-				folderName := targetMsg.FolderName
-				uid := *targetMsg.IMAPUID
-				dispatchIMAPSync(syncer, func() {
-					if err := syncer.UpdateMessageCustomTags(tID, folderID, folderName, uid, addFlags, removeFlags); err != nil {
-						log.Printf("Warning: failed to update IMAP custom tags for message %d (UID %d in %s): %v", tID, uid, folderName, err)
+				if targetMsg.GmailMsgID != "" {
+					if !seenGmailIDs[targetMsg.GmailMsgID] {
+						seenGmailIDs[targetMsg.GmailMsgID] = true
+						dispatchCustomTagSync(syncer, rfs, targetMsg, addFlags, removeFlags)
 					}
-				})
+				} else {
+					dispatchCustomTagSync(syncer, rfs, targetMsg, addFlags, removeFlags)
+				}
 			}
 		}
 
@@ -1126,16 +1381,18 @@ func (s *MessageService) BatchUpdateTags(req BatchUpdateTagsRequest) (*BatchUpda
 	})
 
 	type plannedUpdate struct {
-		msg             *database.Message
-		beforeTags      []string
-		afterTags       []string
-		addedTags       []string
-		removedTags     []string
-		changed         bool
-		newFlags        string
-		enqueueIMAPSync bool
+		msg              *database.Message
+		beforeTags       []string
+		afterTags        []string
+		addedTags        []string
+		removedTags      []string
+		changed          bool
+		newFlags         string
+		enqueueIMAPSync  bool
+		enqueueGmailSync bool
 	}
 
+	seenGmailIDs := make(map[string]bool)
 	planned := make([]plannedUpdate, 0, len(targets))
 	for _, m := range targets {
 		beforeTags := database.ExtractUserTagsFromFlags(m.Flags)
@@ -1200,21 +1457,34 @@ func (s *MessageService) BatchUpdateTags(req BatchUpdateTagsRequest) (*BatchUpda
 		newFlags := strings.Join(newFlagTokens, " ")
 
 		hasValidIMAPUID := m.IMAPUID != nil && *m.IMAPUID > 0
-		enqueueIMAP := !req.DryRun && changed && hasValidIMAPUID && !database.IsLocalOnlyFolder(m.FolderName)
+		hasValidGmailID := m.GmailMsgID != ""
+		remoteEligible := !req.DryRun && changed && !database.IsLocalOnlyFolder(m.FolderName)
+
+		enqueueGmail := false
+		enqueueIMAP := false
+		if remoteEligible && hasValidGmailID {
+			if !seenGmailIDs[m.GmailMsgID] {
+				seenGmailIDs[m.GmailMsgID] = true
+				enqueueGmail = true
+			}
+		} else if remoteEligible && hasValidIMAPUID {
+			enqueueIMAP = true
+		}
 
 		planned = append(planned, plannedUpdate{
-			msg:             m,
-			beforeTags:      beforeTags,
-			afterTags:       afterTags,
-			addedTags:       added,
-			removedTags:     removed,
-			changed:         changed,
-			newFlags:        newFlags,
-			enqueueIMAPSync: enqueueIMAP,
+			msg:              m,
+			beforeTags:       beforeTags,
+			afterTags:        afterTags,
+			addedTags:        added,
+			removedTags:      removed,
+			changed:          changed,
+			newFlags:         newFlags,
+			enqueueIMAPSync:  enqueueIMAP,
+			enqueueGmailSync: enqueueGmail,
 		})
 	}
 
-	_, syncer := s.getIMAP()
+	syncer, rfs := s.getRemoteSyncers()
 	dbQueue, isQueuedSyncer := syncer.(*QueuedIMAPSyncer)
 	useDBQueue := isQueuedSyncer && dbQueue != nil
 
@@ -1226,7 +1496,7 @@ func (s *MessageService) BatchUpdateTags(req BatchUpdateTagsRequest) (*BatchUpda
 	results := make([]BatchUpdateTagItem, 0, len(planned))
 
 	for _, p := range planned {
-		queuedFlag := useDBQueue && p.enqueueIMAPSync
+		queuedFlag := useDBQueue && (p.enqueueIMAPSync || p.enqueueGmailSync)
 		if p.changed {
 			updatedCount++
 			if !req.DryRun {
@@ -1235,18 +1505,20 @@ func (s *MessageService) BatchUpdateTags(req BatchUpdateTagsRequest) (*BatchUpda
 					uid = *p.msg.IMAPUID
 				}
 				op := database.TagUpdateOp{
-					EmailID:         p.msg.ID,
-					FolderID:        p.msg.FolderID,
-					FolderName:      p.msg.FolderName,
-					IMAPUID:         uid,
-					NewFlags:        p.newFlags,
-					AfterTags:       p.afterTags,
-					AddTags:         p.addedTags,
-					RemoveTags:      p.removedTags,
-					EnqueueIMAPSync: queuedFlag,
+					EmailID:          p.msg.ID,
+					FolderID:         p.msg.FolderID,
+					FolderName:       p.msg.FolderName,
+					IMAPUID:          uid,
+					GmailMsgID:       p.msg.GmailMsgID,
+					NewFlags:         p.newFlags,
+					AfterTags:        p.afterTags,
+					AddTags:          p.addedTags,
+					RemoveTags:       p.removedTags,
+					EnqueueIMAPSync:  useDBQueue && p.enqueueIMAPSync,
+					EnqueueGmailSync: useDBQueue && p.enqueueGmailSync,
 				}
 				ops = append(ops, op)
-				if !useDBQueue && p.enqueueIMAPSync {
+				if !useDBQueue && (p.enqueueIMAPSync || p.enqueueGmailSync) {
 					directSyncOps = append(directSyncOps, op)
 				}
 				sseUpdates = append(sseUpdates, map[string]any{
@@ -1280,12 +1552,19 @@ func (s *MessageService) BatchUpdateTags(req BatchUpdateTagsRequest) (*BatchUpda
 		imapSyncQueuedCount = queued
 
 		for _, syncOp := range directSyncOps {
-			opCopy := syncOp
-			dispatchIMAPSync(syncer, func() {
-				if err := syncer.UpdateMessageCustomTags(opCopy.EmailID, opCopy.FolderID, opCopy.FolderName, opCopy.IMAPUID, opCopy.AddTags, opCopy.RemoveTags); err != nil {
-					log.Printf("Warning: failed to sync IMAP tags for message %d (UID %d in %s): %v", opCopy.EmailID, opCopy.IMAPUID, opCopy.FolderName, err)
-				}
-			})
+			var uidPtr *uint32
+			if syncOp.IMAPUID > 0 {
+				uid := syncOp.IMAPUID
+				uidPtr = &uid
+			}
+			target := &database.Message{
+				ID:         syncOp.EmailID,
+				FolderID:   syncOp.FolderID,
+				FolderName: syncOp.FolderName,
+				IMAPUID:    uidPtr,
+				GmailMsgID: syncOp.GmailMsgID,
+			}
+			dispatchCustomTagSync(syncer, rfs, target, syncOp.AddTags, syncOp.RemoveTags)
 		}
 
 		if len(sseUpdates) > 0 {
