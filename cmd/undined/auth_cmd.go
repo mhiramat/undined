@@ -48,6 +48,59 @@ func (d authCommandDeps) writers() (io.Writer, io.Writer, io.Reader) {
 	return stdout, stderr, stdin
 }
 
+func (d authCommandDeps) resolvedEndpoints() (gmail.Endpoints, error) {
+	if d.endpoints != (gmail.Endpoints{}) {
+		return d.endpoints, nil
+	}
+	return resolveLoopbackEndpointsFromEnv()
+}
+
+// resolveLoopbackEndpointsFromEnv allows E2E tests running the compiled undined binary
+// to point CLI OAuth requests at an isolated loopback mock server without risking
+// redirection of production credentials to remote hosts.
+func resolveLoopbackEndpointsFromEnv() (gmail.Endpoints, error) {
+	var ep gmail.Endpoints
+	parseLoopback := func(envKey string) (string, error) {
+		raw := strings.TrimSpace(os.Getenv(envKey))
+		if raw == "" {
+			return "", nil
+		}
+		u, err := url.Parse(raw)
+		if err != nil {
+			return "", fmt.Errorf("invalid %s: %w", envKey, err)
+		}
+		if u.Opaque != "" {
+			return "", fmt.Errorf("invalid %s: opaque URLs are not allowed", envKey)
+		}
+		if u.User != nil {
+			return "", fmt.Errorf("invalid %s: userinfo credentials are not allowed", envKey)
+		}
+		scheme := strings.ToLower(strings.TrimSpace(u.Scheme))
+		if scheme != "http" && scheme != "https" {
+			return "", fmt.Errorf("invalid %s: unsupported URL scheme %q", envKey, u.Scheme)
+		}
+		host := strings.ToLower(strings.TrimSpace(u.Hostname()))
+		if host != "127.0.0.1" && host != "localhost" && host != "::1" {
+			return "", fmt.Errorf("invalid %s: non-loopback host %q is not allowed", envKey, u.Hostname())
+		}
+		return raw, nil
+	}
+	var err error
+	if ep.AuthURL, err = parseLoopback("UNDINED_GMAIL_AUTH_URL"); err != nil {
+		return gmail.Endpoints{}, err
+	}
+	if ep.TokenURL, err = parseLoopback("UNDINED_GMAIL_TOKEN_URL"); err != nil {
+		return gmail.Endpoints{}, err
+	}
+	if ep.RevokeURL, err = parseLoopback("UNDINED_GMAIL_REVOKE_URL"); err != nil {
+		return gmail.Endpoints{}, err
+	}
+	if ep.ProfileURL, err = parseLoopback("UNDINED_GMAIL_PROFILE_URL"); err != nil {
+		return gmail.Endpoints{}, err
+	}
+	return ep, nil
+}
+
 func runAuthCommand(args []string) int {
 	return runAuthCommandWithDeps(args, authCommandDeps{
 		stdout: os.Stdout,
@@ -196,7 +249,12 @@ func runAuthGmailLogin(args []string, defaultConfig string, deps authCommandDeps
 		return 1
 	}
 
-	store := gmail.NewTokenStore(resolveDataDir(cfg), clientID, clientSecret, deps.endpoints, deps.httpClient)
+	endpoints, err := deps.resolvedEndpoints()
+	if err != nil {
+		fmt.Fprintf(stderr, "Error: %v\n", err)
+		return 1
+	}
+	store := gmail.NewTokenStore(resolveDataDir(cfg), clientID, clientSecret, endpoints, deps.httpClient)
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
@@ -240,7 +298,7 @@ func runAuthGmailLogin(args []string, defaultConfig string, deps authCommandDeps
 		}
 	}
 
-	tok, err := gmail.RunLoopbackAuthFlow(ctx, store, clientID, clientSecret, deps.endpoints, opts)
+	tok, err := gmail.RunLoopbackAuthFlow(ctx, store, clientID, clientSecret, endpoints, opts)
 	if err != nil {
 		fmt.Fprintf(stderr, "Error: gmail login failed: %v\n", err)
 		return 1
@@ -302,7 +360,12 @@ func runAuthGmailStatus(args []string, defaultConfig string, deps authCommandDep
 		clientSecret = ""
 	}
 
-	store := gmail.NewTokenStore(resolveDataDir(cfg), clientID, clientSecret, deps.endpoints, deps.httpClient)
+	endpoints, err := deps.resolvedEndpoints()
+	if err != nil {
+		fmt.Fprintf(stderr, "Error: %v\n", err)
+		return 1
+	}
+	store := gmail.NewTokenStore(resolveDataDir(cfg), clientID, clientSecret, endpoints, deps.httpClient)
 
 	var verifyErr error
 	if verify {
@@ -386,7 +449,12 @@ func runAuthGmailLogout(args []string, defaultConfig string, deps authCommandDep
 		return 1
 	}
 
-	store := gmail.NewTokenStore(resolveDataDir(cfg), "", "", deps.endpoints, deps.httpClient)
+	endpoints, err := deps.resolvedEndpoints()
+	if err != nil {
+		fmt.Fprintf(stderr, "Error: %v\n", err)
+		return 1
+	}
+	store := gmail.NewTokenStore(resolveDataDir(cfg), "", "", endpoints, deps.httpClient)
 	displayPath := config.DisplayPath(store.Path())
 
 	tok, loadErr := store.Load()
@@ -409,7 +477,7 @@ func runAuthGmailLogout(args []string, defaultConfig string, deps authCommandDep
 			revokeCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
 			defer cancel()
 
-			if revokeErr := gmail.RevokeToken(revokeCtx, deps.httpClient, deps.endpoints.RevokeURL, tokenToRevoke); revokeErr != nil {
+			if revokeErr := gmail.RevokeToken(revokeCtx, deps.httpClient, endpoints.RevokeURL, tokenToRevoke); revokeErr != nil {
 				fmt.Fprintf(stderr, "Warning: remote token revocation failed: %v\n", revokeErr)
 			} else {
 				revoked = true

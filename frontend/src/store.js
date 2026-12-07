@@ -11,6 +11,7 @@ import {
   EVENT_FOLDER_SYNC_FINISHED,
   EVENT_FOLDER_SYNC_PROGRESS,
   EVENT_FOLDER_SYNC_STARTED,
+  EVENT_GMAIL_AUTH_UPDATED,
   EVENT_MESSAGES_UPDATED,
   EVENT_MESSAGE_DETAIL_LOADED,
   EVENT_MESSAGE_READ_UPDATED,
@@ -80,6 +81,18 @@ class UndineDStore {
 
   getConfig() {
     return this.state.config;
+  }
+
+  setGmailAuthStatus(gmailStatus) {
+    this.state.config = {
+      ...(this.state.config || {}),
+      gmail: gmailStatus || null,
+    };
+    this.notify(EVENT_GMAIL_AUTH_UPDATED, gmailStatus);
+  }
+
+  getGmailAuthStatus() {
+    return this.state.config?.gmail || null;
   }
 
   isFolderSyncing(folderId) {

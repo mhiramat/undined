@@ -1456,6 +1456,11 @@ func TestRedactRequestURI(t *testing.T) {
 		{"/api/folders?bootstrap=abc&token=def", "/api/folders?bootstrap=REDACTED&token=REDACTED"},
 		{"/api/folders?bootstrap=secret%ZZ&token=abc%GG", "/api/folders?bootstrap=REDACTED&token=REDACTED"},
 		{"/api/folders?foo=bar;bootstrap=secret", "/api/folders?foo=bar;bootstrap=REDACTED"},
+		{"/api/auth/gmail/callback?code=secret&state=xyz", "/api/auth/gmail/callback?code=REDACTED&state=REDACTED"},
+		{"/api/auth/gmail/callback?code=authcode%ZZ&state=st%GG&foo=1", "/api/auth/gmail/callback?code=REDACTED&state=REDACTED&foo=1"},
+		{"/api/auth/gmail/callback?foo=1;code=secret;state=xyz", "/api/auth/gmail/callback?foo=1;code=REDACTED;state=REDACTED"},
+		{"/api/auth/gmail/status?access_token=ya29.sec&refresh_token=1//ref&client_secret=csec", "/api/auth/gmail/status?access_token=REDACTED&client_secret=REDACTED&refresh_token=REDACTED"},
+		{"/api/auth/gmail/status?access_token=a%ZZ;refresh_token=b%GG;client_secret=c", "/api/auth/gmail/status?access_token=REDACTED;refresh_token=REDACTED;client_secret=REDACTED"},
 		{"/api/messages?folder=INBOX", "/api/messages?folder=INBOX"},
 	}
 
@@ -1470,7 +1475,7 @@ func TestRedactRequestURI(t *testing.T) {
 	}
 }
 
-func startAPIMockIMAPServer(t *testing.T) (net.Listener, int, *[]string) {
+func startAPIMockIMAPServer(t *testing.T) (net.Listener, int, func() []string) {
 	t.Helper()
 	l, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -1479,6 +1484,13 @@ func startAPIMockIMAPServer(t *testing.T) (net.Listener, int, *[]string) {
 
 	var commands []string
 	var mu sync.Mutex
+	getCommands := func() []string {
+		mu.Lock()
+		defer mu.Unlock()
+		cp := make([]string, len(commands))
+		copy(cp, commands)
+		return cp
+	}
 
 	go func() {
 		for {
@@ -1531,11 +1543,11 @@ func startAPIMockIMAPServer(t *testing.T) (net.Listener, int, *[]string) {
 		}
 	}()
 
-	return l, l.Addr().(*net.TCPAddr).Port, &commands
+	return l, l.Addr().(*net.TCPAddr).Port, getCommands
 }
 
 func TestAPIIMAPFlagAndTagSync(t *testing.T) {
-	listener, port, commands := startAPIMockIMAPServer(t)
+	listener, port, getCommands := startAPIMockIMAPServer(t)
 	defer listener.Close()
 
 	server, db, token, tmpDir := setupTestAPIServer(t)
@@ -1590,24 +1602,33 @@ func TestAPIIMAPFlagAndTagSync(t *testing.T) {
 	}
 	_ = resp.Body.Close()
 
-	// Wait briefly for background goroutines to finish
-	time.Sleep(100 * time.Millisecond)
-
+	// Wait for background goroutines to finish without racing on shared slice
 	var seenFound, tagFound bool
-	for _, cmd := range *commands {
-		if strings.Contains(cmd, "UID STORE 777 +FLAGS.SILENT (\\Seen)") {
-			seenFound = true
+	var snapshot []string
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		snapshot = getCommands()
+		seenFound = false
+		tagFound = false
+		for _, cmd := range snapshot {
+			if strings.Contains(cmd, "UID STORE 777 +FLAGS.SILENT (\\Seen)") {
+				seenFound = true
+			}
+			if strings.Contains(cmd, "UID STORE 777 +FLAGS.SILENT ($cl_3)") {
+				tagFound = true
+			}
 		}
-		if strings.Contains(cmd, "UID STORE 777 +FLAGS.SILENT ($cl_3)") {
-			tagFound = true
+		if seenFound && tagFound {
+			break
 		}
+		time.Sleep(20 * time.Millisecond)
 	}
 
 	if !seenFound {
-		t.Errorf("expected IMAP server to receive read flag (\\Seen), commands received: %v", *commands)
+		t.Errorf("expected IMAP server to receive read flag (\\Seen), commands received: %v", snapshot)
 	}
 	if !tagFound {
-		t.Errorf("expected IMAP server to receive custom tag ($cl_3), commands received: %v", *commands)
+		t.Errorf("expected IMAP server to receive custom tag ($cl_3), commands received: %v", snapshot)
 	}
 }
 

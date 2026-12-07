@@ -3,7 +3,7 @@
  * Receives real-time invalidation events and triggers debounced REST re-fetching.
  */
 
-import { fetchConfig, fetchFolders, fetchMessages, fetchMessageDetail, fetchMessageComments, fetchSeriesList, setCachedMessageDetail, invalidateMessageDetailCache, clearMessageDetailCache, isEventSuppressed } from "./api.js";
+import { fetchConfig, fetchFolders, fetchMessages, fetchMessageDetail, fetchMessageComments, fetchSeriesList, fetchGmailAuthStatus, setCachedMessageDetail, invalidateMessageDetailCache, clearMessageDetailCache, isEventSuppressed } from "./api.js";
 import { getCachedTags, getTagPriorityRank } from "./tags.js";
 
 function showToast(message, type = "info") {
@@ -422,6 +422,44 @@ export class NotificationChannel {
     this.es.addEventListener("patch.applied", () => {
       clearMessageDetailCache();
       this.debouncedSyncFolders();
+    });
+
+    this.es.addEventListener("auth.gmail_updated", (e) => {
+      try {
+        const data = JSON.parse(e.data);
+        if (!data) return;
+        const prevGmail = this.store.getGmailAuthStatus();
+        const prevState = prevGmail?.auth_state;
+
+        if (data.auth_state !== undefined) {
+          this.store.setGmailAuthStatus(data);
+          if (data.auth_state === "authenticated" && prevState !== "authenticated") {
+            showToast("Gmail authentication succeeded.", "success");
+            this.debouncedSyncFolders();
+          } else if (data.auth_state === "needs_reauth" && prevState !== "needs_reauth") {
+            showToast("Gmail authentication expired. Please re-authenticate Gmail.", "warning");
+          }
+        } else {
+          // Partial payload emitted by Gmail poller on invalid_grant
+          const derivedState = data.needs_reauth
+            ? "needs_reauth"
+            : data.authenticated
+              ? "authenticated"
+              : "unauthenticated";
+          this.store.setGmailAuthStatus({
+            ...(prevGmail || { enabled: true }),
+            auth_state: derivedState,
+          });
+          if (derivedState === "needs_reauth" && prevState !== "needs_reauth") {
+            showToast("Gmail authentication expired. Please re-authenticate Gmail.", "warning");
+          }
+          fetchGmailAuthStatus()
+            .then((status) => this.store.setGmailAuthStatus(status))
+            .catch(() => {});
+        }
+      } catch (err) {
+        console.warn("[UndineD SSE] Error handling auth.gmail_updated event:", err);
+      }
     });
 
     this.es.addEventListener("system.resync_required", () => {

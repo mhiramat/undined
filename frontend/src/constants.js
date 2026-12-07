@@ -51,3 +51,4 @@ export const EVENT_SERIES_LIST_UPDATED = "series_list_updated";
 export const EVENT_SERIES_SELECTED = "series_selected";
 export const EVENT_SERIES_PROGRESS_UPDATED = "series_progress_updated";
 export const EVENT_SUMMARY_ERROR_UPDATED = "summary_error_updated";
+export const EVENT_GMAIL_AUTH_UPDATED = "gmail_auth_updated";

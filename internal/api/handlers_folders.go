@@ -40,6 +40,8 @@ func (s *Server) handleGetConfig(w http.ResponseWriter, r *http.Request) {
 		"review_wrapper_script":     s.Config.Review.WrapperScript,
 		"review_prompt_file":        reviewPromptFile,
 		"tags":                      s.Config.Tags,
+		"imap_enabled":              s.Config.IMAP.Enabled,
+		"gmail":                     s.buildGmailAuthStatusSnapshot(),
 		"patchwork": map[string]any{
 			"enabled":         s.Config.Patchwork.Enabled,
 			"url":             s.Config.Patchwork.URL,

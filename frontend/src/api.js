@@ -873,6 +873,34 @@ export async function deleteSeries(seriesId) {
   return res.json();
 }
 
+export async function fetchGmailAuthStatus() {
+  const res = await fetch(`${BASE_URL}/api/auth/gmail/status`);
+  if (!res.ok) throw new Error("Failed to fetch Gmail auth status");
+  return res.json();
+}
 
+export async function startGmailAuth() {
+  const res = await fetch(`${BASE_URL}/api/auth/gmail/start`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({}),
+  });
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({ detail: "Failed to start Gmail authentication" }));
+    throw new Error(err.detail || err.error || "Failed to start Gmail authentication");
+  }
+  return res.json();
+}
 
-
+export async function logoutGmailAuth(noRevoke = false) {
+  const res = await fetch(`${BASE_URL}/api/auth/gmail/logout`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ no_revoke: Boolean(noRevoke) }),
+  });
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({ detail: "Failed to sign out of Gmail" }));
+    throw new Error(err.detail || err.error || "Failed to sign out of Gmail");
+  }
+  return res.json();
+}

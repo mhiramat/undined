@@ -201,6 +201,118 @@ body.undine-app {
   margin: 4px 0;
 }
 
+.gmail-auth-status-row {
+  padding: 6px 12px;
+  font-size: 11px;
+  color: var(--text-muted);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.gmail-auth-status-row.authenticated {
+  color: var(--accent-green);
+}
+
+.gmail-auth-status-row.needs_reauth,
+.gmail-auth-status-row.unconfigured {
+  color: var(--accent-red);
+}
+
+.gmail-auth-status-row.unauthenticated,
+.gmail-auth-status-row.auth_in_progress {
+  color: var(--accent-yellow);
+}
+
+.gmail-auth-banner {
+  margin: 8px 10px 4px;
+  padding: 8px 10px;
+  border-radius: 5px;
+  background-color: var(--bg-tertiary);
+  border: 1px solid var(--border-color);
+  font-size: 11px;
+  line-height: 1.4;
+  color: var(--text-main);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.gmail-auth-banner.warning {
+  border-color: var(--accent-yellow);
+}
+
+.gmail-auth-banner.error {
+  border-color: var(--accent-red);
+}
+
+.gmail-auth-banner.info {
+  border-color: var(--accent-blue);
+}
+
+.gmail-auth-banner-text {
+  color: var(--text-main);
+  word-break: break-word;
+}
+
+.gmail-auth-banner-btn {
+  background: var(--bg-secondary);
+  border: 1px solid var(--border-color);
+  color: var(--accent-blue);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-weight: 600;
+  padding: 5px 8px;
+  border-radius: 4px;
+  cursor: pointer;
+  text-align: center;
+  transition: background 0.15s ease, border-color 0.15s ease;
+}
+
+.gmail-auth-banner-btn:hover:not(:disabled) {
+  background: var(--bg-active);
+  color: #fff;
+  border-color: var(--accent-blue);
+}
+
+.gmail-auth-banner-btn:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+.gmail-auth-fallback {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding-top: 4px;
+  border-top: 1px solid var(--border-color);
+}
+
+.gmail-auth-fallback a {
+  color: var(--accent-blue);
+  text-decoration: underline;
+  word-break: break-all;
+}
+
+.gmail-auth-copy-btn {
+  align-self: flex-start;
+  background: var(--bg-secondary);
+  border: 1px solid var(--border-color);
+  color: var(--text-main);
+  font-family: var(--font-mono);
+  font-size: 10px;
+  padding: 3px 6px;
+  border-radius: 3px;
+  cursor: pointer;
+}
+
+.gmail-auth-copy-btn:hover {
+  border-color: var(--accent-blue);
+  color: #fff;
+}
+
 .folder-list {
   list-style: none;
   padding: 8px 0;

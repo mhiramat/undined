@@ -4,10 +4,13 @@
  */
 
 import { store } from "../store.js";
-import { syncFullFolderSummaries, syncTodoFromPatchwork, fetchMessages, fetchFolders, fetchSyncStatus, cancelFolderSync, fetchAiReviewStatus } from "../api.js";
+import { syncFullFolderSummaries, syncTodoFromPatchwork, fetchMessages, fetchFolders, fetchSyncStatus, cancelFolderSync, fetchAiReviewStatus, startGmailAuth, logoutGmailAuth } from "../api.js";
+import { escapeAttr, escapeHtml, sanitizeHttpUrl } from "../linkify.js";
 import {
+  EVENT_CONFIG_LOADED,
   EVENT_FOLDERS_UPDATED,
   EVENT_FOLDER_SELECTED,
+  EVENT_GMAIL_AUTH_UPDATED,
   EVENT_MESSAGE_READ_UPDATED,
   EVENT_FOLDER_SYNC_STARTED,
   EVENT_FOLDER_SYNC_FINISHED,
@@ -31,23 +34,143 @@ function showToast(message, type = "success") {
   setTimeout(() => toast.remove(), 4000);
 }
 
+function formatGmailStatusLabel(gmail) {
+  const state = gmail?.auth_state || "unauthenticated";
+  switch (state) {
+    case "authenticated": {
+      const email = gmail?.authenticated_email ? ` (${gmail.authenticated_email})` : "";
+      return `Authenticated${email}`;
+    }
+    case "needs_reauth":
+      return "Re-auth required";
+    case "auth_in_progress":
+      return "Authorizing...";
+    case "unconfigured":
+      return "Unconfigured";
+    case "unauthenticated":
+      return "Unauthenticated";
+    default:
+      return "Disabled";
+  }
+}
+
 export function renderFolderPane(container) {
   let isMenuOpen = false;
   let isSyncingTodo = false;
+  let gmailAuthUrl = "";
+  let gmailPopupBlocked = false;
+  let isGmailAuthBusy = false;
+
+  async function triggerGmailAuth() {
+    if (isGmailAuthBusy) return;
+    isGmailAuthBusy = true;
+    isMenuOpen = false;
+    update();
+    try {
+      const res = await startGmailAuth();
+      const safeUrl = sanitizeHttpUrl(res?.auth_url);
+      if (!safeUrl) {
+        showToast("Invalid Gmail authorization URL received from server.", "error");
+        return;
+      }
+      gmailAuthUrl = safeUrl;
+      const curGmail = store.getGmailAuthStatus() || { enabled: true };
+      store.setGmailAuthStatus({
+        ...curGmail,
+        auth_state: "auth_in_progress",
+      });
+      const popup = typeof window !== "undefined" && typeof window.open === "function"
+        ? window.open(safeUrl, "_blank", "noopener,noreferrer")
+        : null;
+      if (!popup) {
+        gmailPopupBlocked = true;
+        showToast("Popup blocked. Open the Gmail login link in the sidebar.", "warning");
+      } else {
+        gmailPopupBlocked = false;
+        showToast("Complete Gmail authorization in the opened browser tab.", "info");
+      }
+    } catch (err) {
+      showToast(err?.message || "Failed to start Gmail authentication", "error");
+    } finally {
+      isGmailAuthBusy = false;
+      update();
+    }
+  }
+
+  async function triggerGmailLogout() {
+    if (isGmailAuthBusy) return;
+    isGmailAuthBusy = true;
+    isMenuOpen = false;
+    update();
+    try {
+      const updated = await logoutGmailAuth(false);
+      gmailAuthUrl = "";
+      gmailPopupBlocked = false;
+      store.setGmailAuthStatus(updated);
+      showToast("Signed out of Gmail.", "info");
+    } catch (err) {
+      showToast(err?.message || "Failed to sign out of Gmail", "error");
+    } finally {
+      isGmailAuthBusy = false;
+      update();
+    }
+  }
 
   function update() {
-    const { folders, selectedFolderId } = store.getState();
+    const { folders, selectedFolderId, config } = store.getState();
     const selectedFolder = folders.find((f) => f.id === selectedFolderId);
-    const isImap = Boolean(selectedFolder && selectedFolder.is_imap);
+    const isRemoteFolder = Boolean(
+      selectedFolder &&
+      (selectedFolder.is_imap || selectedFolder.sync_provider === "imap" || selectedFolder.sync_provider === "gmail")
+    );
     const isTodo = Boolean(selectedFolder && selectedFolder.name === "TODO");
     const isSyncing = selectedFolder ? store.isFolderSyncing(selectedFolder.id) : false;
+
+    const gmail = config?.gmail || null;
+    const gmailEnabled = Boolean(gmail?.enabled);
+    const gmailState = gmail?.auth_state || (gmailEnabled ? "unauthenticated" : "disabled");
+    if (!gmailEnabled || gmailState === "authenticated" || gmailState === "disabled") {
+      gmailAuthUrl = "";
+      gmailPopupBlocked = false;
+    }
 
     let dropdownHtml = "";
     if (isMenuOpen) {
       let itemsHtml = "";
 
-      // Include option to sync email summaries only when selected mailbox is IMAP
-      if (isImap) {
+      if (gmailEnabled) {
+        const isReauthLabel = gmailState === "needs_reauth" || gmailState === "authenticated";
+        const authBtnLabel = isReauthLabel ? "Re-authenticate Gmail" : "Authenticate Gmail";
+        const authBtnIcon = isReauthLabel ? "🔄" : "🔑";
+        const authDisabled = gmailState === "unconfigured" || isGmailAuthBusy;
+        const canLogout =
+          gmailState === "authenticated" ||
+          gmailState === "needs_reauth" ||
+          gmailState === "auth_in_progress" ||
+          Boolean(gmail?.authenticated_email);
+
+        itemsHtml += `
+          <div class="gmail-auth-status-row ${escapeAttr(gmailState)}" id="gmail-auth-status-row">
+            <span>Gmail: ${escapeHtml(formatGmailStatusLabel(gmail))}</span>
+          </div>
+          <button type="button" class="mailbox-dropdown-item${authDisabled ? " disabled" : ""}" id="btn-gmail-auth-menu"${authDisabled ? " disabled" : ""}>
+            <span style="font-size: 13px;">${authBtnIcon}</span>
+            <span>${authBtnLabel}</span>
+          </button>
+        `;
+        if (canLogout) {
+          itemsHtml += `
+            <button type="button" class="mailbox-dropdown-item${isGmailAuthBusy ? " disabled" : ""}" id="btn-gmail-logout-menu"${isGmailAuthBusy ? " disabled" : ""}>
+              <span style="font-size: 13px;">🔒</span>
+              <span>Sign out Gmail</span>
+            </button>
+          `;
+        }
+        itemsHtml += `<div class="mailbox-dropdown-divider"></div>`;
+      }
+
+      // Include option to sync email summaries only when selected mailbox is remote (IMAP or Gmail)
+      if (isRemoteFolder) {
         if (isSyncing) {
           const progress = store.getFolderSyncProgress(selectedFolder.id);
           let syncBtnLabel = "Syncing summaries...";
@@ -123,7 +246,12 @@ export function renderFolderPane(container) {
       const virtualIcon = isVirtual
         ? `<span class="virtual-folder-icon" title="Virtual mailbox aggregating replies to your emails">↩</span>`
         : "";
-      const imapBadge = f.is_imap ? `<span style="font-size: 10px; color: var(--text-muted); margin-left: 4px;" title="IMAP Mailbox">☁</span>` : "";
+      let remoteBadge = "";
+      if (f.sync_provider === "gmail") {
+        remoteBadge = `<span class="folder-provider-badge" data-sync-provider="gmail" style="font-size: 10px; color: var(--text-muted); margin-left: 4px;" title="Synced via Gmail REST API">☁</span>`;
+      } else if (f.sync_provider === "imap" || f.is_imap) {
+        remoteBadge = `<span class="folder-provider-badge" data-sync-provider="imap" style="font-size: 10px; color: var(--text-muted); margin-left: 4px;" title="Synced via IMAP">☁</span>`;
+      }
       let syncingBadge = "";
       if (isFolderSyncing) {
         if (progress && progress.total > 0) {
@@ -143,7 +271,7 @@ export function renderFolderPane(container) {
       }
       return `
         <li class="folder-item ${isVirtual ? "virtual-folder-item " : ""}${isActive}" data-id="${f.id}">
-          <span class="folder-name">${virtualIcon}${escapeHtml(f.name)}${imapBadge}${syncingBadge}</span>
+          <span class="folder-name">${virtualIcon}${escapeHtml(f.name)}${remoteBadge}${syncingBadge}</span>
           ${unreadBadge}
         </li>
       `;
@@ -151,6 +279,61 @@ export function renderFolderPane(container) {
 
     const virtualFolders = folders.filter((f) => f.is_virtual);
     const realFolders = folders.filter((f) => !f.is_virtual);
+
+    let gmailBannerHtml = "";
+    if (
+      gmailEnabled &&
+      (gmailState === "unauthenticated" ||
+        gmailState === "needs_reauth" ||
+        gmailState === "unconfigured" ||
+        gmailState === "auth_in_progress")
+    ) {
+      let bannerClass = "warning";
+      let bannerText = "Gmail is not authenticated.";
+      let bannerBtnHtml = `<button type="button" class="gmail-auth-banner-btn" id="btn-gmail-banner-auth"${isGmailAuthBusy ? " disabled" : ""}>🔑 Authenticate Gmail</button>`;
+
+      if (gmailState === "needs_reauth") {
+        bannerClass = "error";
+        bannerText = "Gmail re-authentication required.";
+        bannerBtnHtml = `<button type="button" class="gmail-auth-banner-btn" id="btn-gmail-banner-auth"${isGmailAuthBusy ? " disabled" : ""}>🔄 Re-authenticate Gmail</button>`;
+      } else if (gmailState === "unconfigured") {
+        bannerClass = "warning";
+        bannerText = "Gmail OAuth credentials are missing in config.";
+        bannerBtnHtml = "";
+      } else if (gmailState === "auth_in_progress") {
+        bannerClass = "info";
+        bannerText = "Waiting for Gmail authorization in browser...";
+        bannerBtnHtml = `<button type="button" class="gmail-auth-banner-btn" id="btn-gmail-banner-auth"${isGmailAuthBusy ? " disabled" : ""}>🔄 Re-authenticate Gmail</button>`;
+      }
+
+      const lastErrorHtml = gmail?.last_error
+        ? `<div class="gmail-auth-banner-text" style="color: var(--accent-red);">${escapeHtml(gmail.last_error)}</div>`
+        : "";
+
+      let fallbackHtml = "";
+      const safeFallbackUrl = sanitizeHttpUrl(gmailAuthUrl);
+      if (safeFallbackUrl) {
+        const promptText = gmailPopupBlocked
+          ? "Popup blocked. Open link or copy URL:"
+          : "Authorization link:";
+        fallbackHtml = `
+          <div class="gmail-auth-fallback" id="gmail-auth-fallback">
+            <span>${promptText}</span>
+            <a id="gmail-auth-fallback-link" href="${escapeAttr(safeFallbackUrl)}" target="_blank" rel="noopener noreferrer">Open Gmail login</a>
+            <button type="button" class="gmail-auth-copy-btn" id="btn-gmail-copy-url">Copy URL</button>
+          </div>
+        `;
+      }
+
+      gmailBannerHtml = `
+        <div class="gmail-auth-banner ${bannerClass}" id="gmail-auth-banner" data-auth-state="${escapeAttr(gmailState)}">
+          <div class="gmail-auth-banner-text">${escapeHtml(bannerText)}</div>
+          ${lastErrorHtml}
+          ${bannerBtnHtml}
+          ${fallbackHtml}
+        </div>
+      `;
+    }
 
     let html = `
       <div class="folder-header">
@@ -166,6 +349,7 @@ export function renderFolderPane(container) {
           ${dropdownHtml}
         </div>
       </div>
+      ${gmailBannerHtml}
     `;
 
     if (virtualFolders.length > 0) {
@@ -216,7 +400,51 @@ export function renderFolderPane(container) {
       dropdownEl.style.left = `${left}px`;
     }
 
-    // Attach Download Full Summaries button (only rendered if isImap)
+    // Attach Gmail Auth action handlers (banner & dropdown menu)
+    const btnGmailBannerAuth = container.querySelector("#btn-gmail-banner-auth");
+    if (btnGmailBannerAuth) {
+      btnGmailBannerAuth.addEventListener("click", (e) => {
+        e.stopPropagation();
+        return triggerGmailAuth();
+      });
+    }
+
+    const btnGmailAuthMenu = container.querySelector("#btn-gmail-auth-menu");
+    if (btnGmailAuthMenu) {
+      btnGmailAuthMenu.addEventListener("click", (e) => {
+        e.stopPropagation();
+        return triggerGmailAuth();
+      });
+    }
+
+    const btnGmailLogoutMenu = container.querySelector("#btn-gmail-logout-menu");
+    if (btnGmailLogoutMenu) {
+      btnGmailLogoutMenu.addEventListener("click", (e) => {
+        e.stopPropagation();
+        return triggerGmailLogout();
+      });
+    }
+
+    const btnGmailCopyUrl = container.querySelector("#btn-gmail-copy-url");
+    if (btnGmailCopyUrl) {
+      btnGmailCopyUrl.addEventListener("click", async (e) => {
+        e.stopPropagation();
+        const safeUrl = sanitizeHttpUrl(gmailAuthUrl);
+        if (!safeUrl) return;
+        try {
+          if (typeof navigator !== "undefined" && navigator.clipboard?.writeText) {
+            await navigator.clipboard.writeText(safeUrl);
+            showToast("Gmail authorization URL copied to clipboard.", "success");
+          } else {
+            showToast("Copy URL manually from the link.", "info");
+          }
+        } catch {
+          showToast("Failed to copy Gmail authorization URL.", "error");
+        }
+      });
+    }
+
+    // Attach Download Full Summaries button (only rendered if isRemoteFolder)
     const btnDownload = container.querySelector("#btn-download-full-summaries");
     if (btnDownload && selectedFolder) {
       btnDownload.addEventListener("click", async (e) => {
@@ -410,6 +638,8 @@ export function renderFolderPane(container) {
 
   store.subscribe((event) => {
     if (
+      event === EVENT_CONFIG_LOADED ||
+      event === EVENT_GMAIL_AUTH_UPDATED ||
       event === EVENT_FOLDERS_UPDATED ||
       event === EVENT_FOLDER_SELECTED ||
       event === EVENT_MESSAGE_READ_UPDATED ||
@@ -452,15 +682,4 @@ export function renderFolderPane(container) {
     .catch(() => {});
 
   update();
-}
-
-function escapeHtml(str) {
-  if (str == null || str === "") return "";
-  return String(str).replace(/[&<>"']/g, (m) => ({
-    "&": "&amp;",
-    "<": "&lt;",
-    ">": "&gt;",
-    '"': "&quot;",
-    "'": "&#39;",
-  }[m]));
 }

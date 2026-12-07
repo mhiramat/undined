@@ -22,6 +22,7 @@ import (
 	"undined-go/internal/config"
 	"undined-go/internal/constants"
 	"undined-go/internal/events"
+	"undined-go/internal/gmail"
 	"undined-go/internal/imap"
 	"undined-go/internal/lkml/b4"
 	"undined-go/internal/lkml/review"
@@ -37,52 +38,66 @@ import (
 
 // Dependencies groups external and service dependencies injected into the HTTP API server.
 type Dependencies struct {
-	Config      *config.Config
-	DB          *database.Database
-	Maildir     *maildir.MaildirStore
-	Security    *security.SecurityManager
-	IMAP        *imap.Poller
-	Syncer      service.FolderSynchronizer
-	SMTP        service.MailSender
-	B4          *b4.B4Runner
-	Review      *review.Runner
-	Patchwork   *patchwork.Client
-	Translate   *translate.Client
-	Series      *series.Manager
-	Launcher    *bridge.Launcher
-	FrontendDir string
-	Events      *events.Hub
-	Bootstrap   *BootstrapStore
-	Comments    *service.CommentService
-	Messages    *service.MessageService
-	Drafts      *service.DraftService
+	Config          *config.Config
+	DB              *database.Database
+	Maildir         *maildir.MaildirStore
+	Security        *security.SecurityManager
+	IMAP            *imap.Poller
+	Gmail           *gmail.Poller
+	GmailTokenStore *gmail.TokenStore
+	GmailEndpoints  gmail.Endpoints
+	GmailHTTPClient *http.Client
+	Syncer          service.FolderSynchronizer
+	SMTP            service.MailSender
+	B4              *b4.B4Runner
+	Review          *review.Runner
+	Patchwork       *patchwork.Client
+	Translate       *translate.Client
+	Series          *series.Manager
+	Launcher        *bridge.Launcher
+	FrontendDir     string
+	Events          *events.Hub
+	Bootstrap       *BootstrapStore
+	Comments        *service.CommentService
+	Messages        *service.MessageService
+	Drafts          *service.DraftService
 }
 
 // Server encapsulates the UndineD HTTP API and web interface.
 type Server struct {
-	Config      *config.Config
-	DB          *database.Database
-	Maildir     *maildir.MaildirStore
-	Security    *security.SecurityManager
-	IMAP        *imap.Poller
-	Syncer      service.FolderSynchronizer
-	SMTP        service.MailSender
-	B4          *b4.B4Runner
-	Review      *review.Runner
-	Patchwork   *patchwork.Client
-	Translate   *translate.Client
-	Series      *series.Manager
-	Launcher    *bridge.Launcher
-	FrontendDir string
-	Events      *events.Hub
-	Bootstrap   *BootstrapStore
-	Comments    *service.CommentService
-	Messages    *service.MessageService
-	Drafts      *service.DraftService
-	router      *chi.Mux
+	Config          *config.Config
+	DB              *database.Database
+	Maildir         *maildir.MaildirStore
+	Security        *security.SecurityManager
+	IMAP            *imap.Poller
+	Gmail           *gmail.Poller
+	GmailTokenStore *gmail.TokenStore
+	GmailEndpoints  gmail.Endpoints
+	GmailHTTPClient *http.Client
+	Syncer          service.FolderSynchronizer
+	SMTP            service.MailSender
+	B4              *b4.B4Runner
+	Review          *review.Runner
+	Patchwork       *patchwork.Client
+	Translate       *translate.Client
+	Series          *series.Manager
+	Launcher        *bridge.Launcher
+	FrontendDir     string
+	Events          *events.Hub
+	Bootstrap       *BootstrapStore
+	Comments        *service.CommentService
+	Messages        *service.MessageService
+	Drafts          *service.DraftService
+	router          *chi.Mux
 
-	logMu     sync.Mutex
-	logWriter io.Writer
+	logMu              sync.Mutex
+	logWriter          io.Writer
+	gmailAuthMu        sync.Mutex
+	gmailAuthClosed    bool
+	gmailOAuthMgr      *gmail.OAuthSessionManager
+	fallbackGmailStore *gmail.TokenStore
+	gmailLastErrMu     sync.RWMutex
+	gmailLastError     string
 }
 
 func (s *Server) syncer() service.FolderSynchronizer {
@@ -107,25 +122,29 @@ func NewServerWithDeps(deps Dependencies) *Server {
 		syncer = deps.IMAP
 	}
 	s := &Server{
-		Config:      deps.Config,
-		DB:          deps.DB,
-		Maildir:     deps.Maildir,
-		Security:    deps.Security,
-		IMAP:        deps.IMAP,
-		Syncer:      syncer,
-		SMTP:        service.NormalizeMailSender(deps.SMTP),
-		B4:          deps.B4,
-		Review:      deps.Review,
-		Patchwork:   deps.Patchwork,
-		Translate:   deps.Translate,
-		Series:      deps.Series,
-		Launcher:    deps.Launcher,
-		FrontendDir: deps.FrontendDir,
-		Events:      deps.Events,
-		Bootstrap:   deps.Bootstrap,
-		Comments:    deps.Comments,
-		Messages:    deps.Messages,
-		Drafts:      deps.Drafts,
+		Config:          deps.Config,
+		DB:              deps.DB,
+		Maildir:         deps.Maildir,
+		Security:        deps.Security,
+		IMAP:            deps.IMAP,
+		Gmail:           deps.Gmail,
+		GmailTokenStore: deps.GmailTokenStore,
+		GmailEndpoints:  deps.GmailEndpoints,
+		GmailHTTPClient: deps.GmailHTTPClient,
+		Syncer:          syncer,
+		SMTP:            service.NormalizeMailSender(deps.SMTP),
+		B4:              deps.B4,
+		Review:          deps.Review,
+		Patchwork:       deps.Patchwork,
+		Translate:       deps.Translate,
+		Series:          deps.Series,
+		Launcher:        deps.Launcher,
+		FrontendDir:     deps.FrontendDir,
+		Events:          deps.Events,
+		Bootstrap:       deps.Bootstrap,
+		Comments:        deps.Comments,
+		Messages:        deps.Messages,
+		Drafts:          deps.Drafts,
 	}
 	if s.Bootstrap == nil {
 		s.Bootstrap = NewBootstrapStore()
@@ -137,6 +156,9 @@ func NewServerWithDeps(deps Dependencies) *Server {
 		}
 		if s.IMAP != nil && activeSyncer != s.IMAP {
 			s.IMAP.SetEvents(s.Events)
+		}
+		if s.Gmail != nil && activeSyncer != s.Gmail {
+			s.Gmail.SetEvents(s.Events)
 		}
 		if s.Review != nil {
 			s.Review.SetEvents(s.Events)
@@ -218,6 +240,9 @@ func (s *Server) SetEventHub(hub *events.Hub) {
 	}
 	if s.IMAP != nil && activeSyncer != s.IMAP {
 		s.IMAP.SetEvents(hub)
+	}
+	if s.Gmail != nil && activeSyncer != s.Gmail {
+		s.Gmail.SetEvents(hub)
 	}
 	if s.Review != nil {
 		s.Review.SetEvents(hub)
@@ -306,6 +331,9 @@ func (s *Server) setupRoutes() {
 	// API Routes
 	r.Route("/api", func(api chi.Router) {
 		api.Post("/auth/bootstrap", s.handleIssueBootstrap)
+		api.Get("/auth/gmail/status", s.handleGmailAuthStatus)
+		api.Post("/auth/gmail/start", s.handleGmailAuthStart)
+		api.Post("/auth/gmail/logout", s.handleGmailAuthLogout)
 		api.Get("/events", s.handleEvents)
 		api.Get("/config", s.handleGetConfig)
 		api.Get("/tags", s.handleGetTags)

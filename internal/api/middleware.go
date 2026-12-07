@@ -226,7 +226,7 @@ func (s *Server) AccessLogMiddleware(next http.Handler) http.Handler {
 	})
 }
 
-var querySecretParamRe = regexp.MustCompile(`(^|[&;])(token|bootstrap)=[^&;]*`)
+var querySecretParamRe = regexp.MustCompile(`(^|[&;])(token|bootstrap|code|state|access_token|refresh_token|client_secret)=[^&;]*`)
 
 func redactRequestURI(u *url.URL) string {
 	if u == nil {
@@ -236,7 +236,7 @@ func redactRequestURI(u *url.URL) string {
 		q, err := url.ParseQuery(u.RawQuery)
 		if err == nil {
 			changed := false
-			for _, key := range []string{"token", "bootstrap"} {
+			for _, key := range []string{"token", "bootstrap", "code", "state", "access_token", "refresh_token", "client_secret"} {
 				if q.Has(key) {
 					q.Set(key, "REDACTED")
 					changed = true

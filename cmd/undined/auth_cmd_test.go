@@ -686,3 +686,49 @@ func TestAuthCommandHelpAndValidation(t *testing.T) {
 		})
 	}
 }
+
+func TestResolveLoopbackEndpointsFromEnv(t *testing.T) {
+	t.Run("accepts_valid_loopback_urls", func(t *testing.T) {
+		t.Setenv("UNDINED_GMAIL_AUTH_URL", "http://127.0.0.1:18080/oauth/auth")
+		t.Setenv("UNDINED_GMAIL_TOKEN_URL", "http://localhost:18080/oauth/token")
+		t.Setenv("UNDINED_GMAIL_REVOKE_URL", "https://[::1]:18443/oauth/revoke")
+		t.Setenv("UNDINED_GMAIL_PROFILE_URL", "")
+
+		ep, err := (authCommandDeps{}).resolvedEndpoints()
+		if err != nil {
+			t.Fatalf("resolvedEndpoints() unexpected error = %v", err)
+		}
+		if ep.AuthURL != "http://127.0.0.1:18080/oauth/auth" ||
+			ep.TokenURL != "http://localhost:18080/oauth/token" ||
+			ep.RevokeURL != "https://[::1]:18443/oauth/revoke" ||
+			ep.ProfileURL != "" {
+			t.Errorf("unexpected endpoints: %+v", ep)
+		}
+	})
+
+	rejectCases := []struct {
+		name   string
+		envKey string
+		val    string
+	}{
+		{name: "non_loopback_host", envKey: "UNDINED_GMAIL_TOKEN_URL", val: "https://attacker.example/oauth/token"},
+		{name: "credentialed_url", envKey: "UNDINED_GMAIL_TOKEN_URL", val: "http://user:pass@127.0.0.1:8080/oauth/token"},
+		{name: "non_http_scheme", envKey: "UNDINED_GMAIL_AUTH_URL", val: "ftp://127.0.0.1:8080/oauth/auth"},
+		{name: "opaque_url", envKey: "UNDINED_GMAIL_PROFILE_URL", val: "http:127.0.0.1/profile"},
+		{name: "malformed_url", envKey: "UNDINED_GMAIL_REVOKE_URL", val: "://bad-url"},
+	}
+
+	for _, tc := range rejectCases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("UNDINED_GMAIL_AUTH_URL", "")
+			t.Setenv("UNDINED_GMAIL_TOKEN_URL", "")
+			t.Setenv("UNDINED_GMAIL_REVOKE_URL", "")
+			t.Setenv("UNDINED_GMAIL_PROFILE_URL", "")
+			t.Setenv(tc.envKey, tc.val)
+
+			if _, err := (authCommandDeps{}).resolvedEndpoints(); err == nil {
+				t.Fatalf("resolvedEndpoints() with %s=%q = nil error, want rejection", tc.envKey, tc.val)
+			}
+		})
+	}
+}

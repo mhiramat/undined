@@ -193,6 +193,7 @@ func BuildDaemonRuntime(base *BaseRuntime, sec *security.SecurityManager, fronte
 		Maildir:     base.Maildir,
 		Security:    sec,
 		IMAP:        poller,
+		Gmail:       gmailPoller,
 		Syncer:      activeSyncer,
 		SMTP:        mailSender,
 		B4:          base.B4,
