@@ -42,7 +42,11 @@ log_level = "DEBUG"
 # ==============================================================================
 # IMAP Configuration (IMAP Backend)
 # ==============================================================================
+# [imap] and [gmail] may be enabled individually or simultaneously.
+# When both are enabled, local folder names in [imap].sync_folders and
+# [gmail].sync_labels must not overlap (use "LocalFolder=GmailLabel" aliases).
 [imap]
+enabled = true
 host = "imap.example.com"
 port = 993
 use_ssl = true
@@ -64,6 +68,57 @@ sync_folders = []
 
 # Polling interval in seconds (if IDLE is not maintained)
 poll_interval_seconds = 60
+
+# ==============================================================================
+# Gmail OAuth 2.0 & REST API Configuration (Gmail Backend)
+# ==============================================================================
+# Gmail REST API v1 synchronization using Web OAuth 2.0 (Authorization Code + PKCE).
+# May be used standalone ([imap] enabled = false) or concurrently with [imap].
+#
+# Quick initialization:
+#   1. Enable "Gmail API" in Google Cloud Console and add scope:
+#        https://www.googleapis.com/auth/gmail.modify
+#      (Note: switch OAuth consent screen from "Testing" to "In production"
+#       to avoid Google's 7-day refresh token expiration for Testing apps.)
+#   2. Create an OAuth 2.0 Client ID of type "Desktop app", save the JSON to
+#      ~/.config/undined/gmail_credentials.json (chmod 600; regular file, no symlink).
+#   3. Authorize via CLI (supports --no-browser for headless/SSH environments):
+#        undined auth gmail login
+#        undined auth gmail status --verify
+[gmail]
+enabled = false
+
+# Optional: send outbound replies and patch series via Gmail API (users.messages.send)
+# instead of [smtp] when enabled = true. Keeps strict 8-bit plain-text RFC 5322 formatting.
+use_for_send = false
+
+# Gmail account address (used as OAuth login_hint and fallback sender address when use_for_send = true)
+email = "dev@example.com"
+
+# OAuth 2.0 client credentials options:
+# Option A (Recommended): Google Cloud "Desktop app" OAuth client JSON file (regular file, 0600, max 1 MiB)
+credentials_file = "~/.config/undined/gmail_credentials.json"
+# Option B: Inline client_id + secret manager command (or client_secret)
+# client_id = "1234567890-example.apps.googleusercontent.com"
+# client_secret_cmd = "secret-tool lookup service undined-gmail-oauth user dev@example.com"
+# client_secret = ""
+
+# Selective Label Sync:
+# - Plain Gmail label name:        "INBOX", "lkml/trace"
+# - Aliased LocalFolder=GmailLabel: "Gmail-INBOX=INBOX"
+#   (Required when [imap] enabled = true also syncs "INBOX", because local folder
+#    names across [imap].sync_folders and [gmail].sync_labels must not overlap.)
+# Reserved system/virtual names (Drafts, Sent, Trash, TODO, b4-imports, AI-reviews,
+# Outbox, Replies to Me) and labels starting with tag_label_prefix are rejected.
+sync_labels = []
+
+# Prefix for bidirectional Undine color tag <-> Gmail user label synchronization
+# (e.g. $cl_1 "Red" <-> Gmail label "undine/Red")
+tag_label_prefix = "undine/"
+
+# Polling interval (history.list incremental sync) and HTTP request timeout in seconds
+poll_interval_seconds = 60
+timeout_seconds = 30.0
 
 # ==============================================================================
 # SMTP Configuration (SMTP Backend)
@@ -156,10 +211,12 @@ max_tokens = 2048
 timeout_seconds = 180.0
 
 # ==============================================================================
-# Message Color Tags (IMAP Custom Flags / Claws Mail & Thunderbird Compatible)
+# Message Color Tags (IMAP Keywords / Gmail Labels / Claws & Thunderbird)
 # ==============================================================================
-# Multiple tags can be attached to a single email (toggle with keys 1-9, clear all with 0),
-# and tags are synchronized across folders (e.g. TODO, INBOX, b4-imports) by Message-ID.
+# Multiple tags can be attached to a single email (toggle with keys 1-9, clear all with 0).
+# Tags synchronize across local folders (e.g. TODO, INBOX, b4-imports) by Message-ID,
+# to IMAP servers via RFC 3501 custom keyword flags, and bidirectionally with Gmail
+# user labels (<tag_label_prefix><Tag>, default "undine/<Tag>").
 # Clicking the "Tag" column header sorts messages by tag priority rank:
 #   1. $cl_1 .. $cl_10   (Rank 1..10, keyboard shortcuts 1..9 for $cl_1..$cl_9)
 #   2. $label1 .. $label5 (Rank 11..15, Thunderbird compatible labels)

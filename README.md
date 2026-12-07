@@ -1,7 +1,7 @@
 # UndineD (Golang Edition)
 
 **A Modern, Plaintext-Strict MUA Daemon & Review Workstation for Linux Kernel Development**  
-*Single Static Binary · Selective IMAP Sync · Side-by-Side Diff · b4 Integration · Model Context Protocol (MCP)*
+*Single Static Binary · Selective IMAP & Gmail OAuth 2.0 Sync · Side-by-Side Diff · b4 Integration · Model Context Protocol (MCP)*
 
 ---
 
@@ -11,7 +11,7 @@
 
 ```
                     +------------------------------------+
-                    |  Web Browser Interface (:8080)    |
+                    |  Web Browser Interface (:8080)     |
                     |  (Sylpheed 3-Pane + Side-by-Side)  |
                     +-----------------+------------------+
                                       | HTTP REST / SSE
@@ -21,18 +21,19 @@
 | (via MCP STDIO)  |       |   (bin/undined)     |       | (b4 mbox / git am)|
 +------------------+       +----------+----------+       +-------------------+
                                       |
-         +----------------------------+----------------------------+
-         |                            |                            |
-         v                            v                            v
-+-----------------+          +-----------------+          +-----------------+
-|   IMAP Server   |          |   SMTP Server   |          | patchwork.kernel|
-| (Selective Sync)|          | (Strict Plain)  |          | (REST API v1.4) |
-+-----------------+          +-----------------+          +-----------------+
+         +----------------------------+----+-----------------------+
+         |                                 |                       |
+         v                                 v                       v
++-----------------------+       +---------------------+    +-----------------+
+| Mail Sync Backends    |       | Outbound Transport  |    | patchwork.kernel|
+| - IMAP (Selective)    |       | - SMTP (StrictPlain)|    | (REST API v1.4) |
+| - Gmail REST v1 (PKCE)|       | - Gmail users.send  |    +-----------------+
++-----------------------+       +---------------------+
 ```
 
 ### Core Design Principles
-* **Strict Plain-Text LKML Delivery**: Guarantees pure 8-bit UTF-8 plain-text, exact tab character retention (`\t`), no line wrapping, no `multipart/alternative`, and injects the canonical `X-Mailer: UndineD 0.1` header.
-* **Two-Stage On-Demand IMAP Sync**: Background polling fetches lightweight envelope summaries (`BODY.PEEK[HEADER.FIELDS]`) to populate folders and thread trees instantly. Full message bodies are hydrated on demand.
+* **Strict Plain-Text LKML Delivery**: Guarantees pure 8-bit UTF-8 plain-text, exact tab character retention (`\t`), no line wrapping, no `multipart/alternative`, and injects the canonical `X-Mailer: UndineD 0.1` header (both over SMTP and raw Gmail API `users.messages.send`).
+* **Multi-Provider Selective Sync (IMAP & Gmail OAuth 2.0)**: Background polling supports `[imap]` (lightweight `BODY.PEEK[HEADER.FIELDS]` summaries), `[gmail]` (`users.history.list` incremental sync via OAuth 2.0 PKCE + REST API v1), or both concurrently with disjoint folder ownership. Full message bodies are hydrated on demand (`format=raw` verbatim RFC 5322 fetch for Gmail).
 * **On-Demand Hydration via b4**: Solitary kernel replies or patch series are dynamically completed from [lore.kernel.org](https://lore.kernel.org) via `b4 mbox`.
 * **Model Context Protocol (MCP) Native**: Embedded JSON-RPC 2.0 server allowing AI coding assistants (such as Antigravity and Gemini CLI) to search archives, retrieve thread trees, review patches, and post inline comments.
 * **Drop-in Compatibility**: Reads and writes identical Maildir directories, SQLite schemas (`undine.db` with FTS5), and `config.toml` configuration files.
@@ -125,9 +126,11 @@ sudo install -m 755 bin/undined /usr/local/bin/
 
 UndineD follows the **XDG Base Directory Specification**:
 * **Configuration File**: `~/.config/undined/config.toml` (or custom path via `--config <path>`)
+* **Gmail OAuth Client Credentials (Optional)**: `~/.config/undined/gmail_credentials.json` (`0600` regular file)
 * **Local Data & Maildir**: `~/.local/share/undined/`
 * **Log File**: `~/.cache/undined/undined.log`
 * **Auth Token**: `~/.local/share/undined/auth_token` (auto-generated POSIX `0600`)
+* **Gmail OAuth Token Store**: `~/.local/share/undined/gmail_oauth_token.json` (auto-managed POSIX `0600`)
 * **PID File**: `~/.local/share/undined/undined.pid` (auto-managed for daemon control)
 
 ---
@@ -137,7 +140,7 @@ UndineD follows the **XDG Base Directory Specification**:
 UndineD provides a built-in `undined config` CLI tool to inspect, edit, and validate configuration safely without risking syntax errors or displaying obsolete settings.
 
 #### 1. Show Active Configuration (`undined config show`)
-Displays all active configuration settings grouped by section. Any setting that has not been explicitly configured is shown with its default value preceded by a `#` comment symbol. Plaintext secrets (`imap.password`, `smtp.password`, `patchwork.token`) are automatically masked as `"[REDACTED]"`:
+Displays all active configuration settings grouped by section. Any setting that has not been explicitly configured is shown with its default value preceded by a `#` comment symbol. Plaintext secrets (`imap.password`, `gmail.client_secret`, `smtp.password`, `patchwork.token`) are automatically masked as `"[REDACTED]"`:
 
 ```bash
 undined config show
@@ -155,7 +158,7 @@ port = 8080
 # debug = false
 data_dir = "~/.local/share/undined"
 maildir_path = "~/.local/share/undined/maildir"
-db_path = "~/.local/share/undined/undine.db"
+db_path = "~/.local/share/undined/undined.db"
 editor_cmd = "foot -e nvim +{line} {file}"
 reply_use_external_editor = false
 kernel_git_dir = "~/linux"
@@ -169,15 +172,30 @@ log_level = "info"
 # pid_file = "~/.local/share/undined/undined.pid"
 
 [imap]
+enabled = true
 host = "imap.example.com"
 port = 993
 use_ssl = true
 verify_cert = true
 # ca_cert_path = ""
 username = "dev@example.com"
-password_eval = "pass show mail/dev"
+# password = ""
+password_cmd = "pass show mail/dev"
 sync_folders = ["INBOX", "LKML", "Sent"]
 poll_interval_seconds = 60
+
+[gmail]
+# enabled = false
+# use_for_send = false
+# email = ""
+# credentials_file = "~/.config/undined/gmail_credentials.json"
+# client_id = ""
+# client_secret = ""
+# client_secret_cmd = ""
+# sync_labels = []
+# tag_label_prefix = "undine/"
+# poll_interval_seconds = 60
+# timeout_seconds = 30.0
 
 [smtp]
 host = "smtp.example.com"
@@ -187,10 +205,11 @@ use_starttls = true
 # use_smtputf8 = false
 verify_cert = true
 username = "dev@example.com"
-password_eval = "pass show mail/dev"
+# password = ""
+password_cmd = "pass show mail/dev"
 from_name = "Kernel Developer"
 from_email = "dev@example.com"
-signature = "-- \nKernel Developer"
+signature_file = "~/.signature"
 content_type = "text/plain; charset=utf-8"
 transfer_encoding = "8bit"
 
@@ -209,7 +228,8 @@ enabled = true
 url = "https://patchwork.kernel.org"
 api_version = "1.4"
 username = "dev"
-token_eval = "pass show api/patchwork.kernel.org"
+# token = ""
+token_cmd = "pass show api/patchwork.kernel.org"
 todo_states = ["new", "under-review"]
 delegate-users = ["dev", "reviewer"]
 
@@ -287,14 +307,14 @@ undined config -C /path/to/custom-config.toml set smtp.from_name "Kernel Develop
 
 ### 4.2 Configuration File Reference (`config.toml`)
 
-Create `~/.config/undined/config.toml` (or edit it with `undined config edit`):
+Create `~/.config/undined/config.toml` based on [`config.toml.example`](config.toml.example) (or edit it directly with `undined config edit`):
 
 ```toml
 [general]
 host = "127.0.0.1"
 port = 8080
 maildir_path = "~/.local/share/undined/maildir"
-db_path = "~/.local/share/undined/undine.db"
+db_path = "~/.local/share/undined/undined.db"
 log_file = "~/.cache/undined/undined.log"
 log_level = "info"
 # Optional: load JetBrains Mono from Google Fonts instead of local monospace fonts (default: false)
@@ -305,25 +325,36 @@ log_level = "info"
 # allowed_origins = ["https://undine.example.internal"]
 
 [imap]
+enabled = true
 host = "imap.example.com"
 port = 993
 username = "dev@example.com"
 # Retrieve password dynamically via CLI command or raw password:
-password_eval = "pass show mail/dev"
+password_cmd = "pass show mail/dev"
 use_ssl = true
 verify_cert = true
 poll_interval_seconds = 60
 sync_folders = ["INBOX", "LKML", "Sent"]
 
+[gmail]
+enabled = false
+use_for_send = false
+email = "dev@example.com"
+credentials_file = "~/.config/undined/gmail_credentials.json"
+sync_labels = []
+tag_label_prefix = "undine/"
+poll_interval_seconds = 60
+timeout_seconds = 30.0
+
 [smtp]
 host = "smtp.example.com"
 port = 587
 username = "dev@example.com"
-password_eval = "pass show mail/dev"
+password_cmd = "pass show mail/dev"
 from_name = "Kernel Developer"
 from_email = "dev@example.com"
 use_starttls = true
-signature = "-- \nKernel Developer"
+signature_file = "~/.signature"
 
 [lkml]
 b4_cmd = "b4"
@@ -340,7 +371,7 @@ auto_review = false
 [patchwork]
 url = "https://patchwork.kernel.org"
 api_version = "1.4"
-token_eval = "pass show api/patchwork.kernel.org"
+token_cmd = "pass show api/patchwork.kernel.org"
 todo_states = ["new", "under-review"]
 
 [translate]
@@ -358,6 +389,113 @@ style = "default"
 "$cl_3" = { tag = "P3-Normal", color = "#3FB950" }
 "$cl_4" = { tag = "Needs-Ack", color = "#79C0FF" }
 ```
+
+---
+
+### 4.3 Setting Up Gmail OAuth 2.0 & REST API Integration
+
+UndineD supports synchronizing Gmail accounts natively over the **Gmail REST API v1** using standard **Web OAuth 2.0 (Authorization Code + PKCE `S256`)** instead of IMAP App Passwords or legacy XOAUTH2 IMAP access. You can run Gmail alone (`[imap] enabled = false`) or simultaneously alongside another IMAP account (`[imap] enabled = true` + `[gmail] enabled = true`).
+
+#### 1. Google Cloud Console Setup
+1. Create or open a project in the [Google Cloud Console](https://console.cloud.google.com/) and enable the **Gmail API** (`gmail.googleapis.com`).
+2. Configure the **OAuth consent screen**:
+   * Select **Internal** (Google Workspace) or **External** (personal Gmail).
+   * Add the scope `https://www.googleapis.com/auth/gmail.modify` (required for selective label synchronization, verbatim raw message download, Trash move on delete, bidirectional color tag labels, and optional outbound `users.messages.send`).
+   * Add your Gmail address under **Test users** while in Testing status (or publish the app to **In production** — see [Important Caveats](#4-important-caveats--operational-notes) below regarding the 7-day refresh token expiration).
+3. Go to **Credentials → Create Credentials → OAuth client ID**:
+   * Choose Application type: **Desktop app** (critical: produces an `installed` OAuth client supporting dynamic `http://127.0.0.1:<port>/oauth2/callback` loopback redirects).
+   * Download the JSON file and save it as a regular file with strict permissions:
+     ```bash
+     mkdir -p ~/.config/undined
+     mv ~/Downloads/client_secret_*.json ~/.config/undined/gmail_credentials.json
+     chmod 600 ~/.config/undined/gmail_credentials.json
+     ```
+   * Alternatively, instead of `credentials_file`, configure `client_id` together with `client_secret_cmd` (or `client_secret`) directly under `[gmail]`.
+
+#### 2. Sample Configuration Patterns (`config.toml`)
+
+* **Pattern A — Gmail REST Only (Sync + Gmail API Outbound Send)**:
+  ```toml
+  [imap]
+  enabled = false
+
+  [gmail]
+  enabled = true
+  use_for_send = true
+  email = "dev@example.com"
+  credentials_file = "~/.config/undined/gmail_credentials.json"
+  sync_labels = ["INBOX", "lkml/trace"]
+  tag_label_prefix = "undine/"
+  poll_interval_seconds = 60
+  timeout_seconds = 30.0
+  ```
+
+* **Pattern B — Dual-Provider Mode (IMAP + Gmail Concurrently)**:
+  Keep `[imap]` enabled for a corporate/kernel IMAP server while syncing selected Gmail labels simultaneously. Use `"LocalFolder=GmailLabel"` alias syntax whenever local folder names would otherwise collide (such as `INBOX`):
+  ```toml
+  [imap]
+  enabled = true
+  host = "imap.example.com"
+  port = 993
+  username = "dev@example.com"
+  password_cmd = "pass show mail/dev"
+  sync_folders = ["INBOX", "LKML"]
+  poll_interval_seconds = 60
+
+  [gmail]
+  enabled = true
+  # Keep SMTP for primary [imap]/[smtp] sending, or set true to send via Gmail API
+  use_for_send = false
+  email = "dev@example.com"
+  credentials_file = "~/.config/undined/gmail_credentials.json"
+  # Alias remote Gmail "INBOX" to local "Gmail-INBOX" so it does not collide with [imap] "INBOX"
+  sync_labels = ["Gmail-INBOX=INBOX", "lkml/bpf"]
+  tag_label_prefix = "undine/"
+  poll_interval_seconds = 60
+  timeout_seconds = 30.0
+  ```
+
+#### 3. OAuth 2.0 PKCE Initialization & Management (CLI & Web UI)
+
+1. **Initialize from CLI (Desktop Browser)**:
+   ```bash
+   ./bin/undined auth gmail login
+   # Verify token status and test access token refresh:
+   ./bin/undined auth gmail status --verify
+   ```
+   This starts a one-time `127.0.0.1` loopback listener, opens Google's OAuth 2.0 consent page with PKCE (`S256`) and cryptographic `state` validation, and writes the token atomically (`0600`) to `~/.local/share/undined/gmail_oauth_token.json`.
+
+2. **Initialize in Headless / Remote SSH Environments (`--no-browser`)**:
+   ```bash
+   ./bin/undined auth gmail login --no-browser
+   ```
+   Open the printed authorization URL in a local browser, complete sign-in, and when the browser redirects to `http://127.0.0.1:<port>/oauth2/callback?code=...&state=...` (even if localhost fails to connect remotely), copy the full redirected URL from the browser address bar and paste it into the terminal prompt.
+   * Useful flags: `--port <port>` (pin a fixed loopback port instead of ephemeral `0`), `--timeout <duration>` (default `3m`), and `-C, --config <path>`.
+
+3. **Check Status or Revoke / Sign Out via CLI**:
+   ```bash
+   # Show local token state without network calls (pass --verify to validate/refresh live)
+   ./bin/undined auth gmail status
+   ./bin/undined auth gmail status --verify
+
+   # Revoke OAuth token remotely and remove local gmail_oauth_token.json
+   ./bin/undined auth gmail logout
+   # Or delete only the local token file without remote revocation:
+   ./bin/undined auth gmail logout --no-revoke
+   ```
+
+4. **Re-Authenticate & Monitor Status in the Web UI**:
+   When `[gmail].enabled = true`, the **Mailboxes (`☰`)** sidebar dropdown displays live authentication status (`Authenticated`, `Re-auth required`, `Authorizing...`, `Unauthenticated`, `Unconfigured`) driven by `/api/auth/gmail/*` and live `auth.gmail_updated` SSE events, along with **🔑 Authenticate Gmail** / **🔄 Re-authenticate Gmail** and **🔒 Sign out Gmail** actions. If browser popups are blocked, a fallback authorization link appears directly in the sidebar.
+
+#### 4. Important Caveats & Operational Notes
+
+* **Google OAuth "Testing" App 7-Day Refresh Token Expiration**: External Google Cloud OAuth apps left in **"Testing"** publishing status automatically expire refresh tokens after **7 days**, transitioning UndineD into `Re-auth required` (`needs_reauth`) weekly. For personal or Workspace accounts, set publishing status to **In production** (or **Internal** on Google Workspace) to obtain long-lived refresh tokens.
+* **Must Use a "Desktop app" OAuth Client ID**: Loopback login uses ephemeral `http://127.0.0.1:<port>/oauth2/callback` redirect URIs. Google rejects unregistered ephemeral ports (`redirect_uri_mismatch`) on **"Web application"** clients, which breaks Web UI authentication and default `login` unless you fix the port with `--port` on CLI. Always create a **Desktop app** client ID.
+* **Folder & Label Disjointness Rules**: When both `[imap]` and `[gmail]` are enabled, local folder names in `[imap].sync_folders` and `[gmail].sync_labels` cannot overlap case-insensitively (use `"LocalFolder=GmailLabel"` aliases such as `"Gmail-INBOX=INBOX"`). Reserved system/virtual names (`Drafts`, `Sent`, `Trash`, `TODO`, `b4-imports`, `AI-reviews`, `Outbox`, `Replies to Me`) and labels starting with `tag_label_prefix` are rejected at startup by `ValidateMailSyncConfig()`.
+* **Delete Moves to Gmail Trash (No Re-Sync Loop)**: Deleting a Gmail-synced message in UndineD moves the remote message to **Gmail Trash** (`users.messages.trash`) and removes Gmail-synced folder copies locally so deleted messages do not immediately reappear on the next poll. Local copies in `TODO`, `b4-imports`, `Drafts`, `Sent`, or `AI-reviews` are left intact.
+* **Bidirectional Color Tag Mapping (`tag_label_prefix`)**: Undine color tags (`$cl_1`..`$cl_10`, `$label1`..`$label5`, custom `[tags]`) sync bidirectionally with Gmail user labels named `<tag_label_prefix><Tag>` (default `undine/<Tag>`), mapping hex colors onto Gmail's palette on creation. Do not configure normal mail folders under the `undine/` prefix.
+* **Regular Files Only (`O_NOFOLLOW`) & `0600` Permissions**: For security against symlink attacks, UndineD rejects symlinks for both `credentials_file` (1 MiB limit) and `gmail_oauth_token.json`, enforces `0600` on managed token files, and blocks AI agents from attaching OAuth files or credentials via MCP.
+* **Outbound Gmail API Send (`use_for_send = true`)**: Builds strict 8-bit plain-text RFC 5322 messages preserving `\t` tabs verbatim (`users.messages.send`). Note that Gmail enforces sending as the authenticated account address (or a verified Gmail *"Send mail as"* alias); if Gmail rewrites the `Message-ID` on send, UndineD retrieves the server-assigned header and updates follow-up `In-Reply-To`/`References` headers across staged patch series items automatically.
 
 ---
 
@@ -510,6 +648,23 @@ undined config path
 ```
 
 *(Traditional flag syntax `--show-config`, `--config-get`, `--config-set`, and `--config-edit` is also supported).*
+
+#### Gmail OAuth 2.0 CLI Subcommands (`undined auth gmail`)
+Manage Gmail OAuth 2.0 PKCE credentials and tokens from the terminal (see [Section 4.3](#43-setting-up-gmail-oauth-20--rest-api-integration) for Google Cloud Console setup and caveats):
+```bash
+# Authorize Gmail access via local browser loopback PKCE flow (supports -C/--config, --port, --timeout)
+undined auth gmail login
+
+# Headless / remote SSH login (prints URL and reads redirected callback URL from stdin)
+undined auth gmail login --no-browser
+
+# Inspect stored OAuth token status (use --verify to validate and test refresh)
+undined auth gmail status
+undined auth gmail status --verify
+
+# Revoke remote token and remove local ~/.local/share/undined/gmail_oauth_token.json (or keep remote with --no-revoke)
+undined auth gmail logout
+```
 
 #### Renewing Authentication Token
 To rotate your authentication token:
