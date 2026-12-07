@@ -1040,8 +1040,22 @@ func TestMCPWriteDraftWithAttachments(t *testing.T) {
 	if err := os.Symlink(tokenPath, symlinkPath); err != nil {
 		t.Fatalf("os.Symlink failed: %v", err)
 	}
+	gmailTokenPath := filepath.Join(artifactDir, constants.GmailOAuthTokenFileName)
+	if err := os.WriteFile(gmailTokenPath, []byte(`{"access_token":"secret"}`), 0600); err != nil {
+		t.Fatalf("os.WriteFile(gmail_oauth_token.json) failed: %v", err)
+	}
+	customCredsDir := t.TempDir()
+	customCredsPath := filepath.Join(customCredsDir, "oauth_client.json")
+	if err := os.WriteFile(customCredsPath, []byte(`{"installed":{"client_id":"id","client_secret":"sec"}}`), 0600); err != nil {
+		t.Fatalf("os.WriteFile(customCredsPath) failed: %v", err)
+	}
+	server.Config.Gmail.CredentialsFile = customCredsPath
+	customCredsSymlink := filepath.Join(artifactDir, "creds_link.json")
+	if err := os.Symlink(customCredsPath, customCredsSymlink); err != nil {
+		t.Fatalf("os.Symlink(customCredsPath) failed: %v", err)
+	}
 
-	for _, blockedPath := range []string{tokenPath, symlinkPath} {
+	for _, blockedPath := range []string{tokenPath, symlinkPath, gmailTokenPath, customCredsPath, customCredsSymlink} {
 		blockedRes, callErr := server.CallTool(ctx, "write_draft_message", map[string]interface{}{
 			"to":          "dev@example.com",
 			"subject":     "Blocked attachment",

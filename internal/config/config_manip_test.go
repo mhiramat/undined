@@ -44,6 +44,9 @@ func TestFormatTOMLValue(t *testing.T) {
 		{"patchwork.delegate-users", `dev, reviewer`, `["dev", "reviewer"]`},
 		{"patchwork.todo_states", `new, queued`, `["new", "queued"]`},
 		{"patchwork.preferred_archives", `linux-trace`, `"linux-trace"`},
+		{"gmail.sync_labels", `INBOX`, `["INBOX"]`},
+		{"gmail.sync_labels", `Gmail-INBOX=INBOX, lkml/trace`, `["Gmail-INBOX=INBOX", "lkml/trace"]`},
+		{"gmail.sync_labels", `[Gmail-INBOX=INBOX, lkml/trace]`, `["Gmail-INBOX=INBOX", "lkml/trace"]`},
 	}
 
 	for _, tc := range tests {
@@ -209,5 +212,65 @@ tag = "Critical"
 	// On unix, check owner read/write (0600)
 	if info.Mode().Perm()&0077 != 0 {
 		t.Errorf("expected strict permissions (0600), got %o", info.Mode().Perm())
+	}
+}
+
+func TestGetAndSetIMAPAndGmailConfig(t *testing.T) {
+	tmpDir := t.TempDir()
+	confPath := filepath.Join(tmpDir, "config.toml")
+
+	if err := SetTOMLValue(confPath, "imap.enabled", "false"); err != nil {
+		t.Fatalf("SetTOMLValue(imap.enabled) failed: %v", err)
+	}
+	if err := SetTOMLValue(confPath, "gmail.enabled", "true"); err != nil {
+		t.Fatalf("SetTOMLValue(gmail.enabled) failed: %v", err)
+	}
+	if err := SetTOMLValue(confPath, "gmail.use_for_send", "true"); err != nil {
+		t.Fatalf("SetTOMLValue(gmail.use_for_send) failed: %v", err)
+	}
+	if err := SetTOMLValue(confPath, "gmail.email", "dev@kernel.org"); err != nil {
+		t.Fatalf("SetTOMLValue(gmail.email) failed: %v", err)
+	}
+	if err := SetTOMLValue(confPath, "gmail.client_secret", "super-secret-gmail-val"); err != nil {
+		t.Fatalf("SetTOMLValue(gmail.client_secret) failed: %v", err)
+	}
+	if err := SetTOMLValue(confPath, "gmail.sync_labels", "Gmail-INBOX=INBOX, lkml/trace"); err != nil {
+		t.Fatalf("SetTOMLValue(gmail.sync_labels) failed: %v", err)
+	}
+	if err := SetTOMLValue(confPath, "gmail.timeout_seconds", "45.5"); err != nil {
+		t.Fatalf("SetTOMLValue(gmail.timeout_seconds) failed: %v", err)
+	}
+
+	cfg, err := Load(confPath)
+	if err != nil {
+		t.Fatalf("Load failed: %v", err)
+	}
+
+	checks := []struct {
+		key  string
+		want string
+	}{
+		{"imap.enabled", "false"},
+		{"gmail.enabled", "true"},
+		{"gmail.use_for_send", "true"},
+		{"gmail.email", "dev@kernel.org"},
+		{"gmail.sync_labels", `["Gmail-INBOX=INBOX", "lkml/trace"]`},
+		{"gmail.tag_label_prefix", "undine/"},
+		{"gmail.poll_interval_seconds", "60"},
+		{"gmail.timeout_seconds", "45.5"},
+	}
+	for _, tc := range checks {
+		got, err := GetConfigValue(cfg, tc.key)
+		if err != nil || got != tc.want {
+			t.Errorf("GetConfigValue(%q) = (%q, %v), want (%q, nil)", tc.key, got, err, tc.want)
+		}
+	}
+
+	secDump, err := GetConfigValue(cfg, "gmail")
+	if err != nil {
+		t.Fatalf("GetConfigValue(gmail) failed: %v", err)
+	}
+	if strings.Contains(secDump, "super-secret-gmail-val") {
+		t.Errorf("GetConfigValue(gmail) leaked client_secret: %s", secDump)
 	}
 }

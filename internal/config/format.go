@@ -50,6 +50,7 @@ func getSectionSpecs() []sectionSpec {
 		{
 			name: "imap",
 			fields: []fieldSpec{
+				{key: "enabled", getValue: func(c *Config) any { return c.IMAP.Enabled }},
 				{key: "host", getValue: func(c *Config) any { return c.IMAP.Host }},
 				{key: "port", getValue: func(c *Config) any { return c.IMAP.Port }},
 				{key: "use_ssl", getValue: func(c *Config) any { return c.IMAP.UseSSL }},
@@ -60,6 +61,22 @@ func getSectionSpecs() []sectionSpec {
 				{key: "password_cmd", getValue: func(c *Config) any { return c.IMAP.PasswordCmd }},
 				{key: "sync_folders", getValue: func(c *Config) any { return c.IMAP.SyncFolders }},
 				{key: "poll_interval_seconds", getValue: func(c *Config) any { return c.IMAP.PollIntervalSeconds }},
+			},
+		},
+		{
+			name: "gmail",
+			fields: []fieldSpec{
+				{key: "enabled", getValue: func(c *Config) any { return c.Gmail.Enabled }},
+				{key: "use_for_send", getValue: func(c *Config) any { return c.Gmail.UseForSend }},
+				{key: "email", getValue: func(c *Config) any { return c.Gmail.Email }},
+				{key: "credentials_file", isPath: true, getValue: func(c *Config) any { return c.Gmail.CredentialsFile }},
+				{key: "client_id", getValue: func(c *Config) any { return c.Gmail.ClientID }},
+				{key: "client_secret", isSecret: true, getValue: func(c *Config) any { return c.Gmail.ClientSecret }},
+				{key: "client_secret_cmd", getValue: func(c *Config) any { return c.Gmail.ClientSecretCmd }},
+				{key: "sync_labels", getValue: func(c *Config) any { return c.Gmail.SyncLabels }},
+				{key: "tag_label_prefix", getValue: func(c *Config) any { return c.Gmail.TagLabelPrefix }},
+				{key: "poll_interval_seconds", getValue: func(c *Config) any { return c.Gmail.PollIntervalSeconds }},
+				{key: "timeout_seconds", getValue: func(c *Config) any { return c.Gmail.TimeoutSeconds }},
 			},
 		},
 		{

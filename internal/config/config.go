@@ -2,7 +2,9 @@
 package config
 
 import (
+	"encoding/json"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -53,6 +55,9 @@ func (c *Config) UserIdentity() UserIdentity {
 	if id.PrimaryEmail == "" && strings.Contains(c.IMAP.Username, "@") {
 		id.PrimaryEmail = strings.TrimSpace(c.IMAP.Username)
 	}
+	if id.PrimaryEmail == "" && c.Gmail.Enabled && strings.Contains(c.Gmail.Email, "@") {
+		id.PrimaryEmail = strings.TrimSpace(c.Gmail.Email)
+	}
 
 	seen := make(map[string]struct{})
 	addAlias := func(addr string) {
@@ -82,6 +87,13 @@ func (c *Config) UserIdentity() UserIdentity {
 	if imapUser := strings.TrimSpace(c.IMAP.Username); strings.Contains(imapUser, "@") {
 		if isDefaultPrimary || !strings.EqualFold(imapUser, constants.DefaultFromEmail) {
 			addAlias(imapUser)
+		}
+	}
+	if c.Gmail.Enabled {
+		if gmailEmail := strings.TrimSpace(c.Gmail.Email); strings.Contains(gmailEmail, "@") {
+			if isDefaultPrimary || !strings.EqualFold(gmailEmail, constants.DefaultFromEmail) {
+				addAlias(gmailEmail)
+			}
 		}
 	}
 
@@ -131,6 +143,7 @@ func (g *GeneralConfig) GetExternalEditorCmd() string {
 
 // IMAPConfig holds settings for selective IMAP sync.
 type IMAPConfig struct {
+	Enabled             bool     `toml:"enabled" json:"enabled"`
 	Host                string   `toml:"host" json:"host"`
 	Port                int      `toml:"port" json:"port"`
 	UseSSL              bool     `toml:"use_ssl" json:"use_ssl"`
@@ -155,6 +168,254 @@ func (i *IMAPConfig) GetPassword() string {
 		}
 	}
 	return ""
+}
+
+const maxGmailCredentialsFileBytes = 1 << 20 // 1 MiB
+
+// GmailConfig holds settings for Gmail API synchronization and optional send transport.
+type GmailConfig struct {
+	Enabled             bool     `toml:"enabled" json:"enabled"`
+	UseForSend          bool     `toml:"use_for_send" json:"use_for_send"`
+	Email               string   `toml:"email" json:"email"`
+	CredentialsFile     string   `toml:"credentials_file" json:"credentials_file"`
+	ClientID            string   `toml:"client_id" json:"client_id"`
+	ClientSecret        string   `toml:"client_secret" json:"client_secret"`
+	ClientSecretCmd     string   `toml:"client_secret_cmd" json:"client_secret_cmd"`
+	SyncLabels          []string `toml:"sync_labels" json:"sync_labels"`
+	TagLabelPrefix      string   `toml:"tag_label_prefix" json:"tag_label_prefix"`
+	PollIntervalSeconds int      `toml:"poll_interval_seconds" json:"poll_interval_seconds"`
+	TimeoutSeconds      float64  `toml:"timeout_seconds" json:"timeout_seconds"`
+}
+
+// GmailLabelMapping maps a local Undine mailbox folder name to a remote Gmail label name.
+type GmailLabelMapping struct {
+	LocalFolder string
+	GmailLabel  string
+}
+
+func validateSyncFolderName(name, kind string) error {
+	if name == "" {
+		return fmt.Errorf("%s name must not be empty", kind)
+	}
+	for _, r := range name {
+		if r < 0x20 || r == 0x7f {
+			return fmt.Errorf("%s %q contains invalid control characters", kind, name)
+		}
+	}
+	if strings.ContainsRune(name, '\\') {
+		return fmt.Errorf("%s %q must not contain backslashes", kind, name)
+	}
+	if strings.HasPrefix(name, "/") || strings.HasSuffix(name, "/") {
+		return fmt.Errorf("%s %q must not have leading or trailing slashes", kind, name)
+	}
+	for _, seg := range strings.Split(name, "/") {
+		if seg == "" {
+			return fmt.Errorf("%s %q must not contain empty path segments", kind, name)
+		}
+		if seg == "." || seg == ".." {
+			return fmt.Errorf("%s %q must not contain relative path traversal segments", kind, name)
+		}
+	}
+	return nil
+}
+
+func isReservedSystemFolder(name string) bool {
+	if constants.IsRepliesToMeFolder(name) {
+		return true
+	}
+	if strings.EqualFold(name, constants.FolderOutbox) {
+		return true
+	}
+	for _, sys := range constants.StandardFolders {
+		if strings.EqualFold(name, sys) {
+			return true
+		}
+	}
+	return false
+}
+
+// ParseGmailSyncLabels parses [gmail].sync_labels entries into local-to-remote label mappings.
+// Entries may be plain ("lkml/trace") or aliased ("Gmail-INBOX=INBOX").
+func ParseGmailSyncLabels(entries []string) ([]GmailLabelMapping, error) {
+	mappings := make([]GmailLabelMapping, 0, len(entries))
+	for _, raw := range entries {
+		if strings.ContainsAny(raw, "\x00\r\n") {
+			return nil, fmt.Errorf("gmail sync_labels entry %q contains invalid control characters", raw)
+		}
+		trimmed := strings.TrimSpace(raw)
+		if trimmed == "" {
+			return nil, fmt.Errorf("gmail sync_labels entry must not be empty")
+		}
+		localFolder := trimmed
+		gmailLabel := trimmed
+		if left, right, hasAlias := strings.Cut(trimmed, "="); hasAlias {
+			localFolder = strings.TrimSpace(left)
+			gmailLabel = strings.TrimSpace(right)
+		}
+		if err := validateSyncFolderName(localFolder, "gmail local folder"); err != nil {
+			return nil, err
+		}
+		if err := validateSyncFolderName(gmailLabel, "gmail label"); err != nil {
+			return nil, err
+		}
+		mappings = append(mappings, GmailLabelMapping{
+			LocalFolder: localFolder,
+			GmailLabel:  gmailLabel,
+		})
+	}
+	return mappings, nil
+}
+
+// ResolveClientCredentials resolves the OAuth client ID and secret from inline settings,
+// client_secret_cmd, or the Google Cloud OAuth credentials JSON file.
+func (g *GmailConfig) ResolveClientCredentials() (clientID, clientSecret string, err error) {
+	if g == nil {
+		return "", "", fmt.Errorf("gmail config is nil")
+	}
+
+	clientID = strings.TrimSpace(g.ClientID)
+	clientSecret = strings.TrimSpace(g.ClientSecret)
+	if clientID != "" {
+		if clientSecret == "" && strings.TrimSpace(g.ClientSecretCmd) != "" {
+			secret, cmdErr := ExecuteSecretCommand(g.ClientSecretCmd)
+			if cmdErr != nil {
+				return "", "", fmt.Errorf("failed to resolve gmail client secret: %w", cmdErr)
+			}
+			clientSecret = strings.TrimSpace(secret)
+		}
+		return clientID, clientSecret, nil
+	}
+
+	credsPath := strings.TrimSpace(g.CredentialsFile)
+	if credsPath == "" {
+		return "", "", fmt.Errorf("gmail client_id or credentials_file is not configured")
+	}
+
+	expanded := ExpandPath(credsPath)
+	display := DisplayPath(expanded)
+	info, err := os.Lstat(expanded)
+	if err != nil {
+		return "", "", fmt.Errorf("failed to stat gmail credentials file %s: %w", display, err)
+	}
+	if info.Mode()&os.ModeSymlink != 0 {
+		return "", "", fmt.Errorf("gmail credentials file %s must not be a symlink", display)
+	}
+	if !info.Mode().IsRegular() {
+		return "", "", fmt.Errorf("gmail credentials file %s must be a regular file", display)
+	}
+
+	f, err := os.Open(expanded)
+	if err != nil {
+		return "", "", fmt.Errorf("failed to open gmail credentials file %s: %w", display, err)
+	}
+	defer func() {
+		// Read-only file; close errors do not affect already-read bytes.
+		_ = f.Close()
+	}()
+
+	data, err := io.ReadAll(io.LimitReader(f, maxGmailCredentialsFileBytes+1))
+	if err != nil {
+		return "", "", fmt.Errorf("failed to read gmail credentials file %s: %w", display, err)
+	}
+	if int64(len(data)) > maxGmailCredentialsFileBytes {
+		return "", "", fmt.Errorf("gmail credentials file %s exceeds 1 MiB limit", display)
+	}
+
+	type oauthClientBlock struct {
+		ClientID     string `json:"client_id"`
+		ClientSecret string `json:"client_secret"`
+	}
+	var parsed struct {
+		Installed *oauthClientBlock `json:"installed"`
+		Web       *oauthClientBlock `json:"web"`
+	}
+	if err := json.Unmarshal(data, &parsed); err != nil {
+		return "", "", fmt.Errorf("failed to parse gmail credentials file %s: %w", display, err)
+	}
+
+	var block *oauthClientBlock
+	if parsed.Installed != nil && strings.TrimSpace(parsed.Installed.ClientID) != "" {
+		block = parsed.Installed
+	} else if parsed.Web != nil && strings.TrimSpace(parsed.Web.ClientID) != "" {
+		block = parsed.Web
+	}
+	if block == nil {
+		return "", "", fmt.Errorf("gmail credentials file %s missing installed or web client_id", display)
+	}
+
+	return strings.TrimSpace(block.ClientID), strings.TrimSpace(block.ClientSecret), nil
+}
+
+// ValidateMailSyncConfig validates IMAP sync_folders and Gmail sync_labels for reserved
+// system folders, unsafe path segments, duplicates, tag label prefix collisions, and
+// cross-provider local folder collisions.
+func (c *Config) ValidateMailSyncConfig() error {
+	if c == nil {
+		return fmt.Errorf("configuration is nil")
+	}
+
+	imapSeen := make(map[string]string)
+	if c.IMAP.Enabled {
+		for _, rawFolder := range c.IMAP.SyncFolders {
+			if strings.ContainsAny(rawFolder, "\x00\r\n") {
+				return fmt.Errorf("imap sync_folders entry %q contains invalid control characters", rawFolder)
+			}
+			folder := strings.TrimSpace(rawFolder)
+			if err := validateSyncFolderName(folder, "imap sync folder"); err != nil {
+				return err
+			}
+			if isReservedSystemFolder(folder) {
+				return fmt.Errorf("imap sync folder %q conflicts with reserved system folder", folder)
+			}
+			lower := strings.ToLower(folder)
+			if prev, exists := imapSeen[lower]; exists {
+				return fmt.Errorf("duplicate imap sync folder %q (conflicts with %q)", folder, prev)
+			}
+			imapSeen[lower] = folder
+		}
+	}
+
+	if c.Gmail.Enabled {
+		mappings, err := ParseGmailSyncLabels(c.Gmail.SyncLabels)
+		if err != nil {
+			return err
+		}
+
+		localSeen := make(map[string]string)
+		remoteSeen := make(map[string]string)
+		tagPrefix := strings.TrimSpace(c.Gmail.TagLabelPrefix)
+		lowerTagPrefix := strings.ToLower(tagPrefix)
+
+		for _, m := range mappings {
+			if isReservedSystemFolder(m.LocalFolder) {
+				return fmt.Errorf("gmail local folder %q conflicts with reserved system folder", m.LocalFolder)
+			}
+			lowerLocal := strings.ToLower(m.LocalFolder)
+			if prev, exists := localSeen[lowerLocal]; exists {
+				return fmt.Errorf("duplicate gmail local folder %q (conflicts with %q)", m.LocalFolder, prev)
+			}
+			localSeen[lowerLocal] = m.LocalFolder
+
+			lowerRemote := strings.ToLower(m.GmailLabel)
+			if prev, exists := remoteSeen[lowerRemote]; exists {
+				return fmt.Errorf("duplicate gmail label %q (conflicts with %q)", m.GmailLabel, prev)
+			}
+			remoteSeen[lowerRemote] = m.GmailLabel
+
+			if tagPrefix != "" && strings.HasPrefix(lowerRemote, lowerTagPrefix) {
+				return fmt.Errorf("gmail sync label %q conflicts with tag_label_prefix %q", m.GmailLabel, tagPrefix)
+			}
+
+			if c.IMAP.Enabled {
+				if imapFolder, exists := imapSeen[lowerLocal]; exists {
+					return fmt.Errorf("sync folder %q is configured in both [imap].sync_folders (%q) and [gmail].sync_labels; rename or alias the gmail mapping (e.g. %q)",
+						m.LocalFolder, imapFolder, "Gmail-"+m.LocalFolder+"="+m.GmailLabel)
+				}
+			}
+		}
+	}
+
+	return nil
 }
 
 // SMTPConfig holds settings for strict plain-text SMTP transport.
@@ -433,6 +694,7 @@ type TranslateConfig struct {
 type Config struct {
 	General   GeneralConfig            `toml:"general" json:"general"`
 	IMAP      IMAPConfig               `toml:"imap" json:"imap"`
+	Gmail     GmailConfig              `toml:"gmail" json:"gmail"`
 	SMTP      SMTPConfig               `toml:"smtp" json:"smtp"`
 	LKML      LKMLConfig               `toml:"lkml" json:"lkml"`
 	MCP       MCPConfig                `toml:"mcp" json:"mcp"`
@@ -566,6 +828,7 @@ func NewDefaultConfig() *Config {
 			PIDFile:                ExpandPath(constants.DefaultPIDPath),
 		},
 		IMAP: IMAPConfig{
+			Enabled:             true,
 			Host:                constants.DefaultIMAPHost,
 			Port:                constants.DefaultIMAPPort,
 			UseSSL:              true,
@@ -573,6 +836,15 @@ func NewDefaultConfig() *Config {
 			Username:            "dev@example.com",
 			SyncFolders:         []string{},
 			PollIntervalSeconds: constants.DefaultIMAPPollIntervalSeconds,
+		},
+		Gmail: GmailConfig{
+			Enabled:             false,
+			UseForSend:          false,
+			CredentialsFile:     ExpandPath(constants.DefaultGmailCredentialsPath),
+			SyncLabels:          []string{},
+			TagLabelPrefix:      constants.DefaultGmailTagLabelPrefix,
+			PollIntervalSeconds: constants.DefaultGmailPollIntervalSeconds,
+			TimeoutSeconds:      constants.DefaultGmailTimeoutSeconds,
 		},
 		SMTP: SMTPConfig{
 			Host:             constants.DefaultSMTPHost,
@@ -710,6 +982,9 @@ func Load(explicitPath ...string) (*Config, error) {
 		cfg.General.PIDFile = filepath.Join(cfg.General.DataDir, constants.PIDFileName)
 	}
 	cfg.SMTP.SignatureFile = ExpandPath(cfg.SMTP.SignatureFile)
+	if cfg.Gmail.CredentialsFile != "" {
+		cfg.Gmail.CredentialsFile = ExpandPath(cfg.Gmail.CredentialsFile)
+	}
 	if cfg.Review.PromptFile != "" {
 		cfg.Review.PromptFile = ExpandPath(cfg.Review.PromptFile)
 	}

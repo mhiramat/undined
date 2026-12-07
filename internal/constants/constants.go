@@ -18,30 +18,32 @@ const (
 	EnvXDGCacheHome       = "XDG_CACHE_HOME"
 
 	// File and Path Names
-	ConfigFileName        = "config.toml"
-	ConfigExampleName     = "config.toml.example"
-	LogFileName           = "undined.log"
-	DBFileName            = "undined.db"
-	AuthTokenFileName     = "auth_token"
-	SessionCookieName     = "undine_session"
-	PIDFileName           = "undined.pid"
-	BrowserProfileDirName = "browser-profile"
+	ConfigFileName          = "config.toml"
+	ConfigExampleName       = "config.toml.example"
+	LogFileName             = "undined.log"
+	DBFileName              = "undined.db"
+	AuthTokenFileName       = "auth_token"
+	GmailOAuthTokenFileName = "gmail_oauth_token.json"
+	SessionCookieName       = "undine_session"
+	PIDFileName             = "undined.pid"
+	BrowserProfileDirName   = "browser-profile"
 	// AppWMClass matches Chromium's Ozone/Wayland --app app_id format (chrome-<host>__-Default)
 	// and is also passed via --class so X11/XWayland and Wayland map to StartupWMClass consistently.
 	AppWMClass       = "chrome-127.0.0.1__-Default"
 	DesktopEntryName = "undined.desktop"
 
 	// Default Paths (unexpanded)
-	DefaultConfigDir     = "~/.config/undined"
-	DefaultConfigPath    = "~/.config/undined/config.toml"
-	DefaultDataDir       = "~/.local/share/undined"
-	DefaultMaildirPath   = "~/.local/share/undined/maildir"
-	DefaultDBPath        = "~/.local/share/undined/undined.db"
-	DefaultLogPath       = "~/.cache/undined/undined.log"
-	DefaultSignaturePath = "~/.signature"
-	DefaultKernelGitDir  = "~/linux"
-	DefaultAuthTokenPath = "~/.local/share/undined/auth_token"
-	DefaultPIDPath       = "~/.local/share/undined/undined.pid"
+	DefaultConfigDir            = "~/.config/undined"
+	DefaultConfigPath           = "~/.config/undined/config.toml"
+	DefaultDataDir              = "~/.local/share/undined"
+	DefaultMaildirPath          = "~/.local/share/undined/maildir"
+	DefaultDBPath               = "~/.local/share/undined/undined.db"
+	DefaultLogPath              = "~/.cache/undined/undined.log"
+	DefaultSignaturePath        = "~/.signature"
+	DefaultKernelGitDir         = "~/linux"
+	DefaultAuthTokenPath        = "~/.local/share/undined/auth_token"
+	DefaultGmailCredentialsPath = "~/.config/undined/gmail_credentials.json"
+	DefaultPIDPath              = "~/.local/share/undined/undined.pid"
 
 	// Standard Mailbox Folders
 	FolderB4Imports = "b4-imports"
@@ -75,11 +77,20 @@ const (
 	DefaultLogBackupCount = 5
 	DefaultTerminalCmd    = "foot -e nvim +{line} {file}"
 
+	// Mail Sync Providers
+	SyncProviderIMAP  = "imap"
+	SyncProviderGmail = "gmail"
+
 	// IMAP Defaults
 	DefaultIMAPHost                = "imap.example.com"
 	DefaultIMAPPort                = 993
 	DefaultIMAPPollIntervalSeconds = 60
 	MinIMAPPollIntervalSeconds     = 5
+
+	// Gmail Defaults
+	DefaultGmailTagLabelPrefix      = "undine/"
+	DefaultGmailPollIntervalSeconds = 60
+	DefaultGmailTimeoutSeconds      = 30.0
 
 	// SMTP Defaults
 	DefaultSMTPHost         = "smtp.example.com"

@@ -79,7 +79,8 @@ func FormatTOMLValue(key, val string) string {
 
 	// Array field where user passed comma-separated (or single) items
 	normKey := NormalizeKey(key)
-	if normKey == "allowed_hosts" || normKey == "allowed_origins" {
+	if normKey == "allowed_hosts" || normKey == "allowed_origins" ||
+		normKey == "sync_labels" || strings.HasSuffix(normKey, ".sync_labels") {
 		parts := strings.Split(val, ",")
 		var quoted []string
 		for _, p := range parts {
@@ -191,6 +192,7 @@ func GetConfigValue(cfg *Config, keyPath string) (string, error) {
 	case "imap":
 		if key == "" {
 			return formatSection(map[string]any{
+				"enabled":               cfg.IMAP.Enabled,
 				"host":                  cfg.IMAP.Host,
 				"port":                  cfg.IMAP.Port,
 				"use_ssl":               cfg.IMAP.UseSSL,
@@ -202,6 +204,8 @@ func GetConfigValue(cfg *Config, keyPath string) (string, error) {
 			}), nil
 		}
 		switch key {
+		case "enabled":
+			return strconv.FormatBool(cfg.IMAP.Enabled), nil
 		case "host":
 			return cfg.IMAP.Host, nil
 		case "port":
@@ -220,6 +224,46 @@ func GetConfigValue(cfg *Config, keyPath string) (string, error) {
 			return formatStringSlice(cfg.IMAP.SyncFolders), nil
 		case "poll_interval_seconds":
 			return strconv.Itoa(cfg.IMAP.PollIntervalSeconds), nil
+		}
+
+	case "gmail":
+		if key == "" {
+			return formatSection(map[string]any{
+				"enabled":               cfg.Gmail.Enabled,
+				"use_for_send":          cfg.Gmail.UseForSend,
+				"email":                 cfg.Gmail.Email,
+				"credentials_file":      cfg.Gmail.CredentialsFile,
+				"client_id":             cfg.Gmail.ClientID,
+				"client_secret_cmd":     cfg.Gmail.ClientSecretCmd,
+				"sync_labels":           cfg.Gmail.SyncLabels,
+				"tag_label_prefix":      cfg.Gmail.TagLabelPrefix,
+				"poll_interval_seconds": cfg.Gmail.PollIntervalSeconds,
+				"timeout_seconds":       cfg.Gmail.TimeoutSeconds,
+			}), nil
+		}
+		switch key {
+		case "enabled":
+			return strconv.FormatBool(cfg.Gmail.Enabled), nil
+		case "use_for_send":
+			return strconv.FormatBool(cfg.Gmail.UseForSend), nil
+		case "email":
+			return cfg.Gmail.Email, nil
+		case "credentials_file":
+			return cfg.Gmail.CredentialsFile, nil
+		case "client_id":
+			return cfg.Gmail.ClientID, nil
+		case "client_secret":
+			return cfg.Gmail.ClientSecret, nil
+		case "client_secret_cmd":
+			return cfg.Gmail.ClientSecretCmd, nil
+		case "sync_labels":
+			return formatStringSlice(cfg.Gmail.SyncLabels), nil
+		case "tag_label_prefix":
+			return cfg.Gmail.TagLabelPrefix, nil
+		case "poll_interval_seconds":
+			return strconv.Itoa(cfg.Gmail.PollIntervalSeconds), nil
+		case "timeout_seconds":
+			return fmt.Sprintf("%.1f", cfg.Gmail.TimeoutSeconds), nil
 		}
 
 	case "smtp":

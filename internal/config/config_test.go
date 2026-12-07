@@ -3,7 +3,10 @@ package config
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
+
+	"undined-go/internal/constants"
 )
 
 func TestDefaultConfig(t *testing.T) {
@@ -25,6 +28,30 @@ func TestDefaultConfig(t *testing.T) {
 	}
 	if cfg.General.PIDFile == "" {
 		t.Fatalf("expected default PIDFile to be populated")
+	}
+	if !cfg.IMAP.Enabled {
+		t.Fatalf("expected IMAP.Enabled to default to true")
+	}
+	if cfg.Gmail.Enabled {
+		t.Fatalf("expected Gmail.Enabled to default to false")
+	}
+	if cfg.Gmail.UseForSend {
+		t.Fatalf("expected Gmail.UseForSend to default to false")
+	}
+	if cfg.Gmail.CredentialsFile != ExpandPath(constants.DefaultGmailCredentialsPath) {
+		t.Fatalf("Gmail.CredentialsFile = %q, want %q", cfg.Gmail.CredentialsFile, ExpandPath(constants.DefaultGmailCredentialsPath))
+	}
+	if cfg.Gmail.SyncLabels == nil || len(cfg.Gmail.SyncLabels) != 0 {
+		t.Fatalf("Gmail.SyncLabels = %#v, want empty non-nil slice", cfg.Gmail.SyncLabels)
+	}
+	if cfg.Gmail.TagLabelPrefix != constants.DefaultGmailTagLabelPrefix {
+		t.Fatalf("Gmail.TagLabelPrefix = %q, want %q", cfg.Gmail.TagLabelPrefix, constants.DefaultGmailTagLabelPrefix)
+	}
+	if cfg.Gmail.PollIntervalSeconds != constants.DefaultGmailPollIntervalSeconds {
+		t.Fatalf("Gmail.PollIntervalSeconds = %d, want %d", cfg.Gmail.PollIntervalSeconds, constants.DefaultGmailPollIntervalSeconds)
+	}
+	if cfg.Gmail.TimeoutSeconds != constants.DefaultGmailTimeoutSeconds {
+		t.Fatalf("Gmail.TimeoutSeconds = %v, want %v", cfg.Gmail.TimeoutSeconds, constants.DefaultGmailTimeoutSeconds)
 	}
 }
 
@@ -325,5 +352,346 @@ func TestTranslateConfig(t *testing.T) {
 	}
 	if !cfgEnabled.Translate.Enabled {
 		t.Errorf("cfgEnabled.Translate.Enabled = false, want true")
+	}
+}
+
+func TestLoadGmailConfigAndExpandPath(t *testing.T) {
+	home, err := os.UserHomeDir()
+	if err != nil || home == "" {
+		t.Skip("no home dir")
+	}
+
+	tmpDir := t.TempDir()
+	confPath := filepath.Join(tmpDir, "config.toml")
+	content := `
+[imap]
+enabled = false
+
+[gmail]
+enabled = true
+use_for_send = true
+email = "dev@kernel.org"
+credentials_file = "~/secrets/gmail_creds.json"
+sync_labels = ["Gmail-INBOX=INBOX", "lkml/trace"]
+tag_label_prefix = "custom/"
+poll_interval_seconds = 120
+timeout_seconds = 45.5
+`
+	if err := os.WriteFile(confPath, []byte(content), 0600); err != nil {
+		t.Fatalf("WriteFile failed: %v", err)
+	}
+
+	cfg, err := Load(confPath)
+	if err != nil {
+		t.Fatalf("Load failed: %v", err)
+	}
+
+	if cfg.IMAP.Enabled {
+		t.Errorf("IMAP.Enabled = true, want false")
+	}
+	if !cfg.Gmail.Enabled || !cfg.Gmail.UseForSend {
+		t.Errorf("Gmail.Enabled=%v UseForSend=%v, want both true", cfg.Gmail.Enabled, cfg.Gmail.UseForSend)
+	}
+	if cfg.Gmail.Email != "dev@kernel.org" {
+		t.Errorf("Gmail.Email = %q, want dev@kernel.org", cfg.Gmail.Email)
+	}
+	wantCreds := filepath.Join(home, "secrets", "gmail_creds.json")
+	if cfg.Gmail.CredentialsFile != wantCreds {
+		t.Errorf("Gmail.CredentialsFile = %q, want %q", cfg.Gmail.CredentialsFile, wantCreds)
+	}
+	if cfg.Gmail.TagLabelPrefix != "custom/" || cfg.Gmail.PollIntervalSeconds != 120 || cfg.Gmail.TimeoutSeconds != 45.5 {
+		t.Errorf("unexpected Gmail settings: %+v", cfg.Gmail)
+	}
+}
+
+func TestParseGmailSyncLabels(t *testing.T) {
+	mappings, err := ParseGmailSyncLabels([]string{
+		"lkml/trace",
+		" Gmail-INBOX = INBOX ",
+		"MyLabel=Parent=Sub",
+	})
+	if err != nil {
+		t.Fatalf("ParseGmailSyncLabels failed: %v", err)
+	}
+	if len(mappings) != 3 {
+		t.Fatalf("len(mappings) = %d, want 3", len(mappings))
+	}
+	want := []GmailLabelMapping{
+		{LocalFolder: "lkml/trace", GmailLabel: "lkml/trace"},
+		{LocalFolder: "Gmail-INBOX", GmailLabel: "INBOX"},
+		{LocalFolder: "MyLabel", GmailLabel: "Parent=Sub"},
+	}
+	for i := range want {
+		if mappings[i] != want[i] {
+			t.Errorf("mappings[%d] = %+v, want %+v", i, mappings[i], want[i])
+		}
+	}
+
+	invalidEntries := [][]string{
+		{""},
+		{"   "},
+		{"=INBOX"},
+		{"Gmail-INBOX="},
+		{"../escape"},
+		{"a/../b"},
+		{"Gmail-INBOX=../INBOX"},
+		{"./local"},
+		{"/leading"},
+		{"trailing/"},
+		{"empty//segment"},
+		{`back\slash`},
+		{"ctrl\x00char"},
+		{"newline\nchar"},
+	}
+	for _, entries := range invalidEntries {
+		if _, err := ParseGmailSyncLabels(entries); err == nil {
+			t.Errorf("ParseGmailSyncLabels(%q) succeeded, want error", entries)
+		}
+	}
+}
+
+func TestGmailResolveClientCredentials(t *testing.T) {
+	var nilCfg *GmailConfig
+	if _, _, err := nilCfg.ResolveClientCredentials(); err == nil {
+		t.Fatal("expected error for nil GmailConfig")
+	}
+
+	// 1. Inline ClientID + ClientSecret
+	gInline := &GmailConfig{
+		ClientID:     "  inline-client-id  ",
+		ClientSecret: "  inline-client-secret  ",
+	}
+	id, sec, err := gInline.ResolveClientCredentials()
+	if err != nil || id != "inline-client-id" || sec != "inline-client-secret" {
+		t.Fatalf("inline credentials = (%q, %q, %v), want (inline-client-id, inline-client-secret, nil)", id, sec, err)
+	}
+
+	// 2. Inline ClientID + ClientSecretCmd
+	gCmd := &GmailConfig{
+		ClientID:        "cmd-client-id",
+		ClientSecretCmd: "printf 'cmd-secret\\n'",
+	}
+	id, sec, err = gCmd.ResolveClientCredentials()
+	if err != nil || id != "cmd-client-id" || sec != "cmd-secret" {
+		t.Fatalf("cmd credentials = (%q, %q, %v), want (cmd-client-id, cmd-secret, nil)", id, sec, err)
+	}
+
+	gCmdFail := &GmailConfig{
+		ClientID:        "cmd-client-id",
+		ClientSecretCmd: "exit 1",
+	}
+	if _, _, err := gCmdFail.ResolveClientCredentials(); err == nil {
+		t.Fatal("expected error when ClientSecretCmd fails")
+	}
+
+	tmpDir := t.TempDir()
+
+	// 3. CredentialsFile with "installed"
+	installedPath := filepath.Join(tmpDir, "installed.json")
+	if err := os.WriteFile(installedPath, []byte(`{"installed":{"client_id":"inst-id","client_secret":"inst-sec"}}`), 0600); err != nil {
+		t.Fatalf("WriteFile failed: %v", err)
+	}
+	gInstalled := &GmailConfig{CredentialsFile: installedPath}
+	id, sec, err = gInstalled.ResolveClientCredentials()
+	if err != nil || id != "inst-id" || sec != "inst-sec" {
+		t.Fatalf("installed credentials = (%q, %q, %v), want (inst-id, inst-sec, nil)", id, sec, err)
+	}
+
+	// 4. CredentialsFile with "web" fallback
+	webPath := filepath.Join(tmpDir, "web.json")
+	if err := os.WriteFile(webPath, []byte(`{"web":{"client_id":"web-id","client_secret":"web-sec"}}`), 0600); err != nil {
+		t.Fatalf("WriteFile failed: %v", err)
+	}
+	gWeb := &GmailConfig{CredentialsFile: webPath}
+	id, sec, err = gWeb.ResolveClientCredentials()
+	if err != nil || id != "web-id" || sec != "web-sec" {
+		t.Fatalf("web credentials = (%q, %q, %v), want (web-id, web-sec, nil)", id, sec, err)
+	}
+
+	// 5. Reject symlink
+	symlinkPath := filepath.Join(tmpDir, "link.json")
+	if err := os.Symlink(installedPath, symlinkPath); err != nil {
+		t.Fatalf("Symlink failed: %v", err)
+	}
+	if _, _, err := (&GmailConfig{CredentialsFile: symlinkPath}).ResolveClientCredentials(); err == nil {
+		t.Fatal("expected error for symlink credentials file")
+	}
+
+	// 6. Reject directory (non-regular file)
+	if _, _, err := (&GmailConfig{CredentialsFile: tmpDir}).ResolveClientCredentials(); err == nil {
+		t.Fatal("expected error for directory credentials file")
+	}
+
+	// 7. Reject oversized (> 1 MiB) file
+	bigPath := filepath.Join(tmpDir, "big.json")
+	bigData := make([]byte, maxGmailCredentialsFileBytes+10)
+	for i := range bigData {
+		bigData[i] = ' '
+	}
+	if err := os.WriteFile(bigPath, bigData, 0600); err != nil {
+		t.Fatalf("WriteFile big failed: %v", err)
+	}
+	if _, _, err := (&GmailConfig{CredentialsFile: bigPath}).ResolveClientCredentials(); err == nil {
+		t.Fatal("expected error for oversized credentials file")
+	}
+
+	// 8. Missing client_id and malformed JSON
+	badJSONPath := filepath.Join(tmpDir, "bad.json")
+	if err := os.WriteFile(badJSONPath, []byte(`{"installed":{}}`), 0600); err != nil {
+		t.Fatalf("WriteFile bad failed: %v", err)
+	}
+	if _, _, err := (&GmailConfig{CredentialsFile: badJSONPath}).ResolveClientCredentials(); err == nil {
+		t.Fatal("expected error for missing client_id in credentials file")
+	}
+
+	if _, _, err := (&GmailConfig{}).ResolveClientCredentials(); err == nil {
+		t.Fatal("expected error when both client_id and credentials_file are empty")
+	}
+}
+
+func TestValidateMailSyncConfig(t *testing.T) {
+	// Default config is valid
+	if err := NewDefaultConfig().ValidateMailSyncConfig(); err != nil {
+		t.Fatalf("default config failed ValidateMailSyncConfig: %v", err)
+	}
+
+	// Valid non-overlapping IMAP + aliased Gmail
+	cfgValid := NewDefaultConfig()
+	cfgValid.IMAP.Enabled = true
+	cfgValid.IMAP.SyncFolders = []string{"INBOX", "linux/lkml"}
+	cfgValid.Gmail.Enabled = true
+	cfgValid.Gmail.SyncLabels = []string{"Gmail-INBOX=INBOX", "Gmail-Sent=SENT", "lkml/trace"}
+	if err := cfgValid.ValidateMailSyncConfig(); err != nil {
+		t.Fatalf("valid multi-provider config failed: %v", err)
+	}
+
+	// Reserved system and virtual folders rejected for both IMAP and Gmail
+	reserved := []string{
+		constants.FolderB4Imports,
+		"B4-IMPORTS",
+		constants.FolderDrafts,
+		constants.FolderTODO,
+		constants.FolderOutbox,
+		constants.FolderSent,
+		constants.FolderAIReviews,
+		constants.FolderTrash,
+		constants.FolderRepliesToMe,
+		"replies-to-me",
+		"replies_to_me",
+	}
+	for _, r := range reserved {
+		cIMAP := NewDefaultConfig()
+		cIMAP.IMAP.SyncFolders = []string{r}
+		if err := cIMAP.ValidateMailSyncConfig(); err == nil {
+			t.Errorf("IMAP sync folder %q should be rejected as reserved", r)
+		}
+
+		cGmail := NewDefaultConfig()
+		cGmail.IMAP.Enabled = false
+		cGmail.Gmail.Enabled = true
+		cGmail.Gmail.SyncLabels = []string{r}
+		if err := cGmail.ValidateMailSyncConfig(); err == nil {
+			t.Errorf("Gmail local folder %q should be rejected as reserved", r)
+		}
+	}
+
+	// IMAP path traversal and control chars
+	for _, badIMAP := range []string{"../INBOX", "a/../b", "bad\x00name", `bad\name`, "/leading", "trailing/"} {
+		c := NewDefaultConfig()
+		c.IMAP.SyncFolders = []string{badIMAP}
+		if err := c.ValidateMailSyncConfig(); err == nil {
+			t.Errorf("IMAP sync folder %q should be rejected", badIMAP)
+		}
+	}
+
+	// Duplicate IMAP folder (case-insensitive)
+	cDupIMAP := NewDefaultConfig()
+	cDupIMAP.IMAP.SyncFolders = []string{"INBOX", "inbox"}
+	if err := cDupIMAP.ValidateMailSyncConfig(); err == nil {
+		t.Error("duplicate case-insensitive IMAP sync folders should be rejected")
+	}
+
+	// Duplicate Gmail local folder and duplicate Gmail remote label (case-insensitive)
+	cDupLocal := NewDefaultConfig()
+	cDupLocal.IMAP.Enabled = false
+	cDupLocal.Gmail.Enabled = true
+	cDupLocal.Gmail.SyncLabels = []string{"Work=Label1", "work=Label2"}
+	if err := cDupLocal.ValidateMailSyncConfig(); err == nil {
+		t.Error("duplicate Gmail local folder should be rejected")
+	}
+
+	cDupRemote := NewDefaultConfig()
+	cDupRemote.IMAP.Enabled = false
+	cDupRemote.Gmail.Enabled = true
+	cDupRemote.Gmail.SyncLabels = []string{"Gmail-INBOX=INBOX", "Other-INBOX=inbox"}
+	if err := cDupRemote.ValidateMailSyncConfig(); err == nil {
+		t.Error("duplicate Gmail target label should be rejected")
+	}
+
+	// Tag label prefix collision (case-insensitive)
+	cTagPrefix := NewDefaultConfig()
+	cTagPrefix.IMAP.Enabled = false
+	cTagPrefix.Gmail.Enabled = true
+	cTagPrefix.Gmail.TagLabelPrefix = "undine/"
+	cTagPrefix.Gmail.SyncLabels = []string{"MyTag=UNDINE/Red"}
+	if err := cTagPrefix.ValidateMailSyncConfig(); err == nil {
+		t.Error("Gmail label colliding with tag_label_prefix should be rejected")
+	}
+
+	// Cross-provider overlap rejected with actionable alias message
+	cOverlap := NewDefaultConfig()
+	cOverlap.IMAP.Enabled = true
+	cOverlap.IMAP.SyncFolders = []string{"INBOX"}
+	cOverlap.Gmail.Enabled = true
+	cOverlap.Gmail.SyncLabels = []string{"inbox"}
+	err := cOverlap.ValidateMailSyncConfig()
+	if err == nil {
+		t.Fatal("expected error on IMAP/Gmail overlap")
+	}
+	if !strings.Contains(err.Error(), "Gmail-") {
+		t.Errorf("expected actionable alias suggestion in overlap error, got: %v", err)
+	}
+
+	// Overlap allowed when one provider is disabled
+	cOverlap.IMAP.Enabled = false
+	if err := cOverlap.ValidateMailSyncConfig(); err != nil {
+		t.Errorf("expected overlap to be allowed when IMAP is disabled, got: %v", err)
+	}
+}
+
+func TestUserIdentityWithGmail(t *testing.T) {
+	// 1. Gmail enabled adds alias alongside primary email (ignoring default dev@example.com)
+	cfg := NewDefaultConfig()
+	cfg.SMTP.FromEmail = "dev@kernel.org"
+	cfg.IMAP.Username = "dev@example.com"
+	cfg.Patchwork.Email = "dev@example.com"
+	cfg.Gmail.Enabled = true
+	cfg.Gmail.Email = "maintainer@kernel.org"
+
+	id := cfg.UserIdentity()
+	if id.PrimaryEmail != "dev@kernel.org" {
+		t.Fatalf("PrimaryEmail = %q, want dev@kernel.org", id.PrimaryEmail)
+	}
+	if len(id.Aliases) != 2 || id.Aliases[0] != "dev@kernel.org" || id.Aliases[1] != "maintainer@kernel.org" {
+		t.Fatalf("Aliases = %#v, want [dev@kernel.org maintainer@kernel.org]", id.Aliases)
+	}
+
+	// 2. Disabled Gmail does not expose Gmail.Email
+	cfg.Gmail.Enabled = false
+	idDisabled := cfg.UserIdentity()
+	if len(idDisabled.Aliases) != 1 || idDisabled.Aliases[0] != "dev@kernel.org" {
+		t.Fatalf("Aliases with disabled Gmail = %#v, want [dev@kernel.org]", idDisabled.Aliases)
+	}
+
+	// 3. Fallback PrimaryEmail when SMTP/Patchwork/IMAP have no email
+	cfgFallback := NewDefaultConfig()
+	cfgFallback.SMTP.FromEmail = ""
+	cfgFallback.Patchwork.Email = ""
+	cfgFallback.IMAP.Username = ""
+	cfgFallback.Gmail.Enabled = true
+	cfgFallback.Gmail.Email = "gmail-user@example.com"
+	idFallback := cfgFallback.UserIdentity()
+	if idFallback.PrimaryEmail != "gmail-user@example.com" {
+		t.Fatalf("fallback PrimaryEmail = %q, want gmail-user@example.com", idFallback.PrimaryEmail)
 	}
 }

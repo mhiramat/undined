@@ -17,7 +17,7 @@ func TestFormatActiveConfig_NonExistentFile(t *testing.T) {
 	}
 
 	// Verify all expected sections are present
-	sections := []string{"[general]", "[imap]", "[smtp]", "[lkml]", "[mcp]", "[review]", "[patchwork]", "[translate]", "[tags]"}
+	sections := []string{"[general]", "[imap]", "[gmail]", "[smtp]", "[lkml]", "[mcp]", "[review]", "[patchwork]", "[translate]", "[tags]"}
 	for _, sec := range sections {
 		if !strings.Contains(out, sec) {
 			t.Errorf("expected section %s in output, got:\n%s", sec, out)
@@ -31,6 +31,9 @@ func TestFormatActiveConfig_NonExistentFile(t *testing.T) {
 		`# debug = false`,
 		`# browser_cmd = ""`,
 		`# poll_interval_seconds = 60`,
+		`# credentials_file = "~/.config/undined/gmail_credentials.json"`,
+		`# tag_label_prefix = "undine/"`,
+		`# timeout_seconds = 30.0`,
 		`# from_name = "Kernel Developer"`,
 		`# delegate-users = []`,
 		`# enabled = false`,
@@ -182,6 +185,11 @@ func TestFormatActiveConfig_RedactsSecrets(t *testing.T) {
 username = "dev@example.com"
 password = "super-secret-imap-password"
 
+[gmail]
+enabled = true
+email = "dev@example.com"
+client_secret = "super-secret-gmail-client-secret"
+
 [smtp]
 username = "dev@example.com"
 password = "super-secret-smtp-password"
@@ -201,6 +209,7 @@ token = "super-secret-patchwork-token"
 
 	secrets := []string{
 		"super-secret-imap-password",
+		"super-secret-gmail-client-secret",
 		"super-secret-smtp-password",
 		"super-secret-patchwork-token",
 	}
@@ -212,6 +221,9 @@ token = "super-secret-patchwork-token"
 
 	if got := strings.Count(out, `password = "[REDACTED]"`); got != 2 {
 		t.Errorf("redacted password count = %d, want 2; output:\n%s", got, out)
+	}
+	if got := strings.Count(out, `client_secret = "[REDACTED]"`); got != 1 {
+		t.Errorf("redacted client_secret count = %d, want 1; output:\n%s", got, out)
 	}
 	if got := strings.Count(out, `token = "[REDACTED]"`); got != 1 {
 		t.Errorf("redacted token count = %d, want 1; output:\n%s", got, out)

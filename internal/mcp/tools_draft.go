@@ -74,6 +74,13 @@ func isBlockedMCPAttachmentPath(expandedPath string, cfg *config.Config) (bool, 
 	if cfgPath := config.FindConfigFile(""); cfgPath != "" {
 		blockedFiles = append(blockedFiles, canonicalPath(cfgPath))
 	}
+	if cfg != nil && strings.TrimSpace(cfg.Gmail.CredentialsFile) != "" {
+		credPath := config.ExpandPath(strings.TrimSpace(cfg.Gmail.CredentialsFile))
+		blockedFiles = append(blockedFiles, canonicalPath(credPath))
+		if absCred, err := filepath.Abs(credPath); err == nil {
+			blockedFiles = append(blockedFiles, absCred)
+		}
+	}
 
 	if home, err := os.UserHomeDir(); err == nil && home != "" {
 		for _, relDir := range []string{
@@ -107,6 +114,9 @@ func isBlockedMCPAttachmentPath(expandedPath string, cfg *config.Config) (bool, 
 		base := filepath.Base(cand)
 		if base == constants.AuthTokenFileName {
 			return true, "UndineD authentication token file"
+		}
+		if base == constants.GmailOAuthTokenFileName {
+			return true, "UndineD Gmail OAuth token file"
 		}
 		for _, bf := range blockedFiles {
 			if bf != "" && cand == bf {
