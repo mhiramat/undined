@@ -47,11 +47,12 @@ Posts an inline review comment onto a patch email diff at a specified `FILE:LINE
   *Note*: If `target` points to an existing file in the patch diff but outside the hunk context window, `mapped` is `false`, but the comment is still persisted as a draft so review feedback is not lost.
 
 ### 2. `get_email` (and alias `get_message`)
-Finds a specific email by Message-ID (or database ID) and returns its metadata, `tags`, `body_hydrated`, `trailers`, `diffstat`, and locally cached plaintext body (`body_plain`, never triggering IMAP `FETCH`).
+Finds a specific email by Message-ID (or database ID) and returns its metadata, `tags`, `body_hydrated`, `trailers`, `diffstat`, and plaintext body (`body_plain`). Uses the local Maildir/SQLite cache by default; pass `hydrate: true` to fetch an uncached IMAP body on demand via `BODY.PEEK[]` (preserving unread status) and cache it locally.
 - **Parameters**:
   - `message_id` (*str*, required): Canonical Message-ID (with or without angle brackets `<...>`), or numeric database ID.
   - `include_diff` (*bool*, optional, default `true`): Set `false` to strip unified diff hunks while keeping commit log, trailers, and diffstat.
-- **Returns**: Complete email object including `body_plain`, `body_hydrated`, `tags`, `trailers`, `diffstat`, `subject`, `from_name`, `from_addr`, `date`, `is_patch`.
+  - `hydrate` (*bool*, optional, default `false`): Set `true` to download an uncached email body from IMAP via `BODY.PEEK[]` (without marking it read) and save it in Maildir/SQLite.
+- **Returns**: Complete email object including `body_plain`, `body_hydrated`, `tags`, `trailers`, `diffstat`, `subject`, `from_name`, `from_addr`, `date`, `is_patch` (and `hydration_error` if hydration failed).
 
 ### 3. `list_recent_emails`
 Lists recent email summaries with optional pagination and triage filters.
@@ -73,12 +74,13 @@ Searches indexed email messages using SQLite full-text search (FTS5) with option
   - `has_tags` / `without_tags` (*list[str]*, optional): Filter by tags.
 
 ### 5. `get_thread_context`
-Retrieves the thread conversation and patch content using locally cached bodies (no IMAP `FETCH`).
+Retrieves the thread conversation and patch content using locally cached bodies by default, with opt-in on-demand IMAP hydration (`hydrate: true`).
 - **Parameters**:
   - `message_id` (*str*, required): Root or member message ID of the thread.
   - `include_diff` (*bool*, optional, default `true`): Set `false` during lightweight triage to strip unified diffs.
   - `deduplicate` (*bool*, optional, default `true`): Merge duplicate copies across folders, preferring hydrated copies and returning `folders` / `folder_ids`.
-- **Returns**: List of messages in thread hierarchy with `body_plain`, `body_hydrated`, `tags`, `folders`, `folder_ids`.
+  - `hydrate` (*bool*, optional, default `false`): Set `true` to download uncached IMAP message bodies in the thread on demand via `BODY.PEEK[]` (up to 20 uncached messages per call, after cross-folder deduplication, preserving unread status).
+- **Returns**: List of messages in thread hierarchy with `body_plain`, `body_hydrated`, `tags`, `folders`, `folder_ids` (and `hydration_error` on per-message fetch failure).
 
 ### 5a. Triage Tools (`list_threads`, `update_email_tags`, `list_tags`, `get_user_identity`)
 - **`list_threads`**: Aggregates a folder (e.g. `"TODO"`) by patch series/thread with `limit`, `cursor`, `exclude_from` (`"self"`), `patches_only`, `has_tags`, `without_tags`, and `sort`.
@@ -151,10 +153,12 @@ Identify patch submissions where `is_patch: true`.
 ```json
 // Example call: get_thread_context
 {
-  "message_id": "20261003140000.12345-1-author@kernel.org"
+  "message_id": "20261003140000.12345-1-author@kernel.org",
+  "hydrate": true
 }
 ```
-Examine `body_plain` for the commit message, subsystem tags, and unified diff hunks.
+Pass `"hydrate": true` when reviewing a thread so any uncached IMAP messages (`body_hydrated: false`, such as cover letters, co-maintainer replies, or Sashiko reviews) are fetched on demand via UndineD MCP (`BODY.PEEK[]`, preserving unread status). For very large threads (>20 uncached messages), inspect the cached thread first (`hydrate: false`) and hydrate specific relevant replies with `get_email(message_id=..., hydrate=true)`.
+Examine `body_plain` for the commit message, subsystem tags, prior discussion, and unified diff hunks.
 
 ### Step 3: Analyze Code & Post Line-Specific Comments
 Evaluate the patch against Linux kernel quality standards. For each identified issue, call `post_review_comment`. Comments may target diff lines (e.g. `kernel/trace/ftrace.c:50`) or commit description lines (e.g. `DESCRIPTION:12`):
@@ -212,7 +216,7 @@ Review patch for message {message_id} (commit {commit_id}). Post diff review com
    - **Do not** pause to ask the user questions, confirmations, or approvals.
    - Proceed immediately to gather context and perform the review.
 2. **Context Retrieval**:
-   - Call `get_thread_context` with the provided `message_id` to inspect the subject, commit log, patch diff, and prior discussion.
+   - Call `get_thread_context` with the provided `message_id` and `"hydrate": true` (or hydrate specific uncached replies via `get_email(..., hydrate=true)` on very large threads) to inspect the subject, commit log, patch diff, and prior discussion via UndineD MCP without altering unread status.
    - If running within a git worktree where the commit was applied, you may additionally inspect git history or full files (`git show {commit_id}`).
 3. **Structured Review Analysis**:
    - Critically evaluate all diff hunks against the **Linux Kernel Review Conventions** (locking, memory lifecycle, error unwinding, coding style).
