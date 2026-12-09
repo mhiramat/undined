@@ -784,11 +784,27 @@ export async function translateMessage(messageId, { targetLang = "", sourceLang 
 // Patch Series Drafts & Controlled Sequential Send API
 // ==============================================================================
 
+// Single-flight guard for fetchSeriesList
+let inFlightFetchSeriesListPromise = null;
+
 export async function fetchSeriesList() {
-  const res = await fetch(`${BASE_URL}/api/series`);
-  if (!res.ok) throw new Error("Failed to fetch patch series list");
-  const data = await res.json();
-  return Array.isArray(data?.series) ? data.series : [];
+  if (inFlightFetchSeriesListPromise) {
+    return inFlightFetchSeriesListPromise;
+  }
+  const flightPromise = (async () => {
+    try {
+      const res = await fetch(`${BASE_URL}/api/series`);
+      if (!res.ok) throw new Error("Failed to fetch patch series list");
+      const data = await res.json();
+      return Array.isArray(data?.series) ? data.series : [];
+    } finally {
+      if (inFlightFetchSeriesListPromise === flightPromise) {
+        inFlightFetchSeriesListPromise = null;
+      }
+    }
+  })();
+  inFlightFetchSeriesListPromise = flightPromise;
+  return flightPromise;
 }
 
 export async function fetchSeriesDetail(seriesId) {

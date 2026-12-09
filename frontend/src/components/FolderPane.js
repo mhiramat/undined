@@ -4,7 +4,7 @@
  */
 
 import { store } from "../store.js";
-import { syncFullFolderSummaries, syncTodoFromPatchwork, fetchMessages, fetchFolders, fetchSyncStatus, cancelFolderSync, fetchAiReviewStatus, startGmailAuth, logoutGmailAuth } from "../api.js";
+import { syncFullFolderSummaries, syncTodoFromPatchwork, fetchMessages, fetchFolders, fetchSeriesList, fetchSyncStatus, cancelFolderSync, fetchAiReviewStatus, startGmailAuth, logoutGmailAuth } from "../api.js";
 import { escapeAttr, escapeHtml, sanitizeHttpUrl } from "../linkify.js";
 import {
   EVENT_CONFIG_LOADED,
@@ -590,7 +590,13 @@ export function renderFolderPane(container) {
         isMenuOpen = false;
         update();
         try {
-          const updatedFolders = await fetchFolders();
+          const [updatedFolders, seriesList] = await Promise.all([
+            fetchFolders(),
+            fetchSeriesList().catch(() => null),
+          ]);
+          if (seriesList !== null) {
+            store.setSeriesList(seriesList);
+          }
           store.setFolders(updatedFolders);
           const currentFolderId = store.getState().selectedFolderId;
           if (currentFolderId != null) {

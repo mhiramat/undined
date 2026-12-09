@@ -219,12 +219,19 @@ async function init() {
     }
   });
 
-  // Listen for folder changes to fetch folder messages
+  // Listen for folder changes to fetch folder messages (and refresh Drafts series queue)
   store.subscribe(async (event, folderId) => {
     if (event === EVENT_FOLDER_SELECTED) {
       try {
-        const msgs = await fetchMessages(folderId);
+        const isDraft = isDraftFolder(folderId);
+        const [msgs, seriesList] = await Promise.all([
+          fetchMessages(folderId),
+          isDraft ? fetchSeriesList().catch(() => null) : Promise.resolve(null),
+        ]);
         if (store.getState().selectedFolderId === folderId) {
+          if (seriesList !== null) {
+            store.setSeriesList(seriesList);
+          }
           store.setMessages(msgs);
         }
       } catch (err) {

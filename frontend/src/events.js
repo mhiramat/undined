@@ -30,6 +30,9 @@ export class NotificationChannel {
   constructor(appStore) {
     this.store = appStore;
     this.es = null;
+    this.hasConnectedOnce = false;
+    this.hadDisconnect = false;
+    this.reconnectTimer = null;
 
     this.debouncedSyncFolders = debounce(async (targetFolder) => {
       try {
@@ -37,6 +40,20 @@ export class NotificationChannel {
         this.store.setFolders(folders);
         const currentFolderId = this.store.getState().selectedFolderId;
         const currentFolder = this.store.getState().folders.find((f) => f.id === currentFolderId);
+        const isCurrentDrafts = Boolean(
+          currentFolder &&
+          (currentFolder.name || "").toLowerCase().trim() === "drafts"
+        );
+        const shouldRefreshSeries =
+          !targetFolder ||
+          (typeof targetFolder === "string" && targetFolder.toLowerCase().trim() === "drafts") ||
+          isCurrentDrafts;
+        if (shouldRefreshSeries) {
+          const seriesList = await fetchSeriesList().catch(() => null);
+          if (seriesList !== null) {
+            this.store.setSeriesList(seriesList);
+          }
+        }
         if (!targetFolder || (currentFolder && (currentFolder.name === targetFolder || currentFolder.is_virtual))) {
           if (currentFolderId != null) {
             const msgs = await fetchMessages(currentFolderId);
@@ -105,12 +122,28 @@ export class NotificationChannel {
   }
 
   connect() {
+    if (this.reconnectTimer) {
+      clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = null;
+    }
     if (this.es) {
       this.es.close();
     }
 
     // Cookies (HttpOnly session) are sent automatically by browser EventSource
     this.es = new EventSource("/api/events");
+
+    this.es.onopen = () => {
+      if (this.hasConnectedOnce && this.hadDisconnect) {
+        this.hadDisconnect = false;
+        clearMessageDetailCache();
+        fetchSeriesList()
+          .then((list) => this.store.setSeriesList(list))
+          .catch(() => {});
+        this.debouncedSyncFolders();
+      }
+      this.hasConnectedOnce = true;
+    };
 
     this.es.addEventListener("mail.sync_completed", (e) => {
       try {
@@ -478,14 +511,31 @@ export class NotificationChannel {
     });
 
     this.es.onerror = () => {
-      console.warn("[UndineD SSE] Connection interrupted; browser will auto-reconnect.");
+      this.hadDisconnect = true;
+      if (this.es && typeof EventSource !== "undefined" && this.es.readyState === EventSource.CLOSED) {
+        console.warn("[UndineD SSE] Connection closed; scheduling reconnect.");
+        if (!this.reconnectTimer) {
+          this.reconnectTimer = setTimeout(() => {
+            this.reconnectTimer = null;
+            this.connect();
+          }, 3000);
+        }
+      } else {
+        console.warn("[UndineD SSE] Connection interrupted; browser will auto-reconnect.");
+      }
     };
   }
 
   disconnect() {
+    if (this.reconnectTimer) {
+      clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = null;
+    }
     if (this.es) {
       this.es.close();
       this.es = null;
     }
+    this.hasConnectedOnce = false;
+    this.hadDisconnect = false;
   }
 }
