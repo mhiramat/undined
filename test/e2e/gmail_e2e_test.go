@@ -967,7 +967,7 @@ func TestE2E_GmailOutboundSendAndUseForSendToggle(t *testing.T) {
 				{
 					Index:     1,
 					Subject:   "[PATCH 1/1] implementation",
-					Body:      "Implementation body.\n",
+					Body:      "Implementation body.\n\nSigned-off-by: Kernel Developer <dev@kernel.org>\n",
 					CommitSHA: "deadbeef",
 				},
 			},

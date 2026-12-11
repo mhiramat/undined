@@ -351,14 +351,120 @@ func TestSequentialSendFailureAndDuplicateFreeResume(t *testing.T) {
 func TestValidatePatchDiffWarnings(t *testing.T) {
 	broken := "No signoff here.\n---\ndiff --git a/kernel/foo.c b/kernel/foo.c\n--- a/kernel/foo.c\n+++ b/kernel/foo.c\n@@ -1,2 +1,5 @@\n-old();\n+        new();\n"
 	warnings := ValidatePatchDiff(1, broken)
-	codes := make(map[string]bool)
+	byCode := make(map[string]ValidationWarning)
 	for _, w := range warnings {
-		codes[w.Code] = true
+		byCode[w.Code] = w
 	}
 	for _, want := range []string{"missing_signed_off_by", "diff_hunk_mismatch", "spaces_instead_of_tabs"} {
-		if !codes[want] {
+		if _, ok := byCode[want]; !ok {
 			t.Errorf("missing expected warning code %q in %+v", want, warnings)
 		}
+	}
+	if w := byCode["missing_signed_off_by"]; !w.Blocking {
+		t.Errorf("missing_signed_off_by: got Blocking=%v (%+v), want true", w.Blocking, w)
+	}
+	if w := byCode["diff_hunk_mismatch"]; w.Blocking {
+		t.Errorf("diff_hunk_mismatch: got Blocking=%v (%+v), want false", w.Blocking, w)
+	}
+	if w := byCode["spaces_instead_of_tabs"]; w.Blocking {
+		t.Errorf("spaces_instead_of_tabs: got Blocking=%v (%+v), want false", w.Blocking, w)
+	}
+}
+
+func TestStartSendBlockedByMissingSignedOffBy(t *testing.T) {
+	tmpDir := t.TempDir()
+	db, err := database.NewDatabase(filepath.Join(tmpDir, "test.db"))
+	if err != nil {
+		t.Fatalf("NewDatabase failed: %v", err)
+	}
+	defer db.Close()
+
+	store := maildir.NewMaildirStore(filepath.Join(tmpDir, "maildir"))
+	mockSMTP := newMockSMTPServer(t)
+	host, port := mockSMTP.addr()
+
+	cfg := config.NewDefaultConfig()
+	cfg.SMTP.Host = host
+	cfg.SMTP.Port = port
+	cfg.SMTP.UseSSL = false
+	cfg.SMTP.UseSTARTTLS = false
+	cfg.SMTP.FromName = "Kernel Developer"
+	cfg.SMTP.FromEmail = "dev@kernel.org"
+
+	smtpClient := smtp.NewClient(cfg, store, db)
+	hub := events.NewHub()
+	mgr := NewManager(cfg, db, store, smtpClient, hub)
+	fastDelay := 10 * time.Millisecond
+	mgr.delayOverride = &fastDelay
+
+	staged, err := mgr.StageSeries(StageSeriesRequest{
+		SeriesKey: "topic/missing-sob:v1",
+		Branch:    "topic/missing-sob",
+		Version:   1,
+		To:        []string{"dev@kernel.org"},
+		Messages: []StageMessageInput{
+			{
+				Index:         0,
+				IsCoverLetter: true,
+				Subject:       "[PATCH 0/2] Cover letter",
+				Body:          "Cover letter does not require Signed-off-by.\n",
+			},
+			{
+				Index:   1,
+				Subject: "[PATCH 1/2] First patch",
+				Body:    "First patch.\n\nSigned-off-by: Kernel Developer <dev@kernel.org>\n---\ndiff --git a/a.c b/a.c\n--- a/a.c\n+++ b/a.c\n@@ -1,1 +1,1 @@\n-\told();\n+\tnew();\n",
+			},
+			{
+				Index:   2,
+				Subject: "[PATCH 2/2] Second patch missing SOB",
+				Body:    "Second patch without signoff.\n---\ndiff --git a/b.c b/b.c\n--- a/b.c\n+++ b/b.c\n@@ -1,1 +1,1 @@\n-\told();\n+\tnew();\n",
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("StageSeries failed: %v", err)
+	}
+
+	detail, err := mgr.LoadDetail(staged.SeriesID)
+	if err != nil {
+		t.Fatalf("LoadDetail failed: %v", err)
+	}
+	foundBlocker := false
+	for _, w := range detail.Warnings {
+		if w.SeqIndex == 2 && w.Code == "missing_signed_off_by" && w.Blocking {
+			foundBlocker = true
+		}
+	}
+	if !foundBlocker {
+		t.Fatalf("LoadDetail warnings = %+v, want blocking missing_signed_off_by for patch 2", detail.Warnings)
+	}
+
+	if err := mgr.StartSend(staged.SeriesID); !errors.Is(err, ErrInvalidInput) {
+		t.Fatalf("StartSend error = %v, want ErrInvalidInput", err)
+	}
+	if got := len(mockSMTP.getMessages()); got != 0 {
+		t.Fatalf("SMTP messages when blocked: got %d, want 0", got)
+	}
+
+	// Fix patch 2 by adding Signed-off-by: and verify sending succeeds.
+	fixedBody := "Second patch with signoff.\n\nSigned-off-by: Kernel Developer <dev@kernel.org>\n---\ndiff --git a/b.c b/b.c\n--- a/b.c\n+++ b/b.c\n@@ -1,1 +1,1 @@\n-\told();\n+\tnew();\n"
+	_, warnings, err := mgr.UpdateItem(staged.SeriesID, 2, "[PATCH 2/2] Second patch fixed", fixedBody, nil, nil)
+	if err != nil {
+		t.Fatalf("UpdateItem failed: %v", err)
+	}
+	for _, w := range warnings {
+		if w.Blocking {
+			t.Fatalf("UpdateItem warnings = %+v, want no blocking warnings after fix", warnings)
+		}
+	}
+
+	if err := mgr.StartSend(staged.SeriesID); err != nil {
+		t.Fatalf("StartSend after fixing Signed-off-by failed: %v", err)
+	}
+	mgr.Wait()
+
+	if got := len(mockSMTP.getMessages()); got != 3 {
+		t.Fatalf("SMTP messages after fix: got %d, want 3", got)
 	}
 }
 

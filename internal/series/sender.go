@@ -41,11 +41,13 @@ var (
 	hunkHeaderRe = regexp.MustCompile(`^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@`)
 )
 
-// ValidationWarning represents a non-blocking pre-send or edit-time sanity check warning.
+// ValidationWarning represents a pre-send or edit-time sanity check finding.
+// When Blocking is true, the issue must be resolved before the series can be sent.
 type ValidationWarning struct {
 	SeqIndex int    `json:"seq_index"`
 	Code     string `json:"code"`
 	Message  string `json:"message"`
+	Blocking bool   `json:"blocking"`
 }
 
 // ItemDetail combines database metadata with the live draft body from Maildir.
@@ -482,7 +484,8 @@ func hasDiffOrHunkHeaderAfter(lines []string, idx int) bool {
 	return false
 }
 
-// ValidatePatchDiff performs lightweight, non-blocking sanity checks on a non-cover-letter patch body.
+// ValidatePatchDiff performs pre-send and edit-time sanity checks on a non-cover-letter patch body.
+// Missing Signed-off-by: trailers are reported with Blocking=true; diff hunk and indentation checks are non-blocking.
 func ValidatePatchDiff(seqIndex int, body string) []ValidationWarning {
 	warnings := make([]ValidationWarning, 0)
 	normalized := strings.ReplaceAll(body, "\r\n", "\n")
@@ -493,6 +496,7 @@ func ValidatePatchDiff(seqIndex int, body string) []ValidationWarning {
 			SeqIndex: seqIndex,
 			Code:     "missing_signed_off_by",
 			Message:  fmt.Sprintf("Patch %d is missing a Signed-off-by: trailer.", seqIndex),
+			Blocking: true,
 		})
 	}
 
@@ -1111,6 +1115,28 @@ func (m *Manager) TestSendSelf(seriesID string) (int, error) {
 	return sentCount, nil
 }
 
+func (m *Manager) collectBlockingWarnings(series *database.PatchSeriesDraft) []ValidationWarning {
+	blockers := make([]ValidationWarning, 0)
+	if series == nil {
+		return blockers
+	}
+	for _, item := range series.Items {
+		if item == nil || item.Status == database.SeriesItemStatusSent {
+			continue
+		}
+		if item.IsCoverLetter || item.SeqIndex < 1 {
+			continue
+		}
+		_, body := m.loadItemMessageForDisplay(item)
+		for _, w := range ValidatePatchDiff(item.SeqIndex, body) {
+			if w.Blocking {
+				blockers = append(blockers, w)
+			}
+		}
+	}
+	return blockers
+}
+
 // StartSend starts or resumes sequential human-initiated mail transmission for remaining unsent items.
 func (m *Manager) StartSend(seriesID string) error {
 	if m.mailSender() == nil {
@@ -1142,6 +1168,15 @@ func (m *Manager) StartSend(seriesID string) error {
 	if !hasUnsent {
 		m.mu.Unlock()
 		return ErrAlreadySent
+	}
+
+	if blockers := m.collectBlockingWarnings(series); len(blockers) > 0 {
+		m.mu.Unlock()
+		msgs := make([]string, 0, len(blockers))
+		for _, b := range blockers {
+			msgs = append(msgs, strings.TrimSuffix(b.Message, "."))
+		}
+		return fmt.Errorf("%w: cannot send series until blocking issues are fixed: %s", ErrInvalidInput, strings.Join(msgs, "; "))
 	}
 
 	ctx, cancel := context.WithCancel(context.Background())

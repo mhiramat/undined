@@ -80,6 +80,10 @@ function formatItemBadge(status, isEdited) {
   return `<span class="series-item-badge draft">Draft</span>`;
 }
 
+export function isBlockingWarning(w) {
+  return Boolean(w && (w.blocking === true || w.code === "missing_signed_off_by"));
+}
+
 function isUnifiedFileHeaderPair(lines, idx, strictPaths) {
   if (idx + 1 >= lines.length) return false;
   const oldHdr = lines[idx];
@@ -386,9 +390,18 @@ export async function renderSeriesWorkspace(container, seriesId, stateRef = {}) 
     const isSentAll = remainingCount === 0 && totalCount > 0;
     const activeItem = items.find((it) => it.seq_index === selectedSeqIndex) || items[0] || null;
     const warnings = Array.isArray(detail.warnings) ? detail.warnings : [];
+    const sentSeqSet = new Set(items.filter((it) => it.status === "sent").map((it) => it.seq_index));
+    const seriesBlockers = warnings.filter((w) => isBlockingWarning(w) && !sentSeqSet.has(w.seq_index));
+    const hasSeriesBlockers = seriesBlockers.length > 0;
     const activeItemWarnings = activeItem
       ? warnings.filter((w) => w.seq_index === activeItem.seq_index)
       : [];
+    const activeItemBlockers = activeItemWarnings.filter((w) => isBlockingWarning(w));
+    const activeItemNonBlockingWarnings = activeItemWarnings.filter((w) => !isBlockingWarning(w));
+    const displayedBlockers = activeItemBlockers.length > 0 ? activeItemBlockers : seriesBlockers;
+    const sendBtnTitle = hasSeriesBlockers
+      ? `Blocked until fixed: ${seriesBlockers.map((w) => w.message).join(" ")}`
+      : "";
 
     const primarySendLabel =
       detail.status === "paused" || detail.status === "failed"
@@ -447,7 +460,7 @@ export async function renderSeriesWorkspace(container, seriesId, stateRef = {}) 
               <button type="button" class="action-btn" id="btn-series-test-self" ${isBusy ? "disabled" : ""} title="Send test copy only to ${escapeHtml(detail.from_email)}">
                 ${isTestSending ? `<span class="spinner-hourglass" aria-hidden="true">⏳</span> Sending Test…` : "🧪 Send Test to Self"}
               </button>
-              <button type="button" class="action-btn primary" id="btn-series-send" ${isBusy || isSentAll ? "disabled" : ""}>
+              <button type="button" class="action-btn primary" id="btn-series-send" ${isBusy || isSentAll || hasSeriesBlockers ? "disabled" : ""}${sendBtnTitle ? ` title="${escapeAttr(sendBtnTitle)}"` : ""}>
                 ${isSending ? `<span class="spinner-hourglass" aria-hidden="true">⏳</span> Sending (${sentCount}/${totalCount})…` : escapeHtml(primarySendLabel)}
               </button>
               <button type="button" class="action-btn danger" id="btn-series-discard" ${isBusy ? "disabled" : ""}>
@@ -518,10 +531,11 @@ export async function renderSeriesWorkspace(container, seriesId, stateRef = {}) 
             ${items.map((it) => {
               const isSelected = activeItem && it.seq_index === activeItem.seq_index;
               const extraRcptCount = (it.extra_to?.length || 0) + (it.extra_cc?.length || 0);
+              const itemHasBlocker = !sentSeqSet.has(it.seq_index) && warnings.some((w) => w.seq_index === it.seq_index && isBlockingWarning(w));
               return `
-                <button type="button" class="series-patch-item ${isSelected ? "active" : ""}" data-seq-index="${it.seq_index}">
+                <button type="button" class="series-patch-item ${isSelected ? "active" : ""} ${itemHasBlocker ? "has-blocker" : ""}" data-seq-index="${it.seq_index}">
                   <div class="series-patch-item-top">
-                    <span class="series-patch-seq">${it.is_cover_letter ? "0 (Cover)" : `#${it.seq_index}`}</span>
+                    <span class="series-patch-seq">${it.is_cover_letter ? "0 (Cover)" : `#${it.seq_index}`}${itemHasBlocker ? ` <span class="series-blocker-badge" title="Blocking issue must be fixed before sending">⛔</span>` : ""}</span>
                     ${formatItemBadge(it.status, editedIndices.has(it.seq_index))}
                   </div>
                   <div class="series-patch-subject">${escapeHtml(it.subject)}</div>
@@ -550,11 +564,20 @@ export async function renderSeriesWorkspace(container, seriesId, stateRef = {}) 
                 </div>
               </div>
 
-              ${activeItemWarnings.length > 0 ? `
+              ${displayedBlockers.length > 0 ? `
+                <div class="series-blocker-banner" id="series-blocker-banner" role="alert">
+                  <strong>⛔ ${activeItemBlockers.length > 0 ? "Blocker (must fix before sending)" : "Series Blocker (must fix before sending)"}:</strong>
+                  <ul>
+                    ${displayedBlockers.map((w) => `<li>${escapeHtml(w.message)}</li>`).join("")}
+                  </ul>
+                </div>
+              ` : ""}
+
+              ${activeItemNonBlockingWarnings.length > 0 ? `
                 <div class="series-warning-banner" id="series-warning-banner">
                   <strong>⚠️ Diff / Patch Warnings (non-blocking):</strong>
                   <ul>
-                    ${activeItemWarnings.map((w) => `<li>${escapeHtml(w.message)}</li>`).join("")}
+                    ${activeItemNonBlockingWarnings.map((w) => `<li>${escapeHtml(w.message)}</li>`).join("")}
                   </ul>
                 </div>
               ` : ""}
@@ -741,8 +764,12 @@ export async function renderSeriesWorkspace(container, seriesId, stateRef = {}) 
         invalidateTranslationCache(activeItem.rfc_message_id);
         translationStates.delete(getItemTranslationKey(activeItem));
         detail = await fetchSeriesDetail(detail.series_id);
-        const warnCount = Array.isArray(res?.warnings) ? res.warnings.length : 0;
-        if (warnCount > 0) {
+        const savedWarnings = Array.isArray(res?.warnings) ? res.warnings : [];
+        const blockerCount = savedWarnings.filter((w) => isBlockingWarning(w)).length;
+        const warnCount = savedWarnings.length - blockerCount;
+        if (blockerCount > 0) {
+          showToast(`Saved item #${activeItem.seq_index} with ${blockerCount} blocking issue(s) to fix before sending.`, "error");
+        } else if (warnCount > 0) {
           showToast(`Saved item #${activeItem.seq_index} with ${warnCount} non-blocking warning(s).`, "info");
         } else {
           showToast(`Saved item #${activeItem.seq_index}.`, "success");
@@ -867,7 +894,7 @@ export async function renderSeriesWorkspace(container, seriesId, stateRef = {}) 
 
     // Open Human Confirmation Modal before any SMTP transmission
     container.querySelector("#btn-series-send")?.addEventListener("click", () => {
-      if (isBusy || isSentAll) return;
+      if (isBusy || isSentAll || hasSeriesBlockers) return;
       openConfirmSendModal(detail, async () => {
         stateRef.startingSendSeriesId = detail.series_id;
         stateRef.pausingSeriesId = null;
@@ -966,7 +993,10 @@ function openConfirmSendModal(detail, onConfirm) {
   if (existing) existing.remove();
 
   const remainingItems = (detail.items || []).filter((it) => it.status !== "sent");
+  const remainingSeqSet = new Set(remainingItems.map((it) => it.seq_index));
   const warnings = Array.isArray(detail.warnings) ? detail.warnings : [];
+  const blockers = warnings.filter((w) => isBlockingWarning(w) && remainingSeqSet.has(w.seq_index));
+  const nonBlockingWarnings = warnings.filter((w) => !isBlockingWarning(w));
 
   const backdrop = document.createElement("div");
   backdrop.id = "series-confirm-modal-backdrop";
@@ -1002,18 +1032,26 @@ function openConfirmSendModal(detail, onConfirm) {
             ${remainingItems.map((it) => `<li>${escapeHtml(it.subject)}</li>`).join("")}
           </ol>
         </div>
-        ${warnings.length > 0 ? `
-          <div class="series-warning-banner">
-            <strong>⚠️ Pre-Send Warnings (${warnings.length}):</strong>
+        ${blockers.length > 0 ? `
+          <div class="series-blocker-banner" role="alert">
+            <strong>⛔ Blocking Issues (${blockers.length}):</strong>
             <ul>
-              ${warnings.map((w) => `<li>${escapeHtml(w.message)}</li>`).join("")}
+              ${blockers.map((w) => `<li>${escapeHtml(w.message)}</li>`).join("")}
+            </ul>
+          </div>
+        ` : ""}
+        ${nonBlockingWarnings.length > 0 ? `
+          <div class="series-warning-banner">
+            <strong>⚠️ Pre-Send Warnings (${nonBlockingWarnings.length}):</strong>
+            <ul>
+              ${nonBlockingWarnings.map((w) => `<li>${escapeHtml(w.message)}</li>`).join("")}
             </ul>
           </div>
         ` : ""}
       </div>
       <div class="series-confirm-footer">
         <button type="button" class="action-btn" id="btn-cancel-confirm-series">Cancel</button>
-        <button type="button" class="action-btn primary" id="btn-confirm-send-series">
+        <button type="button" class="action-btn primary" id="btn-confirm-send-series" ${blockers.length > 0 ? "disabled" : ""}>
           ✅ Confirm &amp; Send Series (${remainingItems.length})
         </button>
       </div>

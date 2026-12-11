@@ -449,3 +449,64 @@ test("SeriesWorkspace locks buttons and shows spinning hourglass during Test Sen
     store.setConfig(null);
   }
 });
+
+test("SeriesWorkspace renders missing Signed-off-by as red blocker and prevents series send", async () => {
+  toasts.length = 0;
+  appendedModal = null;
+
+  const detailWithBlocker = {
+    ...structuredClone(baseSeriesDetail),
+    warnings: [
+      {
+        seq_index: 1,
+        code: "missing_signed_off_by",
+        message: "Patch 1 is missing a Signed-off-by: trailer.",
+        blocking: true,
+      },
+      {
+        seq_index: 1,
+        code: "spaces_instead_of_tabs",
+        message: "Patch 1 has leading spaces instead of tabs.",
+        blocking: false,
+      },
+    ],
+  };
+
+  const origFetch = globalThis.fetch;
+  globalThis.fetch = async (url) => {
+    const u = String(url);
+    if (u.endsWith("/api/series/ser_send_001")) {
+      return { ok: true, json: async () => detailWithBlocker };
+    }
+    throw new Error(`Unexpected fetch: ${u}`);
+  };
+
+  try {
+    store.setFolders([
+      { id: 1, name: "INBOX", unread_count: 0, is_imap: true },
+      { id: 2, name: "Drafts", unread_count: 0, is_imap: false },
+    ]);
+    store.setSeriesList([detailWithBlocker]);
+    store.selectSeries("ser_send_001");
+
+    const container = createWorkspaceContainer();
+    const stateRef = { selectedSeqIndex: 1 };
+    await renderSeriesWorkspace(container, "ser_send_001", stateRef);
+
+    // Red blocker banner is rendered, non-blocking warning banner is separate, and send button is disabled
+    assert.equal(container.innerHTML.includes('class="series-blocker-banner"'), true);
+    assert.equal(container.innerHTML.includes("Patch 1 is missing a Signed-off-by: trailer."), true);
+    assert.equal(container.innerHTML.includes('class="series-warning-banner"'), true);
+    assert.equal(container.innerHTML.includes("Patch 1 has leading spaces instead of tabs."), true);
+    assert.equal(container.innerHTML.includes("has-blocker"), true);
+    assert.equal(isButtonDisabledInHtml(container.innerHTML, "btn-series-send"), true);
+
+    // Clicking disabled send button must not open confirmation modal
+    await container.querySelector("#btn-series-send").trigger("click");
+    assert.equal(appendedModal, null);
+  } finally {
+    globalThis.fetch = origFetch;
+    store.selectSeries(null);
+    store.setSeriesList([]);
+  }
+});
