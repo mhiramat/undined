@@ -256,7 +256,7 @@ export function openInternalEditor({
           <span class="composer-sep">·</span>
           <span class="composer-tab-indicator">Tab Size: 8</span>
           <span class="composer-sep">·</span>
-          <span class="composer-hint">Ctrl+Z: Undo · Ctrl+Y: Redo · Alt+A: Acked-by · Alt+R: Reviewed-by · Ctrl+K: Erase after cursor · Ctrl+Enter: Send</span>
+          <span class="composer-hint">Ctrl+Z: Undo · Ctrl+Y: Redo · Alt+A: Acked-by · Alt+R: Reviewed-by · Alt+S: Signed-off-by · Ctrl+K: Erase after cursor · Ctrl+Enter: Send</span>
         </div>
         <div class="composer-footer-right">
           <button type="button" class="composer-btn secondary" id="btn-comp-save-draft">
@@ -287,6 +287,7 @@ export function openInternalEditor({
   const closeBtn = modalEl.querySelector("#btn-comp-close");
   const insertAckedBtn = modalEl.querySelector("#btn-insert-acked");
   const insertReviewedBtn = modalEl.querySelector("#btn-insert-reviewed");
+  const insertSignedOffByBtn = modalEl.querySelector("#btn-insert-signed-off-by");
   const eraseAfterCursorBtn = modalEl.querySelector("#btn-erase-after-cursor");
   const insertSignatureBtn = modalEl.querySelector("#btn-insert-signature");
   const wrapToggleBtn = modalEl.querySelector("#btn-comp-wrap-toggle");
@@ -486,6 +487,7 @@ export function openInternalEditor({
     buttons: {
       ackedBtn: insertAckedBtn,
       reviewedBtn: insertReviewedBtn,
+      signedOffByBtn: insertSignedOffByBtn,
       eraseBtn: eraseAfterCursorBtn,
       signatureBtn: insertSignatureBtn,
       wrapToggleBtn,

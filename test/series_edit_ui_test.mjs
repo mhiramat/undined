@@ -478,9 +478,10 @@ test("SeriesWorkspace edit mode uses shared editor toolbar (no Acked/Reviewed), 
     await renderSeriesWorkspace(container, "ser_unify", stateRef);
     await container.querySelector("#btn-series-mode-edit").trigger("click");
 
-    // Shared toolbar without Acked-by/Reviewed-by, with Erase/Signature/Wrap:ON/Undo/Redo
+    // Shared toolbar without Acked-by/Reviewed-by, with Signed-off-by/Erase/Signature/Wrap:ON/Undo/Redo
     assert.equal(container.innerHTML.includes('id="btn-insert-acked"'), false);
     assert.equal(container.innerHTML.includes('id="btn-insert-reviewed"'), false);
+    assert.equal(container.innerHTML.includes('id="btn-series-insert-signed-off-by"'), true);
     assert.equal(container.innerHTML.includes('id="btn-series-erase-after-cursor"'), true);
     assert.equal(container.innerHTML.includes('id="btn-series-insert-signature"'), true);
     assert.equal(container.innerHTML.includes('id="btn-series-wrap-toggle"'), true);
@@ -489,8 +490,22 @@ test("SeriesWorkspace edit mode uses shared editor toolbar (no Acked/Reviewed), 
     assert.equal(container.innerHTML.includes('id="btn-series-redo"'), true);
     assert.equal(container.innerHTML.includes('id="series-cursor-pos"'), true);
 
-    // Auto-wrap triggers on prose input when Wrap is ON
+    // Clicking Signed-off-by button inserts Signed-off-by: trailer at cursor and supports Undo
+    store.setConfig({ from_name: "Kernel Developer", from_email: "dev@example.com" });
     const textarea = container.querySelector("#series-item-body-textarea");
+    const origBody = "Initial cover text";
+    textarea.value = origBody;
+    textarea.selectionStart = origBody.length;
+    textarea.selectionEnd = origBody.length;
+    await container.querySelector("#btn-series-insert-signed-off-by").trigger("click");
+    assert.ok(
+      textarea.value.includes("Signed-off-by: Kernel Developer <dev@example.com>"),
+      `Expected Signed-off-by tag in series editor, got: ${textarea.value}`
+    );
+    await container.querySelector("#btn-series-undo").trigger("click");
+    assert.equal(textarea.value, origBody);
+
+    // Auto-wrap triggers on prose input when Wrap is ON
     const overlongProse =
       "This cover letter prose exceeds seventy-five columns and should wrap neatly here";
     textarea.value = overlongProse;

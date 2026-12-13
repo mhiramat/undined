@@ -8,7 +8,7 @@
  * - Literal Tab insertion (tab-size: 8)
  * - Erase-after-cursor preserving signature (Ctrl+K)
  * - Insert/Replace configured signature ("-- \n<sig>\n")
- * - Optional Acked-by / Reviewed-by quick tags (Alt+A / Alt+R)
+ * - Optional Acked-by / Reviewed-by / Signed-off-by quick tags (Alt+A / Alt+R / Alt+S)
  * - Live cursor position indicator (Ln X, Col Y)
  * - In-Reply-To / References normalization helpers
  */
@@ -673,17 +673,19 @@ export function insertOrReplaceSignature(val, signature) {
 
 /**
  * Render the shared editor toolbar HTML.
- * Supports optional Acked-by/Reviewed-by tags and file attachment controls while
+ * Supports optional Acked-by/Reviewed-by tags, Signed-off-by tag, and file attachment controls while
  * keeping Erase, Signature, Auto-Wrap toggle, and Undo/Redo consistent across editors.
  */
 export function renderEditorToolbarHtml({
   ids = {},
   showTags = true,
+  showSignedOffBy = true,
   showAttach = false,
   autoWrapEnabled = true,
 } = {}) {
   const ackedId = ids.acked || "btn-insert-acked";
   const reviewedId = ids.reviewed || "btn-insert-reviewed";
+  const signedOffById = ids.signedOffBy || "btn-insert-signed-off-by";
   const eraseId = ids.erase || "btn-erase-after-cursor";
   const sigId = ids.signature || "btn-insert-signature";
   const wrapId = ids.wrapToggle || "btn-comp-wrap-toggle";
@@ -691,18 +693,24 @@ export function renderEditorToolbarHtml({
   const fileInputId = ids.fileInput || "comp-file-input";
   const undoId = ids.undo || "btn-comp-undo";
   const redoId = ids.redo || "btn-comp-redo";
+  const hasAnyTag = Boolean(showTags || showSignedOffBy);
 
   return `
       <div class="composer-toolbar">
+        <span class="composer-toolbar-label">${hasAnyTag ? "Insert Tag:" : "Edit:"}</span>
         ${showTags ? `
-        <span class="composer-toolbar-label">Insert Tag:</span>
         <button type="button" class="composer-tag-btn" id="${ackedId}" title="Insert Acked-by: tag at cursor (Alt+A)">
           🏷️ Acked-by
         </button>
         <button type="button" class="composer-tag-btn" id="${reviewedId}" title="Insert Reviewed-by: tag at cursor (Alt+R)">
           🏷️ Reviewed-by
         </button>
-        ` : `<span class="composer-toolbar-label">Edit:</span>`}
+        ` : ""}
+        ${showSignedOffBy ? `
+        <button type="button" class="composer-tag-btn" id="${signedOffById}" title="Insert Signed-off-by: tag at cursor (Alt+S)">
+          🏷️ Signed-off-by
+        </button>
+        ` : ""}
         <button type="button" class="composer-tag-btn" id="${eraseId}" title="Erase text lines after cursor, keeping signature (Ctrl+K)">
           ✂️ Erase after cursor
         </button>
@@ -760,6 +768,7 @@ export function attachPlainTextEditor({
   initialValue = null,
   autoWrapEnabled = true,
   enableTags = true,
+  enableSignedOffBy = true,
   onAutoWrapToggle = null,
   onCtrlEnter = null,
   onChange = null,
@@ -776,6 +785,7 @@ export function attachPlainTextEditor({
   const {
     ackedBtn = null,
     reviewedBtn = null,
+    signedOffByBtn = null,
     eraseBtn = null,
     signatureBtn = null,
     wrapToggleBtn = null,
@@ -851,7 +861,11 @@ export function attachPlainTextEditor({
   }
 
   function insertTag(tagType) {
-    if (!enableTags) return;
+    if (tagType === "Signed-off-by") {
+      if (!enableTags && !enableSignedOffBy) return;
+    } else if (!enableTags) {
+      return;
+    }
     const now = Date.now();
     if (now - lastTagInsertTime < 300) {
       return;
@@ -989,6 +1003,7 @@ export function attachPlainTextEditor({
   });
   ackedBtn?.addEventListener("click", () => insertTag("Acked-by"));
   reviewedBtn?.addEventListener("click", () => insertTag("Reviewed-by"));
+  signedOffByBtn?.addEventListener("click", () => insertTag("Signed-off-by"));
   eraseBtn?.addEventListener("click", eraseLinesAfterCursor);
   signatureBtn?.addEventListener("click", insertSignature);
   wrapToggleBtn?.addEventListener("click", () => {
@@ -1037,15 +1052,19 @@ export function attachPlainTextEditor({
         eraseLinesAfterCursor();
         return;
       }
-      if (enableTags && e.altKey && !e.ctrlKey && !e.metaKey) {
-        if (e.key === "a" || e.key === "A") {
+      if (e.altKey && !e.ctrlKey && !e.metaKey) {
+        if (enableTags && (e.key === "a" || e.key === "A")) {
           e.preventDefault();
           e.stopPropagation();
           insertTag("Acked-by");
-        } else if (e.key === "r" || e.key === "R") {
+        } else if (enableTags && (e.key === "r" || e.key === "R")) {
           e.preventDefault();
           e.stopPropagation();
           insertTag("Reviewed-by");
+        } else if ((enableTags || enableSignedOffBy) && (e.key === "s" || e.key === "S")) {
+          e.preventDefault();
+          e.stopPropagation();
+          insertTag("Signed-off-by");
         }
       }
     });

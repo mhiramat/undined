@@ -606,6 +606,7 @@ export async function renderSeriesWorkspace(container, seriesId, stateRef = {}) 
                   </div>
                   ${renderEditorToolbarHtml({
                     ids: {
+                      signedOffBy: "btn-series-insert-signed-off-by",
                       erase: "btn-series-erase-after-cursor",
                       signature: "btn-series-insert-signature",
                       wrapToggle: "btn-series-wrap-toggle",
@@ -613,6 +614,7 @@ export async function renderSeriesWorkspace(container, seriesId, stateRef = {}) 
                       redo: "btn-series-redo",
                     },
                     showTags: false,
+                    showSignedOffBy: true,
                     showAttach: false,
                     autoWrapEnabled: stateRef.autoWrapEnabled !== false,
                   })}
@@ -623,7 +625,7 @@ export async function renderSeriesWorkspace(container, seriesId, stateRef = {}) 
                       <span class="composer-sep">·</span>
                       <span class="composer-tab-indicator">Tab Size: 8</span>
                       <span class="composer-sep">·</span>
-                      <span class="series-editor-hint">Strict 8-bit UTF-8 · Diff hunks preserved · Ctrl+Z/Y: Undo/Redo · Ctrl+K: Erase · Ctrl+Enter: Save</span>
+                      <span class="series-editor-hint">Strict 8-bit UTF-8 · Diff hunks preserved · Alt+S: Signed-off-by · Ctrl+Z/Y: Undo/Redo · Ctrl+K: Erase · Ctrl+Enter: Save</span>
                     </div>
                     <button type="button" class="action-btn primary" id="btn-series-save-item">💾 Save Item</button>
                   </div>
@@ -805,6 +807,7 @@ export async function renderSeriesWorkspace(container, seriesId, stateRef = {}) 
         rootEl: editorForm,
         metaInputs: [itemSubjectInput, itemExtraToInput, itemExtraCcInput].filter(Boolean),
         buttons: {
+          signedOffByBtn: container.querySelector("#btn-series-insert-signed-off-by"),
           eraseBtn: container.querySelector("#btn-series-erase-after-cursor"),
           signatureBtn: container.querySelector("#btn-series-insert-signature"),
           wrapToggleBtn: seriesWrapBtn,
@@ -815,6 +818,7 @@ export async function renderSeriesWorkspace(container, seriesId, stateRef = {}) 
         initialValue: activeItem?.body || "",
         autoWrapEnabled: stateRef.autoWrapEnabled !== false,
         enableTags: false,
+        enableSignedOffBy: true,
         onAutoWrapToggle: (enabled) => {
           stateRef.autoWrapEnabled = enabled;
         },

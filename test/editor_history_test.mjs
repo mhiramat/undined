@@ -10,6 +10,8 @@ import {
   normalizeInReplyTo,
   syncReferencesWithInReplyTo,
 } from "../frontend/src/components/InternalEditor.js";
+import { renderEditorToolbarHtml, attachPlainTextEditor } from "../frontend/src/editorCore.js";
+import { store } from "../frontend/src/store.js";
 
 test("EditorHistory: initial state has no undo or redo", () => {
   const h = new EditorHistory("hello", 0, 0);
@@ -612,5 +614,89 @@ test("normalizeInReplyTo & syncReferencesWithInReplyTo: handle inspection, edit,
     syncReferencesWithInReplyTo("<root@kernel.org> <new@kernel.org>", "<old@kernel.org>", "<new@kernel.org>"),
     "<root@kernel.org> <new@kernel.org>"
   );
+});
+
+test("editorCore: Signed-off-by toolbar button and Alt+S shortcut work across editors", () => {
+  const fullToolbar = renderEditorToolbarHtml({ showTags: true, showSignedOffBy: true });
+  assert.equal(fullToolbar.includes('id="btn-insert-acked"'), true);
+  assert.equal(fullToolbar.includes('id="btn-insert-reviewed"'), true);
+  assert.equal(fullToolbar.includes('id="btn-insert-signed-off-by"'), true);
+  assert.equal(fullToolbar.includes("(Alt+S)"), true);
+
+  const seriesToolbar = renderEditorToolbarHtml({
+    ids: { signedOffBy: "btn-series-insert-signed-off-by" },
+    showTags: false,
+    showSignedOffBy: true,
+  });
+  assert.equal(seriesToolbar.includes('id="btn-insert-acked"'), false);
+  assert.equal(seriesToolbar.includes('id="btn-insert-reviewed"'), false);
+  assert.equal(seriesToolbar.includes('id="btn-series-insert-signed-off-by"'), true);
+
+  const rootListeners = new Map();
+  const textarea = {
+    value: "Patch summary.",
+    selectionStart: 14,
+    selectionEnd: 14,
+    focus() {},
+    setSelectionRange(s, e) {
+      this.selectionStart = s;
+      this.selectionEnd = e;
+    },
+    addEventListener() {},
+  };
+  const rootEl = {
+    addEventListener(type, fn) {
+      rootListeners.set(type, fn);
+    },
+  };
+
+  store.setConfig({ from_name: "Kernel Developer", from_email: "dev@example.com" });
+  try {
+    attachPlainTextEditor({
+      textarea,
+      rootEl,
+      enableTags: false,
+      enableSignedOffBy: true,
+    });
+
+    const keydown = rootListeners.get("keydown");
+    assert.equal(typeof keydown, "function");
+
+    // Alt+A must be ignored when enableTags is false
+    let prevented = false;
+    keydown({
+      altKey: true,
+      ctrlKey: false,
+      metaKey: false,
+      shiftKey: false,
+      repeat: false,
+      key: "a",
+      target: textarea,
+      preventDefault() { prevented = true; },
+      stopPropagation() {},
+    });
+    assert.equal(prevented, false);
+    assert.equal(textarea.value, "Patch summary.");
+
+    // Alt+S must insert Signed-off-by: when enableSignedOffBy is true
+    keydown({
+      altKey: true,
+      ctrlKey: false,
+      metaKey: false,
+      shiftKey: false,
+      repeat: false,
+      key: "s",
+      target: textarea,
+      preventDefault() { prevented = true; },
+      stopPropagation() {},
+    });
+    assert.equal(prevented, true);
+    assert.equal(
+      textarea.value,
+      "Patch summary.\nSigned-off-by: Kernel Developer <dev@example.com>\n"
+    );
+  } finally {
+    store.setConfig(null);
+  }
 });
 
