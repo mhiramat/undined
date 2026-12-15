@@ -77,6 +77,32 @@ class UndineDStore {
       setCachedTags(config.tags);
     }
     this.notify(EVENT_CONFIG_LOADED, config);
+    if (this.state.parsedFilter) {
+      this.recomputeMessages();
+      this.notify(EVENT_MESSAGES_UPDATED, this.state.messages);
+    }
+  }
+
+  getUserEmails() {
+    const cfg = this.state.config;
+    if (!cfg) return [];
+    const seen = new Set();
+    const out = [];
+    const add = (addr) => {
+      if (typeof addr !== "string") return;
+      const clean = addr.trim().toLowerCase();
+      if (clean && !seen.has(clean)) {
+        seen.add(clean);
+        out.push(clean);
+      }
+    };
+    if (Array.isArray(cfg.user_emails)) {
+      cfg.user_emails.forEach(add);
+    }
+    if (cfg.from_email) {
+      add(cfg.from_email);
+    }
+    return out;
   }
 
   getConfig() {
@@ -347,7 +373,8 @@ class UndineDStore {
     }
     let filtered = this.state.rawMessages;
     if (this.state.parsedFilter) {
-      filtered = filtered.filter((m) => matchMessageFilter(m, this.state.parsedFilter));
+      const userEmails = this.getUserEmails();
+      filtered = filtered.filter((m) => matchMessageFilter(m, this.state.parsedFilter, { userEmails }));
     }
 
     if (this.state.threaded) {

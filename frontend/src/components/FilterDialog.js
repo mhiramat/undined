@@ -1,6 +1,6 @@
 /**
  * FilterDialog: Modal dialog allowing users to filter messages in the summary pane
- * by subject, from (e.g. from:developer), date (e.g. before:2026/Sep, after:2026/Jan),
+ * by from, to, cc, recipient (to or cc), subject, date (e.g. before:2026/Sep, after:2026/Jan),
  * color tags (selectable dropdown with multiple boxes), or patch/unread status.
  */
 
@@ -35,6 +35,8 @@ export async function openFilterDialog() {
   const parsed = state.parsedFilter || (currentQuery ? parseFilterQuery(currentQuery) : null);
 
   const initialFrom = parsed?.from || "";
+  const initialTo = parsed?.to || "";
+  const initialCc = parsed?.cc || "";
   const initialSubject = parsed?.subject || "";
   const initialBefore = parsed?.beforeStr || "";
   const initialAfter = parsed?.afterStr || "";
@@ -43,6 +45,9 @@ export async function openFilterDialog() {
   let initialReadStatus = "all";
   if (parsed?.isRead === true) initialReadStatus = "read";
   else if (parsed?.isRead === false) initialReadStatus = "unread";
+  let preservedRecipientGroups = Array.isArray(parsed?.recipientGroups) ? parsed.recipientGroups : [];
+  let preservedTerms = Array.isArray(parsed?.terms) ? parsed.terms : [];
+  let preservedReadStatus = initialReadStatus;
 
   // Build tag items list HTML
   let tagItemsHtml = "";
@@ -92,13 +97,17 @@ export async function openFilterDialog() {
             class="filter-input query-main"
             id="filter-query-input"
             value="${escapeAttr(currentQuery)}"
-            placeholder="e.g. from:developer subject:kprobes tag:Red,Blue before:2026/Sep is:patch"
+            placeholder="e.g. from:developer to:me cc:linux-kernel recipient:me subject:kprobes is:patch"
             autocomplete="off"
             autofocus
           />
           <div class="filter-syntax-hint">
             <span>Syntax:</span>
-            <code>from:&lt;author&gt;</code>
+            <code>from:&lt;addr&gt;</code>
+            <code>to:&lt;addr&gt;</code>
+            <code>cc:&lt;addr&gt;</code>
+            <code>recipient:&lt;addr&gt;</code>
+            <code>me</code>/<code>self</code>
             <code>subject:&lt;text&gt;</code>
             <code>tag:&lt;color&gt;</code>
             <code>before:&lt;YYYY/Mon&gt;</code>
@@ -121,7 +130,7 @@ export async function openFilterDialog() {
               class="filter-input"
               id="field-filter-from"
               value="${escapeAttr(initialFrom)}"
-              placeholder="e.g. dev or developer"
+              placeholder="e.g. dev, alice or me"
             />
           </div>
 
@@ -133,6 +142,28 @@ export async function openFilterDialog() {
               id="field-filter-subject"
               value="${escapeAttr(initialSubject)}"
               placeholder="e.g. kprobes, ftrace, net"
+            />
+          </div>
+
+          <div class="filter-form-group">
+            <label class="filter-label" for="field-filter-to">To (Recipient / Email):</label>
+            <input
+              type="text"
+              class="filter-input"
+              id="field-filter-to"
+              value="${escapeAttr(initialTo)}"
+              placeholder="e.g. me or list@vger.kernel.org"
+            />
+          </div>
+
+          <div class="filter-form-group">
+            <label class="filter-label" for="field-filter-cc">Cc (Carbon Copy / Email):</label>
+            <input
+              type="text"
+              class="filter-input"
+              id="field-filter-cc"
+              value="${escapeAttr(initialCc)}"
+              placeholder="e.g. me or reviewer@example.com"
             />
           </div>
 
@@ -231,6 +262,8 @@ export async function openFilterDialog() {
 
   const queryInput = backdrop.querySelector("#filter-query-input");
   const fieldFrom = backdrop.querySelector("#field-filter-from");
+  const fieldTo = backdrop.querySelector("#field-filter-to");
+  const fieldCc = backdrop.querySelector("#field-filter-cc");
   const fieldSubject = backdrop.querySelector("#field-filter-subject");
   const fieldBefore = backdrop.querySelector("#field-filter-before");
   const fieldAfter = backdrop.querySelector("#field-filter-after");
@@ -302,14 +335,19 @@ export async function openFilterDialog() {
 
   // Keep query input in sync when typing in structured fields or selecting tags
   function syncStructuredToQuery() {
+    const readVal = fieldUnread.checked ? "unread" : (preservedReadStatus === "read" ? "read" : "");
     const query = buildFilterQuery({
       from: fieldFrom.value,
+      to: fieldTo.value,
+      cc: fieldCc.value,
+      recipient: preservedRecipientGroups,
       subject: fieldSubject.value,
       before: fieldBefore.value,
       after: fieldAfter.value,
       tags: getSelectedTags(),
       isPatch: fieldPatch.checked,
-      isRead: fieldUnread.checked ? "unread" : "",
+      isRead: readVal,
+      terms: preservedTerms,
     });
     queryInput.value = query;
   }
@@ -324,11 +362,17 @@ export async function openFilterDialog() {
     updateSelectionDisplay();
   }
 
-  [fieldFrom, fieldSubject, fieldBefore, fieldAfter].forEach((input) => {
+  [fieldFrom, fieldTo, fieldCc, fieldSubject, fieldBefore, fieldAfter].forEach((input) => {
     input.addEventListener("input", syncStructuredToQuery);
   });
-  [fieldPatch, fieldUnread].forEach((chk) => {
-    chk.addEventListener("change", syncStructuredToQuery);
+  fieldPatch.addEventListener("change", syncStructuredToQuery);
+  fieldUnread.addEventListener("change", () => {
+    if (fieldUnread.checked) {
+      preservedReadStatus = "unread";
+    } else if (preservedReadStatus === "unread") {
+      preservedReadStatus = "all";
+    }
+    syncStructuredToQuery();
   });
 
   // When editing query directly, update structured fields and tag checkboxes
@@ -336,19 +380,31 @@ export async function openFilterDialog() {
     const p = parseFilterQuery(queryInput.value);
     if (p) {
       fieldFrom.value = p.from || "";
+      fieldTo.value = p.to || "";
+      fieldCc.value = p.cc || "";
       fieldSubject.value = p.subject || "";
       fieldBefore.value = p.beforeStr || "";
       fieldAfter.value = p.afterStr || "";
       fieldPatch.checked = p.isPatch === true;
       fieldUnread.checked = p.isRead === false;
+      preservedRecipientGroups = Array.isArray(p.recipientGroups) ? p.recipientGroups : [];
+      preservedTerms = Array.isArray(p.terms) ? p.terms : [];
+      if (p.isRead === true) preservedReadStatus = "read";
+      else if (p.isRead === false) preservedReadStatus = "unread";
+      else preservedReadStatus = "all";
       syncQueryToTagCheckboxes(p.tags || []);
     } else {
       fieldFrom.value = "";
+      fieldTo.value = "";
+      fieldCc.value = "";
       fieldSubject.value = "";
       fieldBefore.value = "";
       fieldAfter.value = "";
       fieldPatch.checked = false;
       fieldUnread.checked = false;
+      preservedRecipientGroups = [];
+      preservedTerms = [];
+      preservedReadStatus = "all";
       syncQueryToTagCheckboxes([]);
     }
   });
