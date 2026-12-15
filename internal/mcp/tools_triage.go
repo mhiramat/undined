@@ -542,7 +542,7 @@ func (s *Server) toolListThreads(args map[string]interface{}) (interface{}, erro
 		}, nil
 	}
 
-	excludeSet := normalizeLowerSet(s.expandExcludeFrom(excludeRaw))
+	excludeSet := normalizeLowerSet(s.expandAddressTerms(excludeRaw))
 	hasTagSet := normalizeLowerSet(hasTagsRaw)
 	withoutTagSet := normalizeLowerSet(withoutTagsRaw)
 

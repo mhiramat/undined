@@ -58,6 +58,49 @@ func parseStrictStringArray(args map[string]interface{}, key string) ([]string, 
 	}
 }
 
+func parseStringOrStringArray(args map[string]interface{}, key string) ([]string, bool, error) {
+	raw, exists := args[key]
+	if !exists || raw == nil {
+		return nil, false, nil
+	}
+	switch v := raw.(type) {
+	case string:
+		trimmed := strings.TrimSpace(v)
+		if trimmed == "" {
+			return nil, false, nil
+		}
+		return []string{trimmed}, true, nil
+	case []interface{}:
+		out := make([]string, 0, len(v))
+		for i, item := range v {
+			str, ok := item.(string)
+			if !ok {
+				return nil, true, newInvalidParamsError("%s[%d] must be a string", key, i)
+			}
+			if trimmed := strings.TrimSpace(str); trimmed != "" {
+				out = append(out, trimmed)
+			}
+		}
+		if len(out) == 0 {
+			return nil, false, nil
+		}
+		return out, true, nil
+	case []string:
+		out := make([]string, 0, len(v))
+		for _, item := range v {
+			if trimmed := strings.TrimSpace(item); trimmed != "" {
+				out = append(out, trimmed)
+			}
+		}
+		if len(out) == 0 {
+			return nil, false, nil
+		}
+		return out, true, nil
+	default:
+		return nil, true, newInvalidParamsError("%s must be a string or an array of strings", key)
+	}
+}
+
 func formatStringListForLog(items []string) string {
 	if len(items) == 0 {
 		return "[]"
@@ -255,7 +298,7 @@ func tagsMatchFilters(tags []string, hasTagSet, withoutTagSet map[string]struct{
 	return true
 }
 
-func (s *Server) expandExcludeFrom(raw []string) []string {
+func (s *Server) expandAddressTerms(raw []string) []string {
 	if len(raw) == 0 {
 		return nil
 	}
@@ -274,8 +317,8 @@ func (s *Server) expandExcludeFrom(raw []string) []string {
 	}
 	for _, item := range raw {
 		trimmed := strings.TrimSpace(item)
-		if strings.EqualFold(trimmed, "self") {
-			for selfAddr := range s.selfAddressSet() {
+		if strings.EqualFold(trimmed, "self") || strings.EqualFold(trimmed, "me") {
+			for _, selfAddr := range s.messageService().SelfAddresses() {
 				add(selfAddr)
 			}
 			continue
@@ -283,6 +326,23 @@ func (s *Server) expandExcludeFrom(raw []string) []string {
 		add(trimmed)
 	}
 	return out
+}
+
+func matchesAddressTerms(haystacks, terms []string) bool {
+	hasTerm := false
+	for _, term := range terms {
+		lowerTerm := strings.ToLower(strings.TrimSpace(term))
+		if lowerTerm == "" {
+			continue
+		}
+		hasTerm = true
+		for _, h := range haystacks {
+			if strings.Contains(strings.ToLower(h), lowerTerm) {
+				return true
+			}
+		}
+	}
+	return !hasTerm
 }
 
 func (s *Server) buildWebURL(fragment string) string {

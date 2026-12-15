@@ -520,10 +520,42 @@ type MessageFilterOptions struct {
 	FolderID    *int64
 	Limit       int
 	Offset      int
+	From        []string
+	To          []string
+	Cc          []string
+	Recipient   []string
 	ExcludeFrom []string
 	HasTags     []string
 	WithoutTags []string
 	IsPatch     *bool
+}
+
+func appendAddressFilterClause(sb *strings.Builder, args []any, columns, terms []string) []any {
+	cleaned := make([]string, 0, len(terms))
+	for _, t := range terms {
+		if lower := strings.ToLower(strings.TrimSpace(t)); lower != "" {
+			cleaned = append(cleaned, lower)
+		}
+	}
+	if len(cleaned) == 0 || len(columns) == 0 {
+		return args
+	}
+	sb.WriteString("AND (")
+	clauseIdx := 0
+	for _, term := range cleaned {
+		for _, col := range columns {
+			if clauseIdx > 0 {
+				sb.WriteString(" OR ")
+			}
+			sb.WriteString("INSTR(LOWER(COALESCE(")
+			sb.WriteString(col)
+			sb.WriteString(", '')), ?) > 0")
+			args = append(args, term)
+			clauseIdx++
+		}
+	}
+	sb.WriteString(") ")
+	return args
 }
 
 func makePlaceholders(n int) string {
@@ -554,6 +586,10 @@ func (d *Database) ListMessagesFiltered(opts MessageFilterOptions) ([]*Message, 
 			sb.WriteString("AND m.is_patch = 0 ")
 		}
 	}
+	args = appendAddressFilterClause(&sb, args, []string{"m.from_name", "m.from_addr"}, opts.From)
+	args = appendAddressFilterClause(&sb, args, []string{"m.to_addr"}, opts.To)
+	args = appendAddressFilterClause(&sb, args, []string{"m.cc_addr"}, opts.Cc)
+	args = appendAddressFilterClause(&sb, args, []string{"m.to_addr", "m.cc_addr"}, opts.Recipient)
 	if len(opts.ExcludeFrom) > 0 {
 		sb.WriteString(fmt.Sprintf("AND LOWER(COALESCE(m.from_addr, '')) NOT IN (%s) ", makePlaceholders(len(opts.ExcludeFrom))))
 		for _, addr := range opts.ExcludeFrom {
@@ -602,10 +638,14 @@ func (d *Database) ListMessagesFiltered(opts MessageFilterOptions) ([]*Message, 
 	return messages, rows.Err()
 }
 
-// SearchOptions specifies optional folder, tag, and message DB ID filters for SearchWithOptions.
+// SearchOptions specifies optional folder, address, tag, and message DB ID filters for SearchWithOptions.
 type SearchOptions struct {
 	Limit              int
 	FolderName         string
+	From               []string
+	To                 []string
+	Cc                 []string
+	Recipient          []string
 	HasTags            []string
 	WithoutTags        []string
 	RestrictMessageIDs bool
@@ -650,6 +690,8 @@ func (d *Database) SearchWithOptions(query string, opts SearchOptions) ([]*Searc
 			m.subject,
 			COALESCE(m.from_name, ''),
 			m.from_addr,
+			COALESCE(m.to_addr, ''),
+			COALESCE(m.cc_addr, ''),
 			m.date,
 			m.is_patch,
 			m.is_read,
@@ -668,6 +710,10 @@ func (d *Database) SearchWithOptions(query string, opts SearchOptions) ([]*Searc
 			sb.WriteString("AND f.name = ? ")
 			args = append(args, strings.TrimSpace(opts.FolderName))
 		}
+		args = appendAddressFilterClause(&sb, args, []string{"m.from_name", "m.from_addr"}, opts.From)
+		args = appendAddressFilterClause(&sb, args, []string{"m.to_addr"}, opts.To)
+		args = appendAddressFilterClause(&sb, args, []string{"m.cc_addr"}, opts.Cc)
+		args = appendAddressFilterClause(&sb, args, []string{"m.to_addr", "m.cc_addr"}, opts.Recipient)
 		if useSQLAllowedIDs {
 			sb.WriteString(fmt.Sprintf("AND m.id IN (%s) ", makePlaceholders(len(sortedAllowedIDs))))
 			for _, id := range sortedAllowedIDs {
@@ -718,6 +764,8 @@ func (d *Database) SearchWithOptions(query string, opts SearchOptions) ([]*Searc
 			&r.Subject,
 			&r.FromName,
 			&r.FromAddr,
+			&r.ToAddr,
+			&r.CcAddr,
 			&r.Date,
 			&isPatch,
 			&isRead,

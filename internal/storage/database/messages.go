@@ -72,6 +72,8 @@ type SearchResult struct {
 	Subject          string       `json:"subject"`
 	FromName         string       `json:"from_name"`
 	FromAddr         string       `json:"from_addr"`
+	ToAddr           string       `json:"to_addr"`
+	CcAddr           string       `json:"cc_addr"`
 	Date             string       `json:"date"`
 	IsPatch          bool         `json:"is_patch"`
 	IsRead           bool         `json:"is_read"`

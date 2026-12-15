@@ -26,7 +26,7 @@ func (s *Server) getToolsList() []map[string]interface{} {
 		},
 		{
 			"name":        "list_recent_emails",
-			"description": "List recent emails optionally filtered by folder name (including virtual folder 'Replies to Me'), sender exclusions, tags, or patch status.",
+			"description": "List recent emails optionally filtered by folder name (including virtual folder 'Replies to Me'), sender/recipient addresses (from, to, cc, recipient), sender exclusions, tags, or patch status.",
 			"inputSchema": map[string]interface{}{
 				"type":  "object",
 				"title": "list_recent_emailsArguments",
@@ -46,6 +46,30 @@ func (s *Server) getToolsList() []map[string]interface{} {
 						"title":   "Offset",
 						"type":    "integer",
 						"default": 0,
+					},
+					"from": map[string]interface{}{
+						"title":       "From",
+						"anyOf":       []map[string]interface{}{{"type": "string"}, {"type": "array", "items": map[string]interface{}{"type": "string"}}, {"type": "null"}},
+						"default":     nil,
+						"description": "Filter by sender name or email substring (OR across array items). Special values 'self'/'me' expand to configured user emails.",
+					},
+					"to": map[string]interface{}{
+						"title":       "To",
+						"anyOf":       []map[string]interface{}{{"type": "string"}, {"type": "array", "items": map[string]interface{}{"type": "string"}}, {"type": "null"}},
+						"default":     nil,
+						"description": "Filter by To header substring (OR across array items). Special values 'self'/'me' expand to configured user emails.",
+					},
+					"cc": map[string]interface{}{
+						"title":       "Cc",
+						"anyOf":       []map[string]interface{}{{"type": "string"}, {"type": "array", "items": map[string]interface{}{"type": "string"}}, {"type": "null"}},
+						"default":     nil,
+						"description": "Filter by Cc header substring (OR across array items). Special values 'self'/'me' expand to configured user emails.",
+					},
+					"recipient": map[string]interface{}{
+						"title":       "Recipient",
+						"anyOf":       []map[string]interface{}{{"type": "string"}, {"type": "array", "items": map[string]interface{}{"type": "string"}}, {"type": "null"}},
+						"default":     nil,
+						"description": "Filter by To or Cc header substring (OR across array items). Special values 'self'/'me' expand to configured user emails.",
 					},
 					"exclude_from": map[string]interface{}{
 						"title":       "Exclude From",
@@ -90,7 +114,7 @@ func (s *Server) getToolsList() []map[string]interface{} {
 		},
 		{
 			"name":        "search_emails",
-			"description": "Full-text search indexed kernel emails using SQLite FTS5 with matched snippets and optional folder/tag filters.",
+			"description": "Full-text search indexed kernel emails using SQLite FTS5 with matched snippets and optional folder, address (from/to/cc/recipient), and tag filters.",
 			"inputSchema": map[string]interface{}{
 				"type":  "object",
 				"title": "search_emailsArguments",
@@ -98,6 +122,30 @@ func (s *Server) getToolsList() []map[string]interface{} {
 					"query":  map[string]interface{}{"title": "Query", "type": "string"},
 					"limit":  map[string]interface{}{"title": "Limit", "type": "integer", "default": 20},
 					"folder": map[string]interface{}{"title": "Folder", "anyOf": []map[string]interface{}{{"type": "string"}, {"type": "null"}}, "default": nil, "description": "Optional folder name (including virtual folder 'Replies to Me')."},
+					"from": map[string]interface{}{
+						"title":       "From",
+						"anyOf":       []map[string]interface{}{{"type": "string"}, {"type": "array", "items": map[string]interface{}{"type": "string"}}, {"type": "null"}},
+						"default":     nil,
+						"description": "Filter by sender name or email substring (OR across array items). Special values 'self'/'me' expand to configured user emails.",
+					},
+					"to": map[string]interface{}{
+						"title":       "To",
+						"anyOf":       []map[string]interface{}{{"type": "string"}, {"type": "array", "items": map[string]interface{}{"type": "string"}}, {"type": "null"}},
+						"default":     nil,
+						"description": "Filter by To header substring (OR across array items). Special values 'self'/'me' expand to configured user emails.",
+					},
+					"cc": map[string]interface{}{
+						"title":       "Cc",
+						"anyOf":       []map[string]interface{}{{"type": "string"}, {"type": "array", "items": map[string]interface{}{"type": "string"}}, {"type": "null"}},
+						"default":     nil,
+						"description": "Filter by Cc header substring (OR across array items). Special values 'self'/'me' expand to configured user emails.",
+					},
+					"recipient": map[string]interface{}{
+						"title":       "Recipient",
+						"anyOf":       []map[string]interface{}{{"type": "string"}, {"type": "array", "items": map[string]interface{}{"type": "string"}}, {"type": "null"}},
+						"default":     nil,
+						"description": "Filter by To or Cc header substring (OR across array items). Special values 'self'/'me' expand to configured user emails.",
+					},
 					"has_tags": map[string]interface{}{
 						"title":   "Has Tags",
 						"type":    "array",

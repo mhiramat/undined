@@ -117,6 +117,42 @@ func formatThreadContextEntry(
 	return entry
 }
 
+type parsedAddressFilters struct {
+	from          []string
+	to            []string
+	cc            []string
+	recipient     []string
+	unsatisfiable bool
+}
+
+func (s *Server) parseAddressFilterArgs(args map[string]interface{}) (parsedAddressFilters, error) {
+	var out parsedAddressFilters
+	fields := []struct {
+		key  string
+		dest *[]string
+	}{
+		{key: "from", dest: &out.from},
+		{key: "to", dest: &out.to},
+		{key: "cc", dest: &out.cc},
+		{key: "recipient", dest: &out.recipient},
+	}
+	for _, f := range fields {
+		raw, specified, err := parseStringOrStringArray(args, f.key)
+		if err != nil {
+			return out, err
+		}
+		if !specified {
+			continue
+		}
+		expanded := s.expandAddressTerms(raw)
+		if len(expanded) == 0 {
+			out.unsatisfiable = true
+		}
+		*f.dest = expanded
+	}
+	return out, nil
+}
+
 func (s *Server) toolListRecentEmails(args map[string]interface{}) (interface{}, error) {
 	t0 := time.Now()
 	folderStr := getStringPtr(args, "folder")
@@ -129,6 +165,10 @@ func (s *Server) toolListRecentEmails(args map[string]interface{}) (interface{},
 		return nil, newInvalidParamsError("offset must be non-negative")
 	}
 
+	addrFilters, err := s.parseAddressFilterArgs(args)
+	if err != nil {
+		return nil, err
+	}
 	excludeRaw, _, err := parseStrictStringArray(args, "exclude_from")
 	if err != nil {
 		return nil, err
@@ -150,13 +190,13 @@ func (s *Server) toolListRecentEmails(args map[string]interface{}) (interface{},
 	isVirtualReplies := folderName != "" && constants.IsRepliesToMeFolder(folderName)
 
 	results := make([]map[string]interface{}, 0)
-	if isVirtualReplies {
+	if !addrFilters.unsatisfiable && isVirtualReplies {
 		if s.DB != nil {
 			res, compErr := s.messageService().ComputeRepliesToMe()
 			if compErr != nil {
 				return nil, fmt.Errorf("failed to compute %s: %w", constants.FolderRepliesToMe, compErr)
 			}
-			excludeSet := normalizeLowerSet(s.expandExcludeFrom(excludeRaw))
+			excludeSet := normalizeLowerSet(s.expandAddressTerms(excludeRaw))
 			hasTagSet := normalizeLowerSet(hasTags)
 			withoutTagSet := normalizeLowerSet(withoutTags)
 
@@ -166,6 +206,18 @@ func (s *Server) toolListRecentEmails(args map[string]interface{}) (interface{},
 					if _, excluded := excludeSet[strings.ToLower(strings.TrimSpace(m.FromAddr))]; excluded {
 						continue
 					}
+				}
+				if !matchesAddressTerms([]string{m.FromName, m.FromAddr}, addrFilters.from) {
+					continue
+				}
+				if !matchesAddressTerms([]string{m.ToAddr}, addrFilters.to) {
+					continue
+				}
+				if !matchesAddressTerms([]string{m.CcAddr}, addrFilters.cc) {
+					continue
+				}
+				if !matchesAddressTerms([]string{m.ToAddr, m.CcAddr}, addrFilters.recipient) {
+					continue
 				}
 				if isPatchPtr != nil && m.IsPatch != *isPatchPtr {
 					continue
@@ -197,6 +249,8 @@ func (s *Server) toolListRecentEmails(args map[string]interface{}) (interface{},
 						"subject":     m.Subject,
 						"from_addr":   m.FromAddr,
 						"from_name":   m.FromName,
+						"to_addr":     m.ToAddr,
+						"cc_addr":     m.CcAddr,
 						"date":        m.Date,
 						"is_patch":    m.IsPatch,
 						"is_read":     m.IsRead,
@@ -207,7 +261,7 @@ func (s *Server) toolListRecentEmails(args map[string]interface{}) (interface{},
 				}
 			}
 		}
-	} else {
+	} else if !addrFilters.unsatisfiable {
 		var folderID *int64
 		folderMissing := false
 		if folderName != "" && s.DB != nil {
@@ -224,7 +278,11 @@ func (s *Server) toolListRecentEmails(args map[string]interface{}) (interface{},
 				FolderID:    folderID,
 				Limit:       limit,
 				Offset:      offset,
-				ExcludeFrom: s.expandExcludeFrom(excludeRaw),
+				From:        addrFilters.from,
+				To:          addrFilters.to,
+				Cc:          addrFilters.cc,
+				Recipient:   addrFilters.recipient,
+				ExcludeFrom: s.expandAddressTerms(excludeRaw),
 				HasTags:     hasTags,
 				WithoutTags: withoutTags,
 				IsPatch:     isPatchPtr,
@@ -239,6 +297,8 @@ func (s *Server) toolListRecentEmails(args map[string]interface{}) (interface{},
 					"subject":    m.Subject,
 					"from_addr":  m.FromAddr,
 					"from_name":  m.FromName,
+					"to_addr":    m.ToAddr,
+					"cc_addr":    m.CcAddr,
 					"date":       m.Date,
 					"is_patch":   m.IsPatch,
 					"is_read":    m.IsRead,
@@ -272,6 +332,10 @@ func (s *Server) toolSearchEmails(args map[string]interface{}) (interface{}, err
 	if folderPtr != nil {
 		folderName = strings.TrimSpace(*folderPtr)
 	}
+	addrFilters, err := s.parseAddressFilterArgs(args)
+	if err != nil {
+		return nil, err
+	}
 	hasTags, _, err := parseStrictStringArray(args, "has_tags")
 	if err != nil {
 		return nil, err
@@ -282,9 +346,13 @@ func (s *Server) toolSearchEmails(args map[string]interface{}) (interface{}, err
 	}
 
 	results := make([]map[string]interface{}, 0)
-	if s.DB != nil && query != "" {
+	if s.DB != nil && query != "" && !addrFilters.unsatisfiable {
 		searchOpts := database.SearchOptions{
 			Limit:       limit,
+			From:        addrFilters.from,
+			To:          addrFilters.to,
+			Cc:          addrFilters.cc,
+			Recipient:   addrFilters.recipient,
 			HasTags:     hasTags,
 			WithoutTags: withoutTags,
 		}
@@ -311,6 +379,8 @@ func (s *Server) toolSearchEmails(args map[string]interface{}) (interface{}, err
 				"subject":           r.Subject,
 				"from_name":         r.FromName,
 				"from_addr":         r.FromAddr,
+				"to_addr":           r.ToAddr,
+				"cc_addr":           r.CcAddr,
 				"date":              r.Date,
 				"is_patch":          r.IsPatch,
 				"is_read":           r.IsRead,

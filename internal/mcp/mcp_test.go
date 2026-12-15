@@ -1291,3 +1291,209 @@ func TestAttachmentBlockingHardeningCustomConfigDBDirCaseAndSymlink(t *testing.T
 		t.Errorf("readRegularAttachmentFile(regular) = (%q, %v), want (hello, nil)", string(data), err)
 	}
 }
+
+func TestMCPMailAddressFilters(t *testing.T) {
+	server, db, _, cfg, _, _ := setupTestMCPEnv(t)
+	defer db.Close()
+	cfg.SMTP.FromEmail = "dev@kernel.org"
+	cfg.Patchwork.Email = "dev-alias@example.com"
+
+	inbox, err := db.GetOrCreateFolder("INBOX", true)
+	if err != nil {
+		t.Fatalf("GetOrCreateFolder(INBOX) failed: %v", err)
+	}
+
+	insert := func(msgID, subject, fromName, fromAddr, toAddr, ccAddr, inReplyTo, body string, ts int64) int64 {
+		t.Helper()
+		id, iErr := db.UpsertMessage(database.MessageRecord{
+			MessageID:      msgID,
+			FolderID:       inbox.ID,
+			FilePath:       "mock/" + msgID,
+			Subject:        subject,
+			FromName:       fromName,
+			FromAddr:       fromAddr,
+			ToAddr:         toAddr,
+			CcAddr:         ccAddr,
+			Date:           "Tue, 15 Dec 2026 10:00:00 +0000",
+			EpochTimestamp: ts,
+			InReplyTo:      inReplyTo,
+			BodyPlain:      body,
+		})
+		if iErr != nil {
+			t.Fatalf("UpsertMessage(%s) failed: %v", msgID, iErr)
+		}
+		return id
+	}
+
+	idSelfSent := insert(
+		"addr-1@kernel.org",
+		"[PATCH] ftrace: self authored",
+		"Kernel Developer",
+		"dev@kernel.org",
+		"linux-trace-kernel@vger.kernel.org",
+		"reviewer@example.com",
+		"",
+		"ftrace probe body alpha",
+		1797328800,
+	)
+	idToSelf := insert(
+		"addr-2@kernel.org",
+		"Re: [PATCH] ftrace: self authored",
+		"Alice Reviewer",
+		"alice@example.com",
+		"Kernel Developer <dev@kernel.org>, linux-trace-kernel@vger.kernel.org",
+		"bob_reviewer@example.com",
+		"addr-1@kernel.org",
+		"ftrace probe reply beta",
+		1797328900,
+	)
+	idCcAlias := insert(
+		"addr-3@kernel.org",
+		"Re: [PATCH] ftrace: self authored",
+		"Bob Reviewer",
+		"bob_reviewer@example.com",
+		"alice@example.com",
+		"dev-alias@example.com, stable@vger.kernel.org",
+		"addr-1@kernel.org",
+		"ftrace probe reply gamma",
+		1797329000,
+	)
+
+	extractIDs := func(t *testing.T, res interface{}) []int64 {
+		t.Helper()
+		items, ok := res.([]map[string]interface{})
+		if !ok {
+			t.Fatalf("result type = %T, want []map[string]interface{}", res)
+		}
+		ids := make([]int64, 0, len(items))
+		for _, item := range items {
+			idVal, ok := item["id"].(int64)
+			if !ok {
+				t.Fatalf("item[id] type = %T, want int64", item["id"])
+			}
+			ids = append(ids, idVal)
+		}
+		return ids
+	}
+
+	// 1. list_recent_emails returns to_addr and cc_addr and filters by to / cc / recipient / from
+	resToSelf, err := server.toolListRecentEmails(map[string]interface{}{
+		"folder": "INBOX",
+		"to":     "self",
+	})
+	if err != nil {
+		t.Fatalf("list_recent_emails(to=self) failed: %v", err)
+	}
+	if got := extractIDs(t, resToSelf); !reflect.DeepEqual(got, []int64{idToSelf}) {
+		t.Fatalf("list_recent_emails(to=self) ids = %v, want [%d]", got, idToSelf)
+	}
+	itemsToSelf := resToSelf.([]map[string]interface{})
+	if itemsToSelf[0]["to_addr"] != "Kernel Developer <dev@kernel.org>, linux-trace-kernel@vger.kernel.org" ||
+		itemsToSelf[0]["cc_addr"] != "bob_reviewer@example.com" {
+		t.Errorf("list_recent_emails returned to_addr=%q cc_addr=%q, want populated addresses",
+			itemsToSelf[0]["to_addr"], itemsToSelf[0]["cc_addr"])
+	}
+
+	// 2. Underscore in cc is matched literally (not SQL LIKE wildcard)
+	resCcUnderscore, err := server.toolListRecentEmails(map[string]interface{}{
+		"folder": "INBOX",
+		"cc":     "bob_reviewer",
+	})
+	if err != nil {
+		t.Fatalf("list_recent_emails(cc=bob_reviewer) failed: %v", err)
+	}
+	if got := extractIDs(t, resCcUnderscore); !reflect.DeepEqual(got, []int64{idToSelf}) {
+		t.Errorf("list_recent_emails(cc=bob_reviewer) ids = %v, want [%d]", got, idToSelf)
+	}
+	resCcWildcard, err := server.toolListRecentEmails(map[string]interface{}{
+		"folder": "INBOX",
+		"cc":     "dev_alias",
+	})
+	if err != nil {
+		t.Fatalf("list_recent_emails(cc=dev_alias) failed: %v", err)
+	}
+	if got := extractIDs(t, resCcWildcard); len(got) != 0 {
+		t.Errorf("list_recent_emails(cc=dev_alias) ids = %v, want empty (underscore must not match hyphen)", got)
+	}
+
+	// 3. recipient=me matches both To (dev@kernel.org) and Cc (dev-alias@example.com)
+	resRecipientMe, err := server.toolListRecentEmails(map[string]interface{}{
+		"folder":    "INBOX",
+		"recipient": "me",
+	})
+	if err != nil {
+		t.Fatalf("list_recent_emails(recipient=me) failed: %v", err)
+	}
+	if got := extractIDs(t, resRecipientMe); !reflect.DeepEqual(got, []int64{idCcAlias, idToSelf}) {
+		t.Errorf("list_recent_emails(recipient=me) ids = %v, want [%d %d]", got, idCcAlias, idToSelf)
+	}
+
+	// 4. from as array OR-matches across items
+	resFromArr, err := server.toolListRecentEmails(map[string]interface{}{
+		"folder": "INBOX",
+		"from":   []interface{}{"alice@example.com", "self"},
+	})
+	if err != nil {
+		t.Fatalf("list_recent_emails(from array) failed: %v", err)
+	}
+	if got := extractIDs(t, resFromArr); !reflect.DeepEqual(got, []int64{idToSelf, idSelfSent}) {
+		t.Errorf("list_recent_emails(from array) ids = %v, want [%d %d]", got, idToSelf, idSelfSent)
+	}
+
+	// 5. Replies to Me virtual folder applies cc filter cleanly
+	resRepliesCc, err := server.toolListRecentEmails(map[string]interface{}{
+		"folder": constants.FolderRepliesToMe,
+		"cc":     "stable@vger.kernel.org",
+	})
+	if err != nil {
+		t.Fatalf("list_recent_emails(Replies to Me, cc) failed: %v", err)
+	}
+	if got := extractIDs(t, resRepliesCc); !reflect.DeepEqual(got, []int64{idCcAlias}) {
+		t.Errorf("list_recent_emails(Replies to Me, cc) ids = %v, want [%d]", got, idCcAlias)
+	}
+
+	// 6. search_emails applies to/cc/recipient filters and includes to_addr/cc_addr
+	resSearchCc, err := server.toolSearchEmails(map[string]interface{}{
+		"query":  "ftrace",
+		"folder": "INBOX",
+		"cc":     "self",
+	})
+	if err != nil {
+		t.Fatalf("search_emails(cc=self) failed: %v", err)
+	}
+	if got := extractIDs(t, resSearchCc); !reflect.DeepEqual(got, []int64{idCcAlias}) {
+		t.Fatalf("search_emails(cc=self) ids = %v, want [%d]", got, idCcAlias)
+	}
+	searchItems := resSearchCc.([]map[string]interface{})
+	if searchItems[0]["to_addr"] != "alice@example.com" ||
+		searchItems[0]["cc_addr"] != "dev-alias@example.com, stable@vger.kernel.org" {
+		t.Errorf("search_emails returned to_addr=%q cc_addr=%q, want populated addresses",
+			searchItems[0]["to_addr"], searchItems[0]["cc_addr"])
+	}
+
+	// 7. Invalid type returns *InvalidParamsError
+	if _, err := server.toolSearchEmails(map[string]interface{}{
+		"query": "ftrace",
+		"to":    12345,
+	}); err == nil {
+		t.Errorf("search_emails(to=12345) err = nil, want *InvalidParamsError")
+	} else if _, ok := err.(*InvalidParamsError); !ok {
+		t.Errorf("search_emails(to=12345) err = %T (%v), want *InvalidParamsError", err, err)
+	}
+
+	// 8. Unsatisfiable self filter (no configured user emails) returns empty slice
+	cfg.SMTP.FromEmail = ""
+	cfg.Patchwork.Email = ""
+	cfg.IMAP.Username = ""
+	cfg.Gmail.Enabled = false
+	resNoSelf, err := server.toolListRecentEmails(map[string]interface{}{
+		"folder": "INBOX",
+		"to":     "self",
+	})
+	if err != nil {
+		t.Fatalf("list_recent_emails(to=self, unconfigured) failed: %v", err)
+	}
+	if got := extractIDs(t, resNoSelf); len(got) != 0 {
+		t.Errorf("list_recent_emails(to=self, unconfigured) ids = %v, want empty", got)
+	}
+}
