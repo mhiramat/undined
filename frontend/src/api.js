@@ -305,6 +305,19 @@ export async function searchMessages(query) {
   return res.json();
 }
 
+export async function locateMessages(query) {
+  const q = String(query || "").trim();
+  if (!q) {
+    return { query: "", normalized_query: "", kind: "", matches: [] };
+  }
+  const res = await fetch(`${BASE_URL}/api/messages/locate?q=${encodeURIComponent(q)}`);
+  if (!res.ok) {
+    const errText = await res.text().catch(() => "");
+    throw new Error(errText || `Locate query failed (${res.status})`);
+  }
+  return res.json();
+}
+
 export async function previewQuote(messageId, notes = [], generalComment = "") {
   const res = await fetch(`${BASE_URL}/api/composer/preview-quote`, {
     method: "POST",

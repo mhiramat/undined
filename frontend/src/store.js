@@ -14,6 +14,7 @@ import {
   EVENT_GMAIL_AUTH_UPDATED,
   EVENT_MESSAGES_UPDATED,
   EVENT_MESSAGE_DETAIL_LOADED,
+  EVENT_MESSAGE_FOCUSED,
   EVENT_MESSAGE_READ_UPDATED,
   EVENT_MESSAGE_REPLIED_UPDATED,
   EVENT_MESSAGE_SELECTED,
@@ -38,6 +39,7 @@ class UndineDStore {
       messages: [],
       selectedMessageId: null,
       selectedMessageIndex: -1,
+      pendingFocusMessageId: null,
       isMultiSelectMode: false,
       selectedMessageIds: new Set(),
       lastToggledMessageIndex: -1,
@@ -402,22 +404,48 @@ class UndineDStore {
         const rawIdx = this.state.rawMessages.findIndex(
           (m) => m.id === target || String(m.id) === String(target) || (target && m.message_id && cleanMsgId(m.message_id) === cleanMsgId(target))
         );
-        if (rawIdx >= 0 && this.state.collapsedThreadIds.size > 0) {
+        if (rawIdx >= 0) {
           const targetMsg = this.state.rawMessages[rawIdx];
-          const msgMap = new Map();
-          for (const m of this.state.rawMessages) {
-            const mid = cleanMsgId(m.message_id) || `id-${m.id}`;
-            msgMap.set(mid, m);
+          let needsRebuild = false;
+
+          // If an active filter hides the jump target, clear the filter so it becomes visible.
+          if (this.state.pendingFocusMessageId != null && this.state.parsedFilter) {
+            const userEmails = this.getUserEmails();
+            if (!matchMessageFilter(targetMsg, this.state.parsedFilter, { userEmails })) {
+              this.state.filterQuery = "";
+              this.state.parsedFilter = null;
+              filtered = this.state.rawMessages;
+              this._filterAutoCleared = true;
+              needsRebuild = true;
+            }
           }
-          const rootMsg = findRootMessage(targetMsg, msgMap);
-          if (rootMsg) {
-            this.uncollapseThread(rootMsg);
+
+          if (this.state.collapsedThreadIds.size > 0) {
+            const msgMap = new Map();
+            for (const m of this.state.rawMessages) {
+              const mid = cleanMsgId(m.message_id) || `id-${m.id}`;
+              msgMap.set(mid, m);
+            }
+            const rootMsg = findRootMessage(targetMsg, msgMap);
+            if (rootMsg) {
+              this.uncollapseThread(rootMsg);
+              needsRebuild = true;
+            }
+          }
+
+          if (needsRebuild) {
             if (this.state.threaded) {
               this.state.messages = threadMessages(
                 filtered,
                 this.state.sortKey,
                 this.state.sortOrder,
                 this.state.collapsedThreadIds
+              );
+            } else {
+              this.state.messages = flatSortMessages(
+                filtered,
+                this.state.sortKey,
+                this.state.sortOrder
               );
             }
             idx = this.state.messages.findIndex(
@@ -637,6 +665,8 @@ class UndineDStore {
 
   setMessages(messages) {
     const prevSelectedId = this.state.selectedMessageId;
+    const pendingFocus = this.state.pendingFocusMessageId;
+    this._filterAutoCleared = false;
     if (this.state.summaryError !== null) {
       this.state.summaryError = null;
       this.notify(EVENT_SUMMARY_ERROR_UPDATED, null);
@@ -644,13 +674,133 @@ class UndineDStore {
     this.state.rawMessages = messages || [];
     this.syncSelectedFolderUnreadCount();
     this.recomputeMessages();
+    const filterWasAutoCleared = Boolean(this._filterAutoCleared);
+    this._filterAutoCleared = false;
+    if (filterWasAutoCleared) {
+      this.notify(EVENT_FILTER_UPDATED, "");
+    }
+    let selectedMsg = null;
     if (!this.state.selectedSeriesId && this.state.messages.length > 0 && this.state.selectedMessageIndex >= 0) {
-      const current = this.state.messages[this.state.selectedMessageIndex];
-      if (current.id !== prevSelectedId || !this.state.activeMessageDetail) {
-        this.notify(EVENT_MESSAGE_SELECTED, current);
+      selectedMsg = this.state.messages[this.state.selectedMessageIndex];
+      if (selectedMsg.id !== prevSelectedId || !this.state.activeMessageDetail) {
+        this.notify(EVENT_MESSAGE_SELECTED, selectedMsg);
       }
     }
     this.notify(EVENT_MESSAGES_UPDATED, this.state.messages);
+    if (pendingFocus != null) {
+      this.state.pendingFocusMessageId = null;
+      if (
+        selectedMsg &&
+        (selectedMsg.id === pendingFocus ||
+          String(selectedMsg.id) === String(pendingFocus) ||
+          (selectedMsg.message_id && cleanMsgId(selectedMsg.message_id) === cleanMsgId(pendingFocus)))
+      ) {
+        this.notify(EVENT_MESSAGE_FOCUSED, {
+          id: selectedMsg.id,
+          message: selectedMsg,
+          clearedFilter: filterWasAutoCleared,
+        });
+      }
+    }
+  }
+
+  /**
+   * Focus a specific message in the summary list by numeric DB ID, Message-ID, or message object.
+   * Uncollapses parent threads and auto-clears an active filter if the target would otherwise be hidden.
+   * When folderId differs from the currently open folder, switches folders and focuses upon load.
+   */
+  focusMessage(target, { folderId = null, autoClearFilter = true } = {}) {
+    if (target == null) {
+      return { status: "not_found", clearedFilter: false, message: null };
+    }
+    const targetObj = typeof target === "object" ? target : null;
+    const targetId = targetObj ? (targetObj.id ?? targetObj.message_id) : target;
+    const targetMsgId = targetObj?.message_id ? cleanMsgId(targetObj.message_id) : cleanMsgId(String(target));
+    const matchesTarget = (m) => {
+      if (!m) return false;
+      if (targetId != null && (m.id === targetId || String(m.id) === String(targetId))) {
+        return true;
+      }
+      if (targetMsgId && m.message_id && cleanMsgId(m.message_id) === targetMsgId) {
+        return true;
+      }
+      return false;
+    };
+
+    const resolvedFolderId = folderId != null ? folderId : (targetObj?.folder_id ?? null);
+    const inCurrentFolder = resolvedFolderId == null || resolvedFolderId === this.state.selectedFolderId;
+
+    if (inCurrentFolder) {
+      const rawMsg = (this.state.rawMessages || []).find(matchesTarget);
+      if (!rawMsg) {
+        return { status: "not_found", clearedFilter: false, message: null };
+      }
+
+      let clearedFilter = false;
+      let needsRecompute = false;
+
+      if (autoClearFilter && this.state.parsedFilter) {
+        const userEmails = this.getUserEmails();
+        if (!matchMessageFilter(rawMsg, this.state.parsedFilter, { userEmails })) {
+          this.state.filterQuery = "";
+          this.state.parsedFilter = null;
+          clearedFilter = true;
+          needsRecompute = true;
+        }
+      }
+
+      let idx = this.state.messages.findIndex(matchesTarget);
+      if (idx < 0 && this.state.collapsedThreadIds.size > 0) {
+        const msgMap = new Map();
+        for (const m of this.state.rawMessages) {
+          const mid = cleanMsgId(m.message_id) || `id-${m.id}`;
+          msgMap.set(mid, m);
+        }
+        const rootMsg = findRootMessage(rawMsg, msgMap);
+        if (rootMsg) {
+          this.uncollapseThread(rootMsg);
+          needsRecompute = true;
+        }
+      }
+
+      if (needsRecompute) {
+        this.recomputeMessages();
+        if (clearedFilter) {
+          this.notify(EVENT_FILTER_UPDATED, "");
+        }
+        this.notify(EVENT_MESSAGES_UPDATED, this.state.messages);
+        idx = this.state.messages.findIndex(matchesTarget);
+      }
+
+      if (idx < 0) {
+        return { status: "not_found", clearedFilter, message: null };
+      }
+
+      const focusedMsg = this.state.messages[idx];
+      this.selectMessageIndex(idx);
+      this.notify(EVENT_MESSAGE_FOCUSED, {
+        id: focusedMsg.id,
+        message: focusedMsg,
+        clearedFilter,
+      });
+      return { status: "focused", clearedFilter, message: focusedMsg };
+    }
+
+    // Switching to another folder: clear active filter immediately if it would hide targetObj.
+    let clearedFilter = false;
+    if (autoClearFilter && this.state.parsedFilter && targetObj) {
+      const userEmails = this.getUserEmails();
+      if (!matchMessageFilter(targetObj, this.state.parsedFilter, { userEmails })) {
+        this.state.filterQuery = "";
+        this.state.parsedFilter = null;
+        clearedFilter = true;
+        this.notify(EVENT_FILTER_UPDATED, "");
+      }
+    }
+
+    this.state.pendingFocusMessageId = targetId;
+    this.selectFolder(resolvedFolderId, targetId);
+    return { status: "switching_folder", clearedFilter, message: targetObj };
   }
 
   toggleSort(column) {

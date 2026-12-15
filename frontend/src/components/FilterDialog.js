@@ -27,6 +27,7 @@ function escapeAttr(str) {
 }
 
 export async function openFilterDialog() {
+  document.querySelector(".goto-modal-backdrop #btn-close-goto-dialog")?.click();
   closeFilterDialog();
 
   const tags = await getTags();

@@ -9,6 +9,7 @@ import { renderSummaryPane } from "./components/SummaryPane.js";
 import { renderViewerPane, triggerReply, triggerForward, triggerEdit, triggerNewMessage, triggerOpenReviewed, triggerOpenAiReview, isDraftFolder, isDraftMessage, isAiReviewMessage } from "./components/ViewerPane.js";
 import { initPaneResizer } from "./components/PaneResizer.js";
 import { openFilterDialog } from "./components/FilterDialog.js";
+import { openGoToMessageDialog } from "./components/GoToMessageDialog.js";
 import { openInternalEditor } from "./components/InternalEditor.js";
 import { store } from "./store.js";
 import { NotificationChannel } from "./events.js";
@@ -181,6 +182,9 @@ async function init() {
     } else if (e.key === "/" || e.key === "f" || ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "f")) {
       e.preventDefault();
       openFilterDialog();
+    } else if ((e.key === "g" && !e.ctrlKey && !e.metaKey && !e.altKey) || ((e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey && e.key.toLowerCase() === "g")) {
+      e.preventDefault();
+      openGoToMessageDialog();
     } else if (e.key >= "0" && e.key <= "9" && !e.ctrlKey && !e.metaKey && !e.altKey) {
       e.preventDefault();
       const { isMultiSelectMode, selectedMessageIds, activeMessageDetail } = store.getState();

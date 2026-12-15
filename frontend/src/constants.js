@@ -37,6 +37,7 @@ export const EVENT_FOLDER_SYNC_PROGRESS = "folder_sync_progress";
 
 export const EVENT_MESSAGES_UPDATED = "messages_updated";
 export const EVENT_MESSAGE_SELECTED = "message_selected";
+export const EVENT_MESSAGE_FOCUSED = "message_focused";
 export const EVENT_MESSAGE_READ_UPDATED = "message_read_updated";
 export const EVENT_MESSAGE_REPLIED_UPDATED = "message_replied_updated";
 export const EVENT_MESSAGE_TAG_UPDATED = "message_tag_updated";

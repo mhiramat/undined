@@ -8,12 +8,14 @@ import { cancelFolderSync, deleteMessagesBatch, fetchFolders, fetchMessages, mar
 import { getTags, getMessageTags, sortTagEntries } from "../tags.js";
 import { sanitizeCssSlug, sanitizeHexColor } from "../linkify.js";
 import { openFilterDialog } from "./FilterDialog.js";
+import { openGoToMessageDialog } from "./GoToMessageDialog.js";
 import { isDraftFolder, triggerNewMessage } from "./ViewerPane.js";
 import {
   EVENT_MESSAGES_UPDATED,
   EVENT_FOLDER_SELECTED,
   EVENT_FILTER_UPDATED,
   EVENT_MESSAGE_SELECTED,
+  EVENT_MESSAGE_FOCUSED,
   EVENT_MESSAGE_READ_UPDATED,
   EVENT_MESSAGE_REPLIED_UPDATED,
   EVENT_MESSAGE_TAG_UPDATED,
@@ -429,7 +431,11 @@ export function renderSummaryPane(container) {
                     <span>${isMultiSelectMode ? "Exit selection mode" : "Select messages (Ctrl+Click)"}</span>
                   </button>
                   <div class="summary-dropdown-divider"></div>
-                  <div class="summary-dropdown-section">Filter</div>
+                  <div class="summary-dropdown-section">Filter &amp; Jump</div>
+                  <button type="button" class="summary-dropdown-item" id="menu-open-goto">
+                    <span class="dropdown-icon">🎯</span>
+                    <span>Go to message (ID / Msg-ID)...</span>
+                  </button>
                   <button type="button" class="summary-dropdown-item" id="menu-open-filter">
                     <span class="dropdown-icon">🔍</span>
                     <span>Filter messages...</span>
@@ -709,6 +715,12 @@ export function renderSummaryPane(container) {
         store.collapseAllThreads();
       });
 
+      tableContainer.querySelector("#menu-open-goto")?.addEventListener("click", (e) => {
+        e.stopPropagation();
+        dropdownMenu.style.display = "none";
+        openGoToMessageDialog();
+      });
+
       tableContainer.querySelector("#menu-open-filter")?.addEventListener("click", (e) => {
         e.stopPropagation();
         dropdownMenu.style.display = "none";
@@ -960,6 +972,25 @@ export function renderSummaryPane(container) {
     }
   }
 
+  function focusRowWithHighlight(messageId) {
+    if (messageId == null) return;
+    const tbody = tableContainer.querySelector(".summary-tbody");
+    if (!tbody) return;
+    const row = tbody.querySelector(`.summary-row[data-id="${messageId}"]`);
+    if (!row) return;
+    row.classList.add("active");
+    if (typeof row.scrollIntoView === "function") {
+      row.scrollIntoView({ block: "center" });
+    }
+    row.classList.remove("summary-row-focus-pulse");
+    // Trigger reflow when running in a browser so repeated jumps replay the highlight pulse.
+    void row.offsetWidth;
+    row.classList.add("summary-row-focus-pulse");
+    setTimeout(() => {
+      row.classList.remove("summary-row-focus-pulse");
+    }, 1500);
+  }
+
   store.subscribe((event, payload) => {
     if (
       event === EVENT_MESSAGES_UPDATED ||
@@ -981,6 +1012,9 @@ export function renderSummaryPane(container) {
       renderTable();
     } else if (event === EVENT_MESSAGE_SELECTED) {
       updateSelection(payload?.id, true);
+    } else if (event === EVENT_MESSAGE_FOCUSED) {
+      updateSelection(payload?.id, false);
+      focusRowWithHighlight(payload?.id);
     } else if (event === EVENT_MESSAGE_READ_UPDATED) {
       updateRowReadState(payload?.id, Boolean(payload?.is_read));
     } else if (event === EVENT_MESSAGE_REPLIED_UPDATED) {
