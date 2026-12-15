@@ -32,7 +32,9 @@
     "onCommand:undine.generateReplyDraft",
     "onCommand:undine.importB4",
     "onCommand:undine.applyPatch",
-    "onCommand:undine.importPatchStg"
+    "onCommand:undine.importPatchStg",
+    "onCommand:undine.goToMessage",
+    "onCommand:undine.filterMessages"
   ],
   "contributes": {
     "viewsContainers": {
@@ -137,6 +139,18 @@
         "title": "Search Messages (FTS5)",
         "category": "Undine",
         "icon": "$(search)"
+      },
+      {
+        "command": "undine.filterMessages",
+        "title": "Filter Messages",
+        "category": "Undine",
+        "icon": "$(filter)"
+      },
+      {
+        "command": "undine.goToMessage",
+        "title": "Go to Message (ID / Message-ID)",
+        "category": "Undine",
+        "icon": "$(go-to-file)"
       },
       {
         "command": "undine.nextMessage",
@@ -381,6 +395,16 @@
         },
         {
           "command": "undine.searchMessages",
+          "when": "view == undine.threadsView",
+          "group": "navigation"
+        },
+        {
+          "command": "undine.filterMessages",
+          "when": "view == undine.threadsView",
+          "group": "navigation"
+        },
+        {
+          "command": "undine.goToMessage",
           "when": "view == undine.threadsView",
           "group": "navigation"
         }

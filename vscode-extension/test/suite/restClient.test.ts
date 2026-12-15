@@ -92,6 +92,44 @@ describe("UndineRestClient", () => {
         return;
       }
 
+      if (req.url?.startsWith("/api/messages/locate") && req.method === "GET") {
+        res.statusCode = 200;
+        res.end(
+          JSON.stringify({
+            query: "#101",
+            normalized_query: "101",
+            kind: "id",
+            matches: [
+              {
+                id: 101,
+                folder_id: 1,
+                folder_name: "INBOX",
+                message_id: "test@kernel.org",
+                subject: "[PATCH] test patch",
+                from_name: "Kernel Developer",
+                from_addr: "dev@kernel.org",
+                date: "2026-10-18",
+                is_patch: true,
+                is_read: false,
+                is_replied: false,
+              },
+            ],
+          })
+        );
+        return;
+      }
+
+      if (req.url === "/api/config" && req.method === "GET") {
+        res.statusCode = 200;
+        res.end(
+          JSON.stringify({
+            from_email: "dev@kernel.org",
+            user_emails: ["dev@kernel.org", "dev-alias@example.com"],
+          })
+        );
+        return;
+      }
+
       if (req.url?.startsWith("/api/messages/101/comments") && req.method === "POST") {
         let body = "";
         req.on("data", (chunk) => (body += chunk));
@@ -215,5 +253,17 @@ describe("UndineRestClient", () => {
       "https://remote.example:8443"
     );
     assert.throws(() => validateServerUrl("http://remote.example:8080", true), /plaintext HTTP/);
+  });
+
+  it("should locate messages via /api/messages/locate and fetch config user_emails", async () => {
+    const client = new UndineRestClient(serverUrl, tokenManager);
+    const locateRes = await client.locateMessages("#101");
+    assert.strictEqual(locateRes.kind, "id");
+    assert.strictEqual(locateRes.matches.length, 1);
+    assert.strictEqual(locateRes.matches[0].id, 101);
+    assert.strictEqual(locateRes.matches[0].folder_name, "INBOX");
+
+    const cfg = await client.getConfig();
+    assert.deepStrictEqual(cfg.user_emails, ["dev@kernel.org", "dev-alias@example.com"]);
   });
 });

@@ -6,6 +6,7 @@
 import * as vscode from "vscode";
 import { UndineRestClient } from "../client/restClient";
 import { Folder, MessageSummary, TagDefinition } from "../client/types";
+import { matchMessageFilter, ParsedMessageFilter, parseFilterQuery } from "../filter";
 
 export const DEFAULT_TAGS: Record<string, TagDefinition> = {
   "$cl_1": { tag: "Red", color: "#CC0000" },
@@ -199,6 +200,7 @@ export function resolveMessageTag(
 
 export class MessageTreeItem extends vscode.TreeItem {
   public children: MessageTreeItem[] = [];
+  public parent?: MessageTreeItem;
   public readonly resolvedTag: ResolvedMessageTag | null;
 
   constructor(
@@ -338,8 +340,13 @@ export class ThreadsTreeProvider implements vscode.TreeDataProvider<MessageTreeI
   private currentFolder: Folder | null = null;
   private rootItems: MessageTreeItem[] = [];
   private flatList: MessageSummary[] = [];
+  private visibleFlatList: MessageSummary[] = [];
+  private allItemsById: Map<number, MessageTreeItem> = new Map();
   private selectedMessageId: number | null = null;
   private searchResults: MessageSummary[] | null = null;
+  private filterQuery = "";
+  private parsedFilter: ParsedMessageFilter | null = null;
+  private userEmails: string[] = [];
   private cachedTags: Record<string, TagDefinition> | null = null;
 
   constructor(private readonly client: UndineRestClient) {}
@@ -401,9 +408,95 @@ export class ThreadsTreeProvider implements vscode.TreeDataProvider<MessageTreeI
     this.refresh();
   }
 
+  public getCurrentFolder(): Folder | null {
+    return this.currentFolder;
+  }
+
+  public setUserEmails(emails: string[]): void {
+    this.userEmails = Array.isArray(emails) ? [...emails] : [];
+    if (this.parsedFilter) {
+      this.rebuildVisibleTree();
+      this.refresh();
+    }
+  }
+
+  public getFilterQuery(): string {
+    return this.filterQuery;
+  }
+
+  public setFilter(query: string): void {
+    const q = (query || "").trim();
+    this.filterQuery = q;
+    this.parsedFilter = q ? parseFilterQuery(q) : null;
+    this.searchResults = null;
+    this.rebuildVisibleTree();
+    this.refresh();
+  }
+
+  public clearFilter(): void {
+    if (!this.filterQuery && !this.parsedFilter) return;
+    this.filterQuery = "";
+    this.parsedFilter = null;
+    this.rebuildVisibleTree();
+    this.refresh();
+  }
+
+  public isMessageHiddenByFilter(msg: MessageSummary): boolean {
+    if (!this.parsedFilter) return false;
+    return !matchMessageFilter(msg, this.parsedFilter, { userEmails: this.userEmails });
+  }
+
+  public getVisibleCounts(): { visible: number; total: number } {
+    const source = this.searchResults !== null ? this.searchResults : this.flatList;
+    return {
+      visible: this.visibleFlatList.length,
+      total: source.length,
+    };
+  }
+
+  public async loadFolderMessages(folder: Folder): Promise<MessageTreeItem[]> {
+    this.currentFolder = folder;
+    this.searchResults = null;
+    await this.ensureTagsLoaded();
+    const messages = await this.client.getMessages(folder.id);
+    this.flatList = messages;
+    this.rebuildVisibleTree();
+    this.refresh();
+    return this.rootItems;
+  }
+
   public setSearchResults(results: MessageSummary[] | null): void {
     this.searchResults = results;
+    this.rebuildVisibleTree();
     this.refresh();
+  }
+
+  public findTreeItemById(id: number): MessageTreeItem | undefined {
+    return this.allItemsById.get(id);
+  }
+
+  public findTreeItemByMsgId(msgId: string): MessageTreeItem | undefined {
+    const clean = this.cleanMsgId(msgId);
+    if (!clean) return undefined;
+    for (const item of this.allItemsById.values()) {
+      if (this.cleanMsgId(item.message.message_id) === clean) {
+        return item;
+      }
+    }
+    return undefined;
+  }
+
+  public getParent(element: MessageTreeItem): MessageTreeItem | undefined {
+    return element.parent;
+  }
+
+  private rebuildVisibleTree(): void {
+    const source = this.searchResults !== null ? this.searchResults : this.flatList;
+    const filtered = this.parsedFilter
+      ? source.filter((m) => matchMessageFilter(m, this.parsedFilter, { userEmails: this.userEmails }))
+      : source;
+    this.visibleFlatList = filtered;
+    this.rootItems = this.buildThreadHierarchy(filtered);
   }
 
   public findMessageById(id: number): MessageSummary | undefined {
@@ -440,17 +533,22 @@ export class ThreadsTreeProvider implements vscode.TreeDataProvider<MessageTreeI
     await this.ensureTagsLoaded();
 
     if (this.searchResults !== null) {
-      return this.buildThreadHierarchy(this.searchResults);
+      this.rebuildVisibleTree();
+      return this.rootItems;
     }
 
     if (!this.currentFolder) {
+      this.flatList = [];
+      this.visibleFlatList = [];
+      this.allItemsById.clear();
+      this.rootItems = [];
       return [];
     }
 
     try {
       const messages = await this.client.getMessages(this.currentFolder.id);
       this.flatList = messages;
-      this.rootItems = this.buildThreadHierarchy(messages);
+      this.rebuildVisibleTree();
       return this.rootItems;
     } catch (err: any) {
       vscode.window.showErrorMessage(`Failed to load messages: ${err.message}`);
@@ -467,11 +565,13 @@ export class ThreadsTreeProvider implements vscode.TreeDataProvider<MessageTreeI
     const items: MessageTreeItem[] = [];
     const taggedUris: vscode.Uri[] = [];
     const tags = this.getTagsMap();
+    this.allItemsById.clear();
 
     // Pre-create distinct items
     for (const msg of messages) {
       const item = new MessageTreeItem(msg, false, tags);
       items.push(item);
+      this.allItemsById.set(msg.id, item);
       if (item.resourceUri) {
         taggedUris.push(item.resourceUri);
       }
@@ -486,9 +586,11 @@ export class ThreadsTreeProvider implements vscode.TreeDataProvider<MessageTreeI
       const parentId = this.findParentId(item.message);
       if (parentId && itemMap.has(parentId)) {
         const parent = itemMap.get(parentId)!;
+        item.parent = parent;
         parent.children.push(item);
         parent.collapsibleState = vscode.TreeItemCollapsibleState.Expanded;
       } else {
+        item.parent = undefined;
         roots.push(item);
       }
     }
@@ -518,23 +620,25 @@ export class ThreadsTreeProvider implements vscode.TreeDataProvider<MessageTreeI
   }
 
   public getNextMessage(): MessageSummary | null {
-    if (this.flatList.length === 0) return null;
-    if (this.selectedMessageId === null) return this.flatList[0];
+    const list = this.visibleFlatList.length > 0 || this.parsedFilter ? this.visibleFlatList : this.flatList;
+    if (list.length === 0) return null;
+    if (this.selectedMessageId === null) return list[0];
 
-    const idx = this.flatList.findIndex((m) => m.id === this.selectedMessageId);
-    if (idx >= 0 && idx + 1 < this.flatList.length) {
-      return this.flatList[idx + 1];
+    const idx = list.findIndex((m) => m.id === this.selectedMessageId);
+    if (idx >= 0 && idx + 1 < list.length) {
+      return list[idx + 1];
     }
     return null;
   }
 
   public getPrevMessage(): MessageSummary | null {
-    if (this.flatList.length === 0) return null;
-    if (this.selectedMessageId === null) return this.flatList[0];
+    const list = this.visibleFlatList.length > 0 || this.parsedFilter ? this.visibleFlatList : this.flatList;
+    if (list.length === 0) return null;
+    if (this.selectedMessageId === null) return list[0];
 
-    const idx = this.flatList.findIndex((m) => m.id === this.selectedMessageId);
+    const idx = list.findIndex((m) => m.id === this.selectedMessageId);
     if (idx > 0) {
-      return this.flatList[idx - 1];
+      return list[idx - 1];
     }
     return null;
   }

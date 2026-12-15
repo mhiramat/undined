@@ -19,6 +19,8 @@ import {
   PatchworkPatch,
   KnownAddress,
   RawHeaderResponse,
+  LocateMessagesResponse,
+  UndineConfigSnapshot,
 } from "./types";
 
 const LOOPBACK_HOSTS = new Set(["127.0.0.1", "localhost", "::1", "[::1]"]);
@@ -264,10 +266,18 @@ export class UndineRestClient {
     );
   }
 
-  // --- Search ---
+  // --- Search & Locate ---
 
   public async search(query: string): Promise<MessageSummary[]> {
     return this.request<MessageSummary[]>(`/api/search?q=${encodeURIComponent(query)}`);
+  }
+
+  public async locateMessages(query: string): Promise<LocateMessagesResponse> {
+    const q = (query || "").trim();
+    if (!q) {
+      return { query: "", normalized_query: "", kind: "", matches: [] };
+    }
+    return this.request<LocateMessagesResponse>(`/api/messages/locate?q=${encodeURIComponent(q)}`);
   }
 
   // --- b4 & Patch Application ---
@@ -374,8 +384,8 @@ export class UndineRestClient {
 
   // --- System Configuration & Tags ---
 
-  public async getConfig(): Promise<any> {
-    return this.request<any>("/api/config");
+  public async getConfig(): Promise<UndineConfigSnapshot> {
+    return this.request<UndineConfigSnapshot>("/api/config");
   }
 
   public async getTags(): Promise<any> {

@@ -5,7 +5,7 @@
 import * as vscode from "vscode";
 import { TokenManager } from "./client/tokenManager";
 import { UndineRestClient } from "./client/restClient";
-import { Folder, MessageDetail } from "./client/types";
+import { Folder, MessageDetail, MessageSummary } from "./client/types";
 import { FoldersTreeProvider } from "./views/foldersProvider";
 import { ThreadsTreeProvider } from "./views/threadsProvider";
 import { MessageHeaderViewProvider } from "./views/messageHeaderView";
@@ -44,9 +44,38 @@ export function activate(context: vscode.ExtensionContext) {
   const threadsProvider = new ThreadsTreeProvider(client);
   const headerProvider = new MessageHeaderViewProvider(context.extensionUri, client);
 
+  const threadsTreeView = vscode.window.createTreeView("undine.threadsView", {
+    treeDataProvider: threadsProvider,
+  });
+
+  const updateThreadsViewDescription = () => {
+    const fq = threadsProvider.getFilterQuery();
+    if (fq) {
+      const { visible, total } = threadsProvider.getVisibleCounts();
+      threadsTreeView.description = `Filter: ${fq} (${visible}/${total})`;
+    } else {
+      threadsTreeView.description = undefined;
+    }
+  };
+
+  const ensureUserEmailsLoaded = async () => {
+    try {
+      const cfg = await client.getConfig();
+      const emails = Array.isArray(cfg.user_emails) && cfg.user_emails.length > 0
+        ? cfg.user_emails
+        : cfg.from_email
+        ? [cfg.from_email]
+        : [];
+      threadsProvider.setUserEmails(emails);
+    } catch {
+      // Best-effort config load; me/self filter will still work once server is reachable
+    }
+  };
+  void ensureUserEmailsLoaded();
+
   context.subscriptions.push(
     vscode.window.registerTreeDataProvider("undine.foldersView", foldersProvider),
-    vscode.window.registerTreeDataProvider("undine.threadsView", threadsProvider),
+    threadsTreeView,
     vscode.window.registerFileDecorationProvider(threadsProvider.decorationProvider),
     vscode.window.registerWebviewViewProvider(MessageHeaderViewProvider.viewType, headerProvider)
   );
@@ -252,9 +281,137 @@ export function activate(context: vscode.ExtensionContext) {
       try {
         const results = await client.search(query.trim());
         threadsProvider.setSearchResults(results);
+        updateThreadsViewDescription();
         vscode.window.showInformationMessage(`Found ${results.length} message(s) matching "${query}".`);
       } catch (err: any) {
         vscode.window.showErrorMessage(`Search failed: ${err.message}`);
+      }
+    }),
+
+    vscode.commands.registerCommand("undine.filterMessages", async () => {
+      await ensureUserEmailsLoaded();
+      const current = threadsProvider.getFilterQuery();
+      const query = await vscode.window.showInputBox({
+        prompt: "Filter current folder (from:, to:, cc:, recipient:, subject:, before:, after:, tag:, is:patch, is:unread, me/self; empty to clear):",
+        placeHolder: "e.g. from:dev to:me cc:linux-kernel recipient:me is:patch",
+        value: current,
+      });
+
+      if (query === undefined) {
+        return;
+      }
+
+      const trimmed = query.trim();
+      if (!trimmed) {
+        threadsProvider.clearFilter();
+        updateThreadsViewDescription();
+        vscode.window.showInformationMessage("Cleared message filter.");
+        return;
+      }
+
+      threadsProvider.setFilter(trimmed);
+      updateThreadsViewDescription();
+      const { visible, total } = threadsProvider.getVisibleCounts();
+      vscode.window.showInformationMessage(`Filter "${trimmed}": showing ${visible} of ${total} message(s).`);
+    }),
+
+    vscode.commands.registerCommand("undine.goToMessage", async () => {
+      const rawQuery = await vscode.window.showInputBox({
+        prompt: "Go to message by internal ID (1234 / #1234 / id:1234), RFC Message-ID, or Lore URL:",
+        placeHolder: "e.g. #1234, <20260401.abc@kernel.org>, or https://lore.kernel.org/r/...",
+      });
+
+      if (!rawQuery || !rawQuery.trim()) {
+        return;
+      }
+
+      try {
+        const res = await client.locateMessages(rawQuery.trim());
+        const matches = Array.isArray(res?.matches) ? res.matches : [];
+        if (matches.length === 0) {
+          vscode.window.showWarningMessage(`No message found matching "${rawQuery.trim()}".`);
+          return;
+        }
+
+        const currentFolder = threadsProvider.getCurrentFolder();
+        let target: MessageSummary | undefined = currentFolder
+          ? matches.find(
+              (m) =>
+                m.folder_id === currentFolder.id ||
+                Boolean(threadsProvider.findMessageById(m.id))
+            )
+          : undefined;
+
+        if (!target) {
+          if (matches.length === 1) {
+            target = matches[0];
+          } else {
+            const picks: Array<vscode.QuickPickItem & { match: MessageSummary }> = matches.map((m) => ({
+              label: `$(folder) ${m.folder_name || `Folder #${m.folder_id}`}  #${m.id}`,
+              description: m.subject || "(No subject)",
+              detail: `${m.from_name || m.from_addr || "Unknown"} · ${m.date || ""}`,
+              match: m,
+            }));
+            const picked = await vscode.window.showQuickPick(picks, {
+              placeHolder: `Found in ${matches.length} folders — choose a folder to jump to`,
+            });
+            if (!picked) {
+              return;
+            }
+            target = picked.match;
+          }
+        }
+
+        let clearedFilter = false;
+        if (threadsProvider.isMessageHiddenByFilter(target)) {
+          threadsProvider.clearFilter();
+          clearedFilter = true;
+          updateThreadsViewDescription();
+        }
+
+        const targetFolderId = target.folder_id;
+        if (targetFolderId != null && (!currentFolder || currentFolder.id !== targetFolderId)) {
+          let folder: Folder | undefined = foldersProvider.getFolderById(targetFolderId);
+          if (!folder) {
+            try {
+              const allFolders = await client.getFolders();
+              folder = allFolders.find((f) => f.id === targetFolderId);
+            } catch {
+              // Fallback to synthetic Folder descriptor from locate response
+            }
+          }
+          if (!folder) {
+            folder = { id: targetFolderId, name: target.folder_name || `Folder #${targetFolderId}` };
+          }
+          foldersProvider.setSelectedFolder(folder);
+          await threadsProvider.loadFolderMessages(folder);
+          updateThreadsViewDescription();
+        } else if (!threadsProvider.findTreeItemById(target.id) && currentFolder) {
+          await threadsProvider.loadFolderMessages(currentFolder);
+          updateThreadsViewDescription();
+        }
+
+        const treeItem =
+          threadsProvider.findTreeItemById(target.id) ||
+          (target.message_id ? threadsProvider.findTreeItemByMsgId(target.message_id) : undefined);
+        if (treeItem && typeof threadsTreeView.reveal === "function") {
+          try {
+            await threadsTreeView.reveal(treeItem, { select: true, focus: true, expand: true });
+          } catch {
+            // Best-effort reveal; selectMessage still opens the message header & diff
+          }
+        }
+
+        await vscode.commands.executeCommand("undine.selectMessage", target);
+
+        const folderLabel = target.folder_name || currentFolder?.name || "";
+        if (clearedFilter) {
+          vscode.window.showInformationMessage(
+            `Cleared active filter and focused #${target.id}${folderLabel ? ` in ${folderLabel}` : ""}.`
+          );
+        }
+      } catch (err: any) {
+        vscode.window.showErrorMessage(`Go to message failed: ${err.message}`);
       }
     }),
 

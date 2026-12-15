@@ -278,4 +278,59 @@ describe("ThreadsTreeProvider", () => {
       );
     }
   });
+
+  it("should filter messages with to/cc/recipient/me and track parent links for reveal", () => {
+    const tm = new TokenManager();
+    const client = new UndineRestClient("http://127.0.0.1:8080", tm);
+    const provider = new ThreadsTreeProvider(client);
+
+    const enriched: MessageSummary[] = [
+      {
+        ...sampleMessages[0],
+        to_addr: "linux-trace-kernel@vger.kernel.org",
+        cc_addr: "reviewer@kernel.org",
+      },
+      {
+        ...sampleMessages[1],
+        to_addr: "dev@example.com",
+        cc_addr: "stable@vger.kernel.org",
+      },
+      {
+        ...sampleMessages[3],
+        to_addr: "dev@example.com",
+        cc_addr: "linux-kernel@vger.kernel.org",
+      },
+    ];
+
+    (provider as any).flatList = enriched;
+    provider.setUserEmails(["dev@example.com"]);
+
+    // Verify parent tracking for treeView.reveal()
+    const roots = provider.buildThreadHierarchy(enriched);
+    assert.strictEqual(roots.length, 1);
+    const childItem = provider.findTreeItemById(2);
+    assert.ok(childItem, "child item #2 should be indexed");
+    assert.strictEqual(provider.getParent(childItem!)?.message.id, 1);
+    assert.strictEqual(provider.getParent(roots[0]), undefined);
+
+    // Apply recipient:me filter
+    provider.setFilter("recipient:me");
+    assert.strictEqual(provider.getVisibleCounts().visible, 2);
+    assert.strictEqual(provider.getVisibleCounts().total, 3);
+    assert.strictEqual(provider.isMessageHiddenByFilter(enriched[0]), true);
+    assert.strictEqual(provider.isMessageHiddenByFilter(enriched[1]), false);
+
+    // Clear filter restores all 3 messages
+    provider.clearFilter();
+    assert.strictEqual(provider.getVisibleCounts().visible, 3);
+    assert.strictEqual(provider.isMessageHiddenByFilter(enriched[0]), false);
+  });
+
+  it("should register undine.goToMessage and undine.filterMessages in package.json", () => {
+    const pkgPath = path.resolve(__dirname, "../../../package.json");
+    const pkg = JSON.parse(fs.readFileSync(pkgPath, "utf8"));
+    const cmds = new Set((pkg?.contributes?.commands || []).map((c: any) => c.command));
+    assert.ok(cmds.has("undine.goToMessage"), "undine.goToMessage must be contributed");
+    assert.ok(cmds.has("undine.filterMessages"), "undine.filterMessages must be contributed");
+  });
 });

@@ -48,10 +48,15 @@ export interface TagDefinition {
 export interface MessageSummary {
   id: number;
   message_id: string;
+  folder_id?: number;
+  folder_name?: string;
   subject: string;
   from_addr: string;
   from_name: string;
+  to_addr?: string;
+  cc_addr?: string;
   date: string;
+  epoch_timestamp?: number;
   is_patch: boolean;
   is_read: boolean;
   is_replied: boolean;
@@ -59,12 +64,27 @@ export interface MessageSummary {
   tag_key?: string | null;
   tag_name?: string | null;
   tag_color?: string | null;
+  tags?: Array<{ key: string; tag: string; color: string }>;
   flags?: string;
   in_reply_to?: string;
   references?: string;
   references_header?: string;
   has_notes?: boolean;
   is_ai_review?: boolean;
+}
+
+export interface LocateMessagesResponse {
+  query: string;
+  normalized_query: string;
+  kind: string;
+  matches: MessageSummary[];
+}
+
+export interface UndineConfigSnapshot {
+  from_name?: string;
+  from_email?: string;
+  user_emails?: string[];
+  [key: string]: any;
 }
 
 export interface DiffCell {
