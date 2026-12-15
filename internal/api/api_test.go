@@ -3294,3 +3294,171 @@ func TestAPIFolderSynchronizerRouting(t *testing.T) {
 		t.Fatalf("sync-cancel status=%d cancelled=%v, want (200, true)", respCancel.StatusCode, mockSync.cancelled)
 	}
 }
+
+func TestLocateMessagesEndpointAndConfigUserEmails(t *testing.T) {
+	server, db, token, tmpDir := setupTestAPIServer(t)
+	defer os.RemoveAll(tmpDir)
+	defer db.Close()
+
+	server.Config.SMTP.FromEmail = "dev@kernel.org"
+	server.Config.Patchwork.Email = "dev-alias@example.com"
+	server.Config.IMAP.Username = ""
+
+	inbox, err := db.GetOrCreateFolder("INBOX", true)
+	if err != nil {
+		t.Fatalf("GetOrCreateFolder(INBOX) failed: %v", err)
+	}
+	sent, err := db.GetOrCreateFolder("Sent", false)
+	if err != nil {
+		t.Fatalf("GetOrCreateFolder(Sent) failed: %v", err)
+	}
+
+	const msgID = "api-locate-1@kernel.org"
+	inboxMsgID, err := db.UpsertMessage(database.MessageRecord{
+		MessageID:      msgID,
+		FolderID:       inbox.ID,
+		FilePath:       "mock/inbox",
+		Subject:        "[PATCH] locate endpoint test",
+		FromName:       "Kernel Developer",
+		FromAddr:       "dev@kernel.org",
+		ToAddr:         "reviewer@example.com",
+		CcAddr:         "list@vger.kernel.org",
+		Date:           "Tue, 15 Dec 2026 10:00:00 +0000",
+		EpochTimestamp: 1797328800,
+	})
+	if err != nil {
+		t.Fatalf("UpsertMessage(INBOX) failed: %v", err)
+	}
+	sentMsgID, err := db.UpsertMessage(database.MessageRecord{
+		MessageID:      msgID,
+		FolderID:       sent.ID,
+		FilePath:       "mock/sent",
+		Subject:        "[PATCH] locate endpoint test",
+		FromName:       "Kernel Developer",
+		FromAddr:       "dev@kernel.org",
+		ToAddr:         "reviewer@example.com",
+		CcAddr:         "list@vger.kernel.org",
+		Date:           "Tue, 15 Dec 2026 10:00:00 +0000",
+		EpochTimestamp: 1797328800,
+	})
+	if err != nil {
+		t.Fatalf("UpsertMessage(Sent) failed: %v", err)
+	}
+
+	ts := httptest.NewServer(server.Router())
+	defer ts.Close()
+	client := ts.Client()
+
+	// 1. GET /api/config exposes user_emails
+	reqCfg, err := http.NewRequest(http.MethodGet, ts.URL+"/api/config", nil)
+	if err != nil {
+		t.Fatalf("NewRequest(/api/config) failed: %v", err)
+	}
+	reqCfg.Header.Set("Authorization", "Bearer "+token)
+	respCfg, err := client.Do(reqCfg)
+	if err != nil {
+		t.Fatalf("GET /api/config failed: %v", err)
+	}
+	defer respCfg.Body.Close()
+	if respCfg.StatusCode != http.StatusOK {
+		t.Fatalf("GET /api/config status = %d, want 200", respCfg.StatusCode)
+	}
+	var cfgPayload struct {
+		UserEmails []string `json:"user_emails"`
+	}
+	if err := json.NewDecoder(respCfg.Body).Decode(&cfgPayload); err != nil {
+		t.Fatalf("decode /api/config failed: %v", err)
+	}
+	if len(cfgPayload.UserEmails) != 2 || cfgPayload.UserEmails[0] != "dev@kernel.org" || cfgPayload.UserEmails[1] != "dev-alias@example.com" {
+		t.Errorf("user_emails = %v, want [dev@kernel.org dev-alias@example.com]", cfgPayload.UserEmails)
+	}
+
+	// 2. GET /api/messages/locate without q -> 400
+	reqBad, err := http.NewRequest(http.MethodGet, ts.URL+"/api/messages/locate", nil)
+	if err != nil {
+		t.Fatalf("NewRequest(locate bad) failed: %v", err)
+	}
+	reqBad.Header.Set("Authorization", "Bearer "+token)
+	respBad, err := client.Do(reqBad)
+	if err != nil {
+		t.Fatalf("GET locate bad failed: %v", err)
+	}
+	respBad.Body.Close()
+	if respBad.StatusCode != http.StatusBadRequest {
+		t.Errorf("GET /api/messages/locate (empty) status = %d, want 400", respBad.StatusCode)
+	}
+
+	// 3. GET /api/messages/locate?q=<lore URL> -> 200 with INBOX before Sent
+	loreURL := "https://lore.kernel.org/r/" + msgID
+	reqLore, err := http.NewRequest(http.MethodGet, ts.URL+"/api/messages/locate?q="+url.QueryEscape(loreURL), nil)
+	if err != nil {
+		t.Fatalf("NewRequest(locate lore) failed: %v", err)
+	}
+	reqLore.Header.Set("Authorization", "Bearer "+token)
+	respLore, err := client.Do(reqLore)
+	if err != nil {
+		t.Fatalf("GET locate lore failed: %v", err)
+	}
+	defer respLore.Body.Close()
+	if respLore.StatusCode != http.StatusOK {
+		t.Fatalf("GET locate lore status = %d, want 200", respLore.StatusCode)
+	}
+	var locatePayload struct {
+		Kind            string             `json:"kind"`
+		NormalizedQuery string             `json:"normalized_query"`
+		Matches         []database.Message `json:"matches"`
+	}
+	if err := json.NewDecoder(respLore.Body).Decode(&locatePayload); err != nil {
+		t.Fatalf("decode locate lore failed: %v", err)
+	}
+	if locatePayload.Kind != "message_id" || locatePayload.NormalizedQuery != msgID {
+		t.Errorf("locate lore meta = (%q, %q), want (message_id, %q)", locatePayload.Kind, locatePayload.NormalizedQuery, msgID)
+	}
+	if len(locatePayload.Matches) != 2 || locatePayload.Matches[0].ID != inboxMsgID || locatePayload.Matches[1].ID != sentMsgID {
+		t.Fatalf("locate lore matches = %+v, want [INBOX:%d, Sent:%d]", locatePayload.Matches, inboxMsgID, sentMsgID)
+	}
+
+	// 4. GET /api/messages/locate?q=#<sentMsgID> -> 200 with exact Sent row
+	reqID, err := http.NewRequest(http.MethodGet, ts.URL+"/api/messages/locate?q="+url.QueryEscape(fmt.Sprintf("#%d", sentMsgID)), nil)
+	if err != nil {
+		t.Fatalf("NewRequest(locate id) failed: %v", err)
+	}
+	reqID.Header.Set("Authorization", "Bearer "+token)
+	respID, err := client.Do(reqID)
+	if err != nil {
+		t.Fatalf("GET locate id failed: %v", err)
+	}
+	defer respID.Body.Close()
+	if respID.StatusCode != http.StatusOK {
+		t.Fatalf("GET locate id status = %d, want 200", respID.StatusCode)
+	}
+	var idPayload struct {
+		Kind    string             `json:"kind"`
+		Matches []database.Message `json:"matches"`
+	}
+	if err := json.NewDecoder(respID.Body).Decode(&idPayload); err != nil {
+		t.Fatalf("decode locate id failed: %v", err)
+	}
+	if idPayload.Kind != "id" || len(idPayload.Matches) != 1 || idPayload.Matches[0].ID != sentMsgID {
+		t.Fatalf("locate id payload = %+v, want single match %d", idPayload, sentMsgID)
+	}
+
+	// 5. Missing message returns JSON with non-null empty matches array
+	reqMiss, err := http.NewRequest(http.MethodGet, ts.URL+"/api/messages/locate?q="+url.QueryEscape("<nonexistent@kernel.org>"), nil)
+	if err != nil {
+		t.Fatalf("NewRequest(locate miss) failed: %v", err)
+	}
+	reqMiss.Header.Set("Authorization", "Bearer "+token)
+	respMiss, err := client.Do(reqMiss)
+	if err != nil {
+		t.Fatalf("GET locate miss failed: %v", err)
+	}
+	defer respMiss.Body.Close()
+	rawMiss, err := io.ReadAll(respMiss.Body)
+	if err != nil {
+		t.Fatalf("read locate miss body failed: %v", err)
+	}
+	if respMiss.StatusCode != http.StatusOK || !strings.Contains(string(rawMiss), `"matches":[]`) {
+		t.Errorf("locate miss = (%d, %s), want (200, matches:[])", respMiss.StatusCode, string(rawMiss))
+	}
+}

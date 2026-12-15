@@ -363,6 +363,7 @@ func (s *Server) setupRoutes() {
 
 		// Messages
 		api.Get("/messages", s.handleListMessages)
+		api.Get("/messages/locate", s.handleLocateMessages)
 		api.Get("/messages/{id}", s.handleGetMessageDetail)
 		api.Get("/messages/{id}/raw-header", s.handleGetMessageRawHeader)
 		api.Get("/messages/{id}/mbox-path", s.handleGetMessageMboxPath)

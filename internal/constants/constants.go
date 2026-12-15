@@ -46,6 +46,7 @@ const (
 	DefaultPIDPath              = "~/.local/share/undined/undined.pid"
 
 	// Standard Mailbox Folders
+	FolderInbox     = "INBOX"
 	FolderB4Imports = "b4-imports"
 	FolderDrafts    = "Drafts"
 	FolderTODO      = "TODO"

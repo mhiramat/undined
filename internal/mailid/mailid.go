@@ -7,7 +7,9 @@ import (
 	"fmt"
 	"mime"
 	"net/mail"
+	"net/url"
 	"regexp"
+	"strconv"
 	"strings"
 	"unicode"
 )
@@ -309,4 +311,202 @@ func ExtractAddresses(headers ...string) []ExtractedAddress {
 	}
 
 	return results
+}
+
+const (
+	// LocateKindID indicates a lookup targeting an internal numeric database message ID.
+	LocateKindID = "id"
+	// LocateKindMessageID indicates a lookup targeting an RFC 5322 Message-ID.
+	LocateKindMessageID = "message_id"
+)
+
+// LocateQuery represents a parsed message locate input supporting numeric DB IDs,
+// RFC Message-IDs (with or without angle brackets/prefixes), and Lore/public-inbox URLs.
+type LocateQuery struct {
+	Raw        string
+	Kind       string
+	DBID       int64
+	MessageID  string
+	Normalized string
+	ExplicitID bool
+}
+
+var (
+	idPrefixes    = []string{"id:", "db_id:", "dbid:"}
+	msgIDPrefixes = []string{"message-id:", "message_id:", "msgid:", "mid:"}
+)
+
+// ParseLocateQuery parses a user-supplied locate string (internal ID, RFC Message-ID,
+// or Lore/public-inbox archive URL) into a normalized LocateQuery.
+func ParseLocateQuery(raw string) LocateQuery {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return LocateQuery{Raw: raw}
+	}
+
+	// Strip matching outer quotes if the user pasted a quoted ID/Message-ID.
+	if len(trimmed) >= 2 &&
+		((trimmed[0] == '"' && trimmed[len(trimmed)-1] == '"') ||
+			(trimmed[0] == '\'' && trimmed[len(trimmed)-1] == '\'')) {
+		trimmed = strings.TrimSpace(trimmed[1 : len(trimmed)-1])
+		if trimmed == "" {
+			return LocateQuery{Raw: raw}
+		}
+	}
+
+	lower := strings.ToLower(trimmed)
+
+	// 1. Explicit numeric ID prefixes: id:123, db_id:123, dbid:123, #123
+	for _, pref := range idPrefixes {
+		if strings.HasPrefix(lower, pref) {
+			val := strings.TrimSpace(trimmed[len(pref):])
+			val = strings.TrimPrefix(val, "#")
+			val = strings.TrimSpace(val)
+			if idVal, ok := parsePositiveInt64(val); ok {
+				return LocateQuery{
+					Raw:        raw,
+					Kind:       LocateKindID,
+					DBID:       idVal,
+					Normalized: strconv.FormatInt(idVal, 10),
+					ExplicitID: true,
+				}
+			}
+			return LocateQuery{Raw: raw}
+		}
+	}
+	if strings.HasPrefix(trimmed, "#") {
+		val := strings.TrimSpace(trimmed[1:])
+		if idVal, ok := parsePositiveInt64(val); ok {
+			return LocateQuery{
+				Raw:        raw,
+				Kind:       LocateKindID,
+				DBID:       idVal,
+				Normalized: strconv.FormatInt(idVal, 10),
+				ExplicitID: true,
+			}
+		}
+		return LocateQuery{Raw: raw}
+	}
+
+	// 2. Plain positive integer (e.g. "1234")
+	if idVal, ok := parsePositiveInt64(trimmed); ok {
+		return LocateQuery{
+			Raw:        raw,
+			Kind:       LocateKindID,
+			DBID:       idVal,
+			Normalized: strconv.FormatInt(idVal, 10),
+		}
+	}
+
+	// 3. Explicit Message-ID prefixes: msgid:, message-id:, message_id:, mid:
+	candidate := trimmed
+	for _, pref := range msgIDPrefixes {
+		if strings.HasPrefix(lower, pref) {
+			candidate = strings.TrimSpace(trimmed[len(pref):])
+			break
+		}
+	}
+
+	// 4. Lore / public-inbox URL extraction
+	if extracted, ok := ExtractMsgIDFromURL(candidate); ok {
+		return LocateQuery{
+			Raw:        raw,
+			Kind:       LocateKindMessageID,
+			MessageID:  extracted,
+			Normalized: extracted,
+		}
+	}
+
+	// 5. Raw or angle-bracketed Message-ID
+	cleaned := CleanMsgID(candidate)
+	if cleaned == "" {
+		return LocateQuery{Raw: raw}
+	}
+	return LocateQuery{
+		Raw:        raw,
+		Kind:       LocateKindMessageID,
+		MessageID:  cleaned,
+		Normalized: cleaned,
+	}
+}
+
+func parsePositiveInt64(s string) (int64, bool) {
+	if s == "" {
+		return 0, false
+	}
+	for _, r := range s {
+		if r < '0' || r > '9' {
+			return 0, false
+		}
+	}
+	v, err := strconv.ParseInt(s, 10, 64)
+	if err != nil || v <= 0 {
+		return 0, false
+	}
+	return v, true
+}
+
+// ExtractMsgIDFromURL extracts a normalized RFC Message-ID from Lore / public-inbox
+// archive URLs such as:
+//   - https://lore.kernel.org/r/<msgid>
+//   - https://lore.kernel.org/<list>/<msgid>/T/#u
+//   - https://patch.msgid.link/<msgid>
+func ExtractMsgIDFromURL(raw string) (string, bool) {
+	trimmed := strings.TrimSpace(raw)
+	trimmed = strings.TrimPrefix(trimmed, "<")
+	trimmed = strings.TrimSuffix(trimmed, ">")
+	lower := strings.ToLower(trimmed)
+	if !strings.HasPrefix(lower, "http://") && !strings.HasPrefix(lower, "https://") {
+		return "", false
+	}
+	u, err := url.Parse(trimmed)
+	if err != nil || u.Host == "" {
+		return "", false
+	}
+
+	rawSegs := strings.Split(u.EscapedPath(), "/")
+	segs := make([]string, 0, len(rawSegs))
+	for _, seg := range rawSegs {
+		if seg == "" {
+			continue
+		}
+		unescaped, uErr := url.PathUnescape(seg)
+		if uErr == nil {
+			seg = unescaped
+		}
+		segs = append(segs, seg)
+	}
+	if len(segs) == 0 {
+		return "", false
+	}
+
+	host := strings.ToLower(u.Hostname())
+	// Short-link hosts like patch.msgid.link/<msgid> or mid.as/<msgid>
+	if host == "msgid.link" || strings.HasSuffix(host, ".msgid.link") || host == "mid.as" {
+		if cleaned := CleanMsgID(segs[0]); cleaned != "" {
+			return cleaned, true
+		}
+	}
+
+	// Canonical redirector: /r/<msgid> or /r/<msgid>/...
+	if len(segs) >= 2 && strings.EqualFold(segs[0], "r") {
+		if cleaned := CleanMsgID(segs[1]); cleaned != "" {
+			return cleaned, true
+		}
+	}
+
+	// General public-inbox / list archive path: /<list>/<msgid>[/T|/t|/raw|/mbox.gz|...]
+	for i := 1; i < len(segs); i++ {
+		if strings.Contains(segs[i], "@") {
+			if cleaned := CleanMsgID(segs[i]); cleaned != "" {
+				return cleaned, true
+			}
+		}
+	}
+	if strings.Contains(segs[0], "@") {
+		if cleaned := CleanMsgID(segs[0]); cleaned != "" {
+			return cleaned, true
+		}
+	}
+	return "", false
 }

@@ -47,19 +47,38 @@ type repliesNode struct {
 // SelfAddressSet returns the lowercase email addresses belonging to the configured user.
 func (s *MessageService) SelfAddressSet() map[string]struct{} {
 	set := make(map[string]struct{})
-	if s == nil || s.cfg == nil {
-		return set
-	}
-	id := s.cfg.UserIdentity()
-	if p := strings.ToLower(strings.TrimSpace(id.PrimaryEmail)); p != "" {
-		set[p] = struct{}{}
-	}
-	for _, alias := range id.Aliases {
-		if clean := strings.ToLower(strings.TrimSpace(alias)); clean != "" {
-			set[clean] = struct{}{}
-		}
+	for _, addr := range s.SelfAddresses() {
+		set[addr] = struct{}{}
 	}
 	return set
+}
+
+// SelfAddresses returns a deterministic, deduplicated, lowercase slice of email
+// addresses belonging to the configured user (primary email first, followed by
+// sorted aliases). Always returns a non-nil slice.
+func (s *MessageService) SelfAddresses() []string {
+	out := make([]string, 0)
+	if s == nil || s.cfg == nil {
+		return out
+	}
+	seen := make(map[string]struct{})
+	id := s.cfg.UserIdentity()
+	if p := strings.ToLower(strings.TrimSpace(id.PrimaryEmail)); p != "" {
+		seen[p] = struct{}{}
+		out = append(out, p)
+	}
+	aliases := make([]string, 0, len(id.Aliases))
+	for _, alias := range id.Aliases {
+		if clean := strings.ToLower(strings.TrimSpace(alias)); clean != "" {
+			if _, ok := seen[clean]; !ok {
+				seen[clean] = struct{}{}
+				aliases = append(aliases, clean)
+			}
+		}
+	}
+	sort.Strings(aliases)
+	out = append(out, aliases...)
+	return out
 }
 
 func candidateDedupKey(m *database.Message) string {

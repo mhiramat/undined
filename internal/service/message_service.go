@@ -1,6 +1,7 @@
 package service
 
 import (
+	"database/sql"
 	"errors"
 	"fmt"
 	"log"
@@ -440,6 +441,113 @@ func (s *MessageService) ResolveMessageURLOrID(idOrMsgID string) (*database.Mess
 		idOrMsgID = unescaped
 	}
 	return s.ResolveMessageNoHydrate(idOrMsgID)
+}
+
+// LocateResult holds all database copies matching a message locate query
+// (internal numeric DB ID, RFC Message-ID, or Lore/public-inbox archive URL).
+type LocateResult struct {
+	Query           string              `json:"query"`
+	NormalizedQuery string              `json:"normalized_query"`
+	Kind            string              `json:"kind"`
+	Matches         []*database.Message `json:"matches"`
+}
+
+func locateFolderPriority(folderName string) int {
+	switch {
+	case strings.EqualFold(folderName, constants.FolderInbox):
+		return 0
+	case strings.EqualFold(folderName, constants.FolderTODO):
+		return 2
+	case strings.EqualFold(folderName, constants.FolderB4Imports):
+		return 3
+	case strings.EqualFold(folderName, constants.FolderSent):
+		return 4
+	case strings.EqualFold(folderName, constants.FolderDrafts),
+		strings.EqualFold(folderName, constants.FolderOutbox):
+		return 5
+	case strings.EqualFold(folderName, constants.FolderAIReviews):
+		return 6
+	case strings.EqualFold(folderName, constants.FolderTrash):
+		return 7
+	default:
+		return 1
+	}
+}
+
+// LocateMessages resolves a numeric database ID, RFC Message-ID, or Lore URL
+// across all folders in SQLite without triggering remote hydration. Matches are
+// returned sorted by folder priority (INBOX first, then synced/custom folders,
+// then local/special folders) with resolved tag metadata attached.
+func (s *MessageService) LocateMessages(rawQuery string) (*LocateResult, error) {
+	if !s.hasDB() {
+		return nil, ErrDatabaseNotInitialized
+	}
+	trimmed := strings.TrimSpace(rawQuery)
+	if trimmed == "" {
+		return nil, ErrEmptyMessageID
+	}
+
+	parsed := mailid.ParseLocateQuery(trimmed)
+	res := &LocateResult{
+		Query:           trimmed,
+		NormalizedQuery: parsed.Normalized,
+		Kind:            parsed.Kind,
+		Matches:         make([]*database.Message, 0),
+	}
+
+	switch parsed.Kind {
+	case mailid.LocateKindID:
+		msg, err := s.db.GetMessageByID(parsed.DBID)
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return nil, err
+		}
+		if err == nil && msg != nil {
+			msg.BodyPlain = ""
+			s.AttachTagInfo(msg)
+			res.Matches = append(res.Matches, msg)
+		} else if !parsed.ExplicitID {
+			copies, cErr := s.db.GetMessagesByMsgID(parsed.Normalized)
+			if cErr != nil {
+				return nil, cErr
+			}
+			if len(copies) > 0 {
+				res.Kind = mailid.LocateKindMessageID
+				for _, m := range copies {
+					m.BodyPlain = ""
+					s.AttachTagInfo(m)
+					res.Matches = append(res.Matches, m)
+				}
+			}
+		}
+	case mailid.LocateKindMessageID:
+		copies, err := s.db.GetMessagesByMsgID(parsed.MessageID)
+		if err != nil {
+			return nil, err
+		}
+		for _, m := range copies {
+			m.BodyPlain = ""
+			s.AttachTagInfo(m)
+			res.Matches = append(res.Matches, m)
+		}
+	default:
+		return res, nil
+	}
+
+	sort.SliceStable(res.Matches, func(i, j int) bool {
+		pi := locateFolderPriority(res.Matches[i].FolderName)
+		pj := locateFolderPriority(res.Matches[j].FolderName)
+		if pi != pj {
+			return pi < pj
+		}
+		fi := strings.ToLower(res.Matches[i].FolderName)
+		fj := strings.ToLower(res.Matches[j].FolderName)
+		if fi != fj {
+			return fi < fj
+		}
+		return res.Matches[i].ID < res.Matches[j].ID
+	})
+
+	return res, nil
 }
 
 // HydrateBodyFromDisk backfills BodyPlain from m.FilePath if missing in SQLite.

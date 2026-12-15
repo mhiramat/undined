@@ -526,18 +526,23 @@ func (d *Database) GetMessageByMsgID(msgID string) (*Message, error) {
 
 // GetMessagesByMsgID retrieves all message rows across all folders matching the given Message-ID.
 func (d *Database) GetMessagesByMsgID(msgID string) ([]*Message, error) {
+	trimmed := strings.TrimSpace(msgID)
 	cleaned := mailid.CleanMsgID(msgID)
-	if cleaned == "" && msgID == "" {
+	if cleaned == "" && trimmed == "" {
 		return []*Message{}, nil
+	}
+	a, b, c := cleaned, "<"+cleaned+">", msgID
+	if cleaned == "" {
+		a, b = msgID, msgID
 	}
 	query := fmt.Sprintf(`
 		SELECT %s
 		FROM messages m
 		JOIN folders f ON m.folder_id = f.id
-		WHERE m.message_id = ? OR m.message_id = ?
+		WHERE m.message_id = ? OR m.message_id = ? OR m.message_id = ?
 		ORDER BY m.id ASC;
 	`, messageSelectColumns)
-	rows, err := d.DB.Query(query, cleaned, msgID)
+	rows, err := d.DB.Query(query, a, b, c)
 	if err != nil {
 		return []*Message{}, err
 	}

@@ -30,6 +30,7 @@ func (s *Server) handleGetConfig(w http.ResponseWriter, r *http.Request) {
 		"kernel_git_dir":            s.Config.General.KernelGitDir,
 		"from_name":                 s.Config.SMTP.FromName,
 		"from_email":                s.Config.SMTP.FromEmail,
+		"user_emails":               s.messageService().SelfAddresses(),
 		"signature":                 s.Config.SMTP.EffectiveSignature(),
 		"patchwork_enabled":         s.Config.Patchwork.Enabled,
 		"patchwork_url":             s.Config.Patchwork.URL,

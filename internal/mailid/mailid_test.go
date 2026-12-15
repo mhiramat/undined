@@ -99,3 +99,134 @@ func TestExtractAddressesAndDecodeHeader(t *testing.T) {
 		t.Errorf("ExtractAddresses = %+v, want %+v", got, want)
 	}
 }
+
+func TestParseLocateQuery(t *testing.T) {
+	tests := []struct {
+		name      string
+		input     string
+		wantKind  string
+		wantDBID  int64
+		wantMsgID string
+		wantNorm  string
+		wantExpID bool
+	}{
+		{
+			name:     "empty",
+			input:    "   ",
+			wantKind: "",
+		},
+		{
+			name:     "plain_numeric_id",
+			input:    "42",
+			wantKind: LocateKindID,
+			wantDBID: 42,
+			wantNorm: "42",
+		},
+		{
+			name:      "hash_numeric_id",
+			input:     "#108",
+			wantKind:  LocateKindID,
+			wantDBID:  108,
+			wantNorm:  "108",
+			wantExpID: true,
+		},
+		{
+			name:      "id_prefix",
+			input:     "id: 99",
+			wantKind:  LocateKindID,
+			wantDBID:  99,
+			wantNorm:  "99",
+			wantExpID: true,
+		},
+		{
+			name:      "db_id_prefix_with_hash",
+			input:     "DB_ID:#77",
+			wantKind:  LocateKindID,
+			wantDBID:  77,
+			wantNorm:  "77",
+			wantExpID: true,
+		},
+		{
+			name:     "invalid_explicit_id",
+			input:    "id:notanumber",
+			wantKind: "",
+		},
+		{
+			name:      "bare_message_id",
+			input:     "20260401.abc@kernel.org",
+			wantKind:  LocateKindMessageID,
+			wantMsgID: "20260401.abc@kernel.org",
+			wantNorm:  "20260401.abc@kernel.org",
+		},
+		{
+			name:      "bracketed_message_id",
+			input:     "<20260401.abc@kernel.org>",
+			wantKind:  LocateKindMessageID,
+			wantMsgID: "20260401.abc@kernel.org",
+			wantNorm:  "20260401.abc@kernel.org",
+		},
+		{
+			name:      "msgid_prefix_bracketed",
+			input:     "msgid:<20260401.abc@kernel.org>",
+			wantKind:  LocateKindMessageID,
+			wantMsgID: "20260401.abc@kernel.org",
+			wantNorm:  "20260401.abc@kernel.org",
+		},
+		{
+			name:      "message_id_prefix",
+			input:     "Message-ID: <20260401.def@example.com>",
+			wantKind:  LocateKindMessageID,
+			wantMsgID: "20260401.def@example.com",
+			wantNorm:  "20260401.def@example.com",
+		},
+		{
+			name:      "lore_redirect_url",
+			input:     "https://lore.kernel.org/r/20260401.abc@kernel.org",
+			wantKind:  LocateKindMessageID,
+			wantMsgID: "20260401.abc@kernel.org",
+			wantNorm:  "20260401.abc@kernel.org",
+		},
+		{
+			name:      "lore_thread_url_fragment",
+			input:     "https://lore.kernel.org/linux-trace-kernel/20260401.abc@kernel.org/T/#u",
+			wantKind:  LocateKindMessageID,
+			wantMsgID: "20260401.abc@kernel.org",
+			wantNorm:  "20260401.abc@kernel.org",
+		},
+		{
+			name:      "lore_percent_encoded_at",
+			input:     "https://lore.kernel.org/all/20260401.abc%40kernel.org/raw",
+			wantKind:  LocateKindMessageID,
+			wantMsgID: "20260401.abc@kernel.org",
+			wantNorm:  "20260401.abc@kernel.org",
+		},
+		{
+			name:      "patch_msgid_link_url",
+			input:     "https://patch.msgid.link/20260401.xyz@kernel.org",
+			wantKind:  LocateKindMessageID,
+			wantMsgID: "20260401.xyz@kernel.org",
+			wantNorm:  "20260401.xyz@kernel.org",
+		},
+		{
+			name:      "quoted_message_id",
+			input:     `"<20260401.quoted@kernel.org>"`,
+			wantKind:  LocateKindMessageID,
+			wantMsgID: "20260401.quoted@kernel.org",
+			wantNorm:  "20260401.quoted@kernel.org",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got := ParseLocateQuery(tc.input)
+			if got.Kind != tc.wantKind ||
+				got.DBID != tc.wantDBID ||
+				got.MessageID != tc.wantMsgID ||
+				got.Normalized != tc.wantNorm ||
+				got.ExplicitID != tc.wantExpID {
+				t.Errorf("ParseLocateQuery(%q) = %+v, want kind=%q dbid=%d msgid=%q norm=%q expID=%v",
+					tc.input, got, tc.wantKind, tc.wantDBID, tc.wantMsgID, tc.wantNorm, tc.wantExpID)
+			}
+		})
+	}
+}

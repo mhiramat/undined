@@ -563,3 +563,120 @@ func TestMessageServiceHydrateFromIMAP(t *testing.T) {
 		t.Fatalf("second HydrateFromIMAP() = (fetched=%v, err=%v, calls=%d), want (false, nil, 1)", fetched2, err, fetcher.calls)
 	}
 }
+
+func TestMessageServiceLocateMessagesAndSelfAddresses(t *testing.T) {
+	cfg, db, md, _, _ := setupMessageServiceTestEnv(t)
+	cfg.SMTP.FromEmail = "dev@kernel.org"
+	cfg.IMAP.Username = "dev-alt@example.com"
+	cfg.Patchwork.Email = "alpha@example.com"
+
+	svc := NewMessageService(cfg, db, md, nil, nil, nil)
+
+	gotAddrs := svc.SelfAddresses()
+	wantAddrs := []string{"dev@kernel.org", "alpha@example.com", "dev-alt@example.com"}
+	if len(gotAddrs) != len(wantAddrs) {
+		t.Fatalf("SelfAddresses() = %v, want %v", gotAddrs, wantAddrs)
+	}
+	for i := range wantAddrs {
+		if gotAddrs[i] != wantAddrs[i] {
+			t.Errorf("SelfAddresses()[%d] = %q, want %q", i, gotAddrs[i], wantAddrs[i])
+		}
+	}
+
+	trashFolder, err := db.GetOrCreateFolder("Trash", false)
+	if err != nil {
+		t.Fatalf("GetOrCreateFolder(Trash) failed: %v", err)
+	}
+	sentFolder, err := db.GetOrCreateFolder("Sent", false)
+	if err != nil {
+		t.Fatalf("GetOrCreateFolder(Sent) failed: %v", err)
+	}
+	customFolder, err := db.GetOrCreateFolder("linux-trace", true)
+	if err != nil {
+		t.Fatalf("GetOrCreateFolder(linux-trace) failed: %v", err)
+	}
+	inboxFolder, err := db.GetOrCreateFolder("INBOX", true)
+	if err != nil {
+		t.Fatalf("GetOrCreateFolder(INBOX) failed: %v", err)
+	}
+
+	const sharedMsgID = "locate-multi-1@kernel.org"
+	insert := func(folderID int64, msgID, subj string) int64 {
+		t.Helper()
+		id, iErr := db.UpsertMessage(database.MessageRecord{
+			MessageID:      msgID,
+			FolderID:       folderID,
+			FilePath:       "mock/path",
+			Subject:        subj,
+			FromName:       "Kernel Developer",
+			FromAddr:       "dev@kernel.org",
+			ToAddr:         "reviewer@example.com",
+			CcAddr:         "list@vger.kernel.org",
+			Date:           "Tue, 15 Dec 2026 10:00:00 +0000",
+			EpochTimestamp: 1797328800,
+			BodyPlain:      "large body text should be omitted in locate response",
+		})
+		if iErr != nil {
+			t.Fatalf("UpsertMessage(%d, %s) failed: %v", folderID, msgID, iErr)
+		}
+		return id
+	}
+
+	trashID := insert(trashFolder.ID, sharedMsgID, "[PATCH] locate test")
+	sentID := insert(sentFolder.ID, sharedMsgID, "[PATCH] locate test")
+	customID := insert(customFolder.ID, sharedMsgID, "[PATCH] locate test")
+	inboxID := insert(inboxFolder.ID, sharedMsgID, "[PATCH] locate test")
+
+	// Locate by Message-ID returns all copies sorted by folder priority: INBOX, linux-trace, Sent, Trash.
+	res, err := svc.LocateMessages("<" + sharedMsgID + ">")
+	if err != nil {
+		t.Fatalf("LocateMessages(msgid) failed: %v", err)
+	}
+	if res.Kind != "message_id" || res.NormalizedQuery != sharedMsgID {
+		t.Errorf("LocateMessages meta = (%q, %q), want (message_id, %q)", res.Kind, res.NormalizedQuery, sharedMsgID)
+	}
+	if len(res.Matches) != 4 {
+		t.Fatalf("LocateMessages(msgid) returned %d matches, want 4", len(res.Matches))
+	}
+	wantOrder := []int64{inboxID, customID, sentID, trashID}
+	for i, wantID := range wantOrder {
+		if res.Matches[i].ID != wantID {
+			t.Errorf("match[%d].ID = %d (folder=%q), want %d", i, res.Matches[i].ID, res.Matches[i].FolderName, wantID)
+		}
+		if res.Matches[i].BodyPlain != "" {
+			t.Errorf("match[%d].BodyPlain = %q, want empty", i, res.Matches[i].BodyPlain)
+		}
+	}
+
+	// Locate by Lore URL extracts the Message-ID cleanly.
+	loreRes, err := svc.LocateMessages("https://lore.kernel.org/r/" + sharedMsgID + "/T/#u")
+	if err != nil {
+		t.Fatalf("LocateMessages(lore URL) failed: %v", err)
+	}
+	if len(loreRes.Matches) != 4 || loreRes.NormalizedQuery != sharedMsgID {
+		t.Errorf("LocateMessages(lore URL) = (len=%d, norm=%q), want (4, %q)", len(loreRes.Matches), loreRes.NormalizedQuery, sharedMsgID)
+	}
+
+	// Locate by explicit internal DB ID returns only that exact row.
+	idRes, err := svc.LocateMessages(fmt.Sprintf("#%d", sentID))
+	if err != nil {
+		t.Fatalf("LocateMessages(#id) failed: %v", err)
+	}
+	if idRes.Kind != "id" || len(idRes.Matches) != 1 || idRes.Matches[0].ID != sentID || idRes.Matches[0].FolderName != "Sent" {
+		t.Fatalf("LocateMessages(#%d) = %+v, want single Sent match", sentID, idRes)
+	}
+
+	// Missing message returns non-nil empty slice.
+	missRes, err := svc.LocateMessages("<missing@kernel.org>")
+	if err != nil {
+		t.Fatalf("LocateMessages(missing) failed: %v", err)
+	}
+	if missRes.Matches == nil || len(missRes.Matches) != 0 {
+		t.Errorf("LocateMessages(missing).Matches = %#v, want non-nil empty slice", missRes.Matches)
+	}
+
+	// Blank query returns ErrEmptyMessageID.
+	if _, err := svc.LocateMessages("   "); !errors.Is(err, ErrEmptyMessageID) {
+		t.Errorf("LocateMessages(blank) err = %v, want ErrEmptyMessageID", err)
+	}
+}

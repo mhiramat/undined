@@ -127,6 +127,24 @@ func (s *Server) handleListMessages(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, msgs)
 }
 
+func (s *Server) handleLocateMessages(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query().Get("q")
+	if q == "" {
+		q = r.URL.Query().Get("query")
+	}
+	res, err := s.messageService().LocateMessages(q)
+	if err != nil {
+		if errors.Is(err, service.ErrEmptyMessageID) {
+			http.Error(w, "query parameter q is required", http.StatusBadRequest)
+			return
+		}
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+
+	writeJSON(w, http.StatusOK, res)
+}
+
 func (s *Server) activeReviewRefs() []service.ActiveReviewRef {
 	if s.Review == nil {
 		return nil
