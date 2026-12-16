@@ -12,7 +12,9 @@ import {
   DEFAULT_WRAP_COLUMNS,
   DEFAULT_WRAP_SOFT_COLUMNS,
   findEraseRange,
+  fixSignatureDelimiterLine,
   insertOrReplaceSignature,
+  inspectEmailSignature,
   isLineInPatchDiffRegion,
   isNoWrapTagLine,
   isNoWrapUrlLine,
@@ -23,6 +25,7 @@ import {
   wrapCommentText,
   wrapReplyBodyComments,
 } from "../editorCore.js";
+import { EVENT_CONFIG_LOADED } from "../constants.js";
 import { store } from "../store.js";
 
 export {
@@ -30,7 +33,9 @@ export {
   DEFAULT_WRAP_COLUMNS,
   DEFAULT_WRAP_SOFT_COLUMNS,
   findEraseRange,
+  fixSignatureDelimiterLine,
   insertOrReplaceSignature,
+  inspectEmailSignature,
   isLineInPatchDiffRegion,
   isNoWrapTagLine,
   isNoWrapUrlLine,
@@ -239,6 +244,17 @@ export function openInternalEditor({
         <div class="composer-attachments-chips" id="comp-attachments-chips"></div>
       </div>
 
+      <!-- Signature Warning Banner (visible when signature is missing or incomplete) -->
+      <div class="composer-signature-warning" id="comp-signature-warning" role="status" aria-live="polite" style="display: none;">
+        <div class="composer-signature-warning-content">
+          <span class="composer-signature-warning-icon">⚠️</span>
+          <span class="composer-signature-warning-text" id="comp-signature-warning-text"></span>
+        </div>
+        <button type="button" class="composer-tag-btn composer-signature-fix-btn" id="btn-comp-fix-signature" style="display: none;">
+          ✍️ Insert Signature
+        </button>
+      </div>
+
       <!-- Main Monospace Editor -->
       <div class="composer-body-container">
         <textarea
@@ -299,6 +315,9 @@ export function openInternalEditor({
   const attachmentsTitle = modalEl.querySelector("#comp-attachments-title");
   const attachmentsChips = modalEl.querySelector("#comp-attachments-chips");
   const mimeBadge = modalEl.querySelector("#comp-mime-badge");
+  const signatureWarningBanner = modalEl.querySelector("#comp-signature-warning");
+  const signatureWarningText = modalEl.querySelector("#comp-signature-warning-text");
+  const fixSignatureBtn = modalEl.querySelector("#btn-comp-fix-signature");
   const modalDialog = modalEl.querySelector(".composer-modal");
 
   function getThreadingHeaders() {
@@ -480,6 +499,44 @@ export function openInternalEditor({
     setupAddressAutocomplete(ccInput, ccAutocomplete);
   }
 
+  let lastSignatureCheck = null;
+
+  function updateSignatureWarning() {
+    if (!signatureWarningBanner || !signatureWarningText) return;
+    const configuredSig = store.getState().config?.signature || "";
+    const hasConfiguredSig = Boolean(String(configuredSig).trim());
+    const result = inspectEmailSignature(bodyTextarea.value, configuredSig);
+    lastSignatureCheck = result;
+
+    if (result.valid) {
+      signatureWarningBanner.style.display = "none";
+      signatureWarningBanner.removeAttribute("data-sig-status");
+      return;
+    }
+
+    signatureWarningBanner.style.display = "flex";
+    signatureWarningBanner.setAttribute("data-sig-status", result.status);
+    signatureWarningText.textContent = result.warning;
+
+    if (fixSignatureBtn) {
+      if (result.status === "incomplete_delimiter" && result.hasSignatureBody) {
+        fixSignatureBtn.style.display = "inline-flex";
+        fixSignatureBtn.textContent = '🔧 Fix "-- "';
+        fixSignatureBtn.title = 'Fix signature separator line to "-- "';
+      } else if (result.status === "missing_delimiter" && hasConfiguredSig) {
+        fixSignatureBtn.style.display = "inline-flex";
+        fixSignatureBtn.textContent = '🔧 Add "-- "';
+        fixSignatureBtn.title = 'Add "-- " separator line before signature';
+      } else if (hasConfiguredSig) {
+        fixSignatureBtn.style.display = "inline-flex";
+        fixSignatureBtn.textContent = "✍️ Insert Signature";
+        fixSignatureBtn.title = "Insert configured signature at end of message";
+      } else {
+        fixSignatureBtn.style.display = "none";
+      }
+    }
+  }
+
   const editorCore = attachPlainTextEditor({
     textarea: bodyTextarea,
     rootEl: modalEl,
@@ -498,9 +555,27 @@ export function openInternalEditor({
     initialValue: body,
     autoWrapEnabled: true,
     enableTags: true,
+    onChange: () => updateSignatureWarning(),
     onCtrlEnter: () => triggerSend(),
     showToast,
   });
+
+  fixSignatureBtn?.addEventListener("click", () => {
+    if (lastSignatureCheck?.status === "incomplete_delimiter" && lastSignatureCheck.hasSignatureBody) {
+      editorCore?.fixSignatureDelimiter();
+    } else {
+      editorCore?.insertSignature();
+    }
+  });
+
+  const unsubConfig = store.subscribe((ev) => {
+    if (ev === EVENT_CONFIG_LOADED) {
+      updateSignatureWarning();
+    }
+  });
+  modalEl._unsubConfig = unsubConfig;
+
+  updateSignatureWarning();
 
   // Focus textarea
   setTimeout(() => {
@@ -861,6 +936,9 @@ export function closeInternalEditor() {
     }
     if (activeModal._beforeUnloadHandler) {
       window.removeEventListener("beforeunload", activeModal._beforeUnloadHandler);
+    }
+    if (typeof activeModal._unsubConfig === "function") {
+      activeModal._unsubConfig();
     }
     activeModal.remove();
     activeModal = null;

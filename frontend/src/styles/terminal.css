@@ -2370,6 +2370,45 @@ body.composer-standalone-body {
   font-weight: 600;
 }
 
+.composer-signature-warning {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 6px 16px;
+  background-color: rgba(251, 191, 36, 0.12);
+  border-bottom: 1px solid rgba(251, 191, 36, 0.45);
+  color: #fde68a;
+  font-size: 12px;
+  line-height: 1.4;
+}
+
+.composer-signature-warning-content {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.composer-signature-warning-icon {
+  flex-shrink: 0;
+}
+
+.composer-signature-warning-text {
+  overflow-wrap: anywhere;
+}
+
+.composer-signature-fix-btn {
+  flex-shrink: 0;
+  border-color: rgba(251, 191, 36, 0.5);
+  color: #fde68a;
+  background: rgba(251, 191, 36, 0.14);
+}
+
+.composer-signature-fix-btn:hover {
+  background: rgba(251, 191, 36, 0.25);
+}
+
 .composer-attachments-chips {
   display: flex;
   flex-wrap: wrap;

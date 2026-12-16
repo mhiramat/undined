@@ -627,9 +627,169 @@ export function findEraseRange(val, start) {
   return { end, sigFound: true };
 }
 
+function findTrailingUnquotedSignatureIndex(text, sigText) {
+  if (!text || !sigText) return -1;
+  const normSig = sigText.replace(/\r\n/g, "\n").replace(/^\n+|\n+$/g, "");
+  if (!normSig.trim()) return -1;
+
+  const sigLines = normSig.split("\n");
+  if (sigLines.some((l) => l.trimStart().startsWith(">"))) {
+    return -1;
+  }
+
+  // Build line ranges preserving exact byte/char offsets in the original text (LF or CRLF).
+  const lineRanges = [];
+  let pos = 0;
+  while (pos <= text.length) {
+    const nlIdx = text.indexOf("\n", pos);
+    const end = nlIdx === -1 ? text.length : nlIdx;
+    const rawLine = text.slice(pos, end).replace(/\r$/, "");
+    lineRanges.push({ start: pos, text: rawLine });
+    if (nlIdx === -1) break;
+    pos = nlIdx + 1;
+  }
+
+  // Drop trailing blank/whitespace-only lines.
+  let lastNonEmpty = lineRanges.length - 1;
+  while (lastNonEmpty >= 0 && lineRanges[lastNonEmpty].text.trim() === "") {
+    lastNonEmpty--;
+  }
+  const firstSigLineIdx = lastNonEmpty - sigLines.length + 1;
+  if (firstSigLineIdx < 0) return -1;
+
+  for (let i = 0; i < sigLines.length; i++) {
+    const candidateLine = lineRanges[firstSigLineIdx + i].text;
+    const expectedLine = sigLines[i];
+    if (i === sigLines.length - 1) {
+      if (candidateLine.replace(/[ \t]+$/, "") !== expectedLine.replace(/[ \t]+$/, "")) {
+        return -1;
+      }
+    } else if (candidateLine !== expectedLine) {
+      return -1;
+    }
+  }
+
+  return lineRanges[firstSigLineIdx].start;
+}
+
+/**
+ * Inspect an email body for a valid RFC 3676 signature ("-- " line followed by
+ * non-empty signature text). Quoted "> -- " lines and "---" patch separators
+ * are ignored.
+ *
+ * Returns:
+ *   {
+ *     status: "ok" | "missing" | "missing_delimiter" | "incomplete_delimiter" | "empty_signature",
+ *     valid: boolean,
+ *     warning: string,
+ *     hasSignatureBody: boolean,
+ *   }
+ */
+export function inspectEmailSignature(val, configuredSignature = "") {
+  const text = typeof val === "string" ? val.replace(/\r\n/g, "\n") : "";
+  const lines = text.split("\n");
+
+  let lastSepIdx = -1;
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    if (/^--[ \t]*$/.test(line)) {
+      lastSepIdx = i;
+    }
+  }
+
+  if (lastSepIdx !== -1) {
+    const sepLine = lines[lastSepIdx];
+    const afterText = lines.slice(lastSepIdx + 1).join("\n").trim();
+    const hasSignatureBody = afterText.length > 0;
+
+    if (sepLine === "-- ") {
+      if (hasSignatureBody) {
+        return {
+          status: "ok",
+          valid: true,
+          warning: "",
+          hasSignatureBody: true,
+        };
+      }
+      return {
+        status: "empty_signature",
+        valid: false,
+        warning: 'Signature is incomplete: no signature text found below the "-- " line.',
+        hasSignatureBody: false,
+      };
+    }
+
+    if (sepLine === "--") {
+      return {
+        status: "incomplete_delimiter",
+        valid: false,
+        warning: hasSignatureBody
+          ? 'Signature is incomplete: separator "--" is missing a trailing space (RFC 3676 requires "-- ").'
+          : 'Signature is incomplete: separator "--" is missing a trailing space ("-- ") and signature text.',
+        hasSignatureBody,
+      };
+    }
+
+    return {
+      status: "incomplete_delimiter",
+      valid: false,
+      warning: hasSignatureBody
+        ? 'Signature is incomplete: separator must be exactly "-- " (two dashes followed by a single space).'
+        : 'Signature is incomplete: separator must be exactly "-- " with signature text below it.',
+      hasSignatureBody,
+    };
+  }
+
+  const sigNorm = typeof configuredSignature === "string"
+    ? configuredSignature.replace(/\r\n/g, "\n").replace(/^\n+|\n+$/g, "")
+    : "";
+  if (sigNorm.trim() && findTrailingUnquotedSignatureIndex(text, sigNorm) !== -1) {
+    return {
+      status: "missing_delimiter",
+      valid: false,
+      warning: 'Signature is incomplete: missing the "-- " separator line before the signature.',
+      hasSignatureBody: true,
+    };
+  }
+
+  return {
+    status: "missing",
+    valid: false,
+    warning: 'Draft has no signature (missing "-- " separator line and signature).',
+    hasSignatureBody: false,
+  };
+}
+
+/**
+ * Fix the last unquoted malformed signature delimiter line (e.g. "--" without
+ * trailing space, or "--  " / "--\t") to exact RFC 3676 "-- ", preserving all
+ * surrounding body and signature lines.
+ */
+export function fixSignatureDelimiterLine(val) {
+  const text = typeof val === "string" ? val : "";
+  const normalized = text.replace(/\r\n/g, "\n");
+  const lines = normalized.split("\n");
+
+  let lastMalformedIdx = -1;
+  for (let i = 0; i < lines.length; i++) {
+    if (/^--[ \t]*$/.test(lines[i]) && lines[i] !== "-- ") {
+      lastMalformedIdx = i;
+    }
+  }
+
+  if (lastMalformedIdx === -1) {
+    return { value: text, changed: false };
+  }
+
+  lines[lastMalformedIdx] = "-- ";
+  const newVal = lines.join("\n");
+  return { value: newVal, changed: newVal !== text };
+}
+
 /**
  * Insert the configured signature at the end of an email body, or replace an
- * existing trailing signature separated by an unquoted "-- " / "--" line.
+ * existing trailing signature separated by an unquoted "-- " / "--" line
+ * (or a trailing unquoted copy of the configured signature missing "-- ").
  * Returns { value: string, replaced: boolean, changed: boolean }.
  */
 export function insertOrReplaceSignature(val, signature) {
@@ -660,8 +820,15 @@ export function insertOrReplaceSignature(val, signature) {
     const beforeSig = text.slice(0, lastSigIndex).replace(/(?:\r?\n)+$/, "");
     newVal = beforeSig.length > 0 ? `${beforeSig}\n\n${formattedSig}` : `\n\n${formattedSig}`;
   } else {
-    const trimmedBody = text.replace(/(?:\r?\n)+$/, "");
-    newVal = trimmedBody.length > 0 ? `${trimmedBody}\n\n${formattedSig}` : `\n\n${formattedSig}`;
+    const trailingSigIdx = findTrailingUnquotedSignatureIndex(text, sigText);
+    if (trailingSigIdx !== -1) {
+      replaced = true;
+      const beforeSig = text.slice(0, trailingSigIdx).replace(/(?:\r?\n)+$/, "");
+      newVal = beforeSig.length > 0 ? `${beforeSig}\n\n${formattedSig}` : `\n\n${formattedSig}`;
+    } else {
+      const trimmedBody = text.replace(/(?:\r?\n)+$/, "");
+      newVal = trimmedBody.length > 0 ? `${trimmedBody}\n\n${formattedSig}` : `\n\n${formattedSig}`;
+    }
   }
 
   return {
@@ -978,6 +1145,28 @@ export function attachPlainTextEditor({
     showToast(result.replaced ? "Replaced signature" : "Inserted signature", "info");
   }
 
+  function fixSignatureDelimiter() {
+    focusTextarea();
+    const prevStart = textarea.selectionStart ?? 0;
+    const prevEnd = textarea.selectionEnd ?? prevStart;
+    const result = fixSignatureDelimiterLine(textarea.value || "");
+    if (!result.changed) {
+      return false;
+    }
+
+    textarea.value = result.value;
+    const newStart = Math.min(prevStart, result.value.length);
+    const newEnd = Math.min(prevEnd, result.value.length);
+    setSelection(newStart, newEnd);
+
+    history.record(textarea.value, newStart, newEnd, "signature", true);
+    updateCursorPos();
+    updateUndoRedoUI();
+    notifyChange();
+    showToast('Fixed signature separator to "-- "', "info");
+    return true;
+  }
+
   function applyAutoWrapIfEnabled() {
     if (!wrapEnabled) return;
     if (textarea.selectionStart !== textarea.selectionEnd) return;
@@ -1181,6 +1370,7 @@ export function attachPlainTextEditor({
     insertTag,
     eraseLinesAfterCursor,
     insertSignature,
+    fixSignatureDelimiter,
     performUndo,
     performRedo,
   };
