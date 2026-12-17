@@ -414,13 +414,17 @@ func GetConfigValue(cfg *Config, keyPath string) (string, error) {
 	case "translate":
 		if key == "" {
 			return formatSection(map[string]any{
-				"enabled":         cfg.Translate.Enabled,
-				"url":             cfg.Translate.URL,
-				"source_lang":     cfg.Translate.SourceLang,
-				"target_lang":     cfg.Translate.TargetLang,
-				"style":           cfg.Translate.Style,
-				"max_tokens":      cfg.Translate.MaxTokens,
-				"timeout_seconds": cfg.Translate.TimeoutSeconds,
+				"enabled":                 cfg.Translate.Enabled,
+				"url":                     cfg.Translate.URL,
+				"start_cmd":               cfg.Translate.StartCmd,
+				"stop_cmd":                cfg.Translate.StopCmd,
+				"startup_timeout_seconds": cfg.Translate.StartupTimeoutSeconds,
+				"idle_timeout_seconds":    cfg.Translate.IdleTimeoutSeconds,
+				"source_lang":             cfg.Translate.SourceLang,
+				"target_lang":             cfg.Translate.TargetLang,
+				"style":                   cfg.Translate.Style,
+				"max_tokens":              cfg.Translate.MaxTokens,
+				"timeout_seconds":         cfg.Translate.TimeoutSeconds,
 			}), nil
 		}
 		switch key {
@@ -428,6 +432,14 @@ func GetConfigValue(cfg *Config, keyPath string) (string, error) {
 			return strconv.FormatBool(cfg.Translate.Enabled), nil
 		case "url":
 			return cfg.Translate.URL, nil
+		case "start_cmd":
+			return cfg.Translate.StartCmd, nil
+		case "stop_cmd":
+			return cfg.Translate.StopCmd, nil
+		case "startup_timeout_seconds":
+			return fmt.Sprintf("%.1f", cfg.Translate.StartupTimeoutSeconds), nil
+		case "idle_timeout_seconds":
+			return strconv.Itoa(cfg.Translate.IdleTimeoutSeconds), nil
 		case "source_lang":
 			return cfg.Translate.SourceLang, nil
 		case "target_lang":

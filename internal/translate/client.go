@@ -79,6 +79,8 @@ type Client struct {
 
 	queueMu sync.Mutex
 	waiters []chan struct{}
+
+	mgr serverManager
 }
 
 // NewClient creates a new local-jp-translate API client.
@@ -179,6 +181,9 @@ func (c *Client) resolveOptions(opts Options) Options {
 
 // TranslateText translates a single plain-text string using POST /translate on local-jp-translate.
 func (c *Client) TranslateText(ctx context.Context, text string, opts Options) (string, string, error) {
+	c.beginActivity()
+	defer c.endActivity()
+
 	trimmed := strings.TrimSpace(text)
 	if trimmed == "" {
 		return text, "", nil
@@ -210,6 +215,9 @@ func (c *Client) TranslateText(ctx context.Context, text string, opts Options) (
 // size, TranslateBatch automatically falls back to translating each item in that batch
 // individually so quote prefixes and verbatim block positions are never misaligned.
 func (c *Client) TranslateBatch(ctx context.Context, texts []string, opts Options) ([]string, string, error) {
+	c.beginActivity()
+	defer c.endActivity()
+
 	if len(texts) == 0 {
 		return []string{}, "", nil
 	}
@@ -362,6 +370,58 @@ func splitTranslatedBatch(raw string, expected int) ([]string, bool) {
 }
 
 func (c *Client) callTranslateEndpoint(ctx context.Context, text string, opts Options) (string, string, error) {
+	out, model, err := c.callTranslateOnce(ctx, text, opts)
+	if err == nil || !c.hasStartCmd() {
+		return out, model, err
+	}
+	if !errors.Is(err, errServerDown) && !errors.Is(err, errServerNotReady) {
+		return "", "", err
+	}
+
+	startupTimeout := c.effectiveStartupTimeout()
+	deadline := time.Now().Add(startupTimeout)
+
+	if errors.Is(err, errServerDown) {
+		if startErr := c.ensureServerReady(ctx); startErr != nil {
+			return "", "", startErr
+		}
+	}
+
+	closeCh := c.closeChan()
+	probeInterval := c.effectiveProbeInterval()
+	for {
+		out, model, err = c.callTranslateOnce(ctx, text, opts)
+		if err == nil {
+			return out, model, nil
+		}
+		if !errors.Is(err, errServerNotReady) {
+			return "", "", err
+		}
+		remaining := time.Until(deadline)
+		if remaining <= 0 {
+			return "", "", err
+		}
+		sleep := probeInterval
+		if remaining < sleep {
+			sleep = remaining
+		}
+		timer := time.NewTimer(sleep)
+		select {
+		case <-closeCh:
+			timer.Stop()
+			return "", "", &unreachableError{
+				cause: errClientClosed,
+				msg:   fmt.Sprintf("%v: %v", ErrServerUnreachable, errClientClosed),
+			}
+		case <-ctx.Done():
+			timer.Stop()
+			return "", "", fmt.Errorf("translation request canceled while waiting for server readiness: %w", ctx.Err())
+		case <-timer.C:
+		}
+	}
+}
+
+func (c *Client) callTranslateOnce(ctx context.Context, text string, opts Options) (string, string, error) {
 	baseURL := c.effectiveBaseURL()
 	endpoint := baseURL + "/translate"
 
@@ -397,7 +457,10 @@ func (c *Client) callTranslateEndpoint(ctx context.Context, text string, opts Op
 		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 			return "", "", fmt.Errorf("translation request timed out or was canceled: %w", err)
 		}
-		return "", "", fmt.Errorf("%w at %s: %v", ErrServerUnreachable, baseURL, err)
+		return "", "", &unreachableError{
+			cause: errServerDown,
+			msg:   fmt.Sprintf("%v at %s: %v", ErrServerUnreachable, baseURL, err),
+		}
 	}
 	defer resp.Body.Close()
 
@@ -410,7 +473,10 @@ func (c *Client) callTranslateEndpoint(ctx context.Context, text string, opts Op
 		var errResp translateAPIErrorResponse
 		if jsonErr := json.Unmarshal(respBytes, &errResp); jsonErr == nil && errResp.Error.Message != "" {
 			if resp.StatusCode == http.StatusServiceUnavailable && errResp.Error.Code == "not_ready" {
-				return "", "", fmt.Errorf("%w: server at %s is not ready (%s)", ErrServerUnreachable, baseURL, errResp.Error.Message)
+				return "", "", &unreachableError{
+					cause: errServerNotReady,
+					msg:   fmt.Sprintf("%v: server at %s is not ready (%s)", ErrServerUnreachable, baseURL, errResp.Error.Message),
+				}
 			}
 			return "", "", fmt.Errorf("translation server error (%s): %s", errResp.Error.Code, errResp.Error.Message)
 		}
@@ -435,6 +501,9 @@ func (c *Client) callTranslateEndpoint(ctx context.Context, text string, opts Op
 // Concurrent TranslateEmail requests are queued in FIFO order so paragraphs from different
 // emails do not interleave on the local translation server.
 func (c *Client) TranslateEmail(ctx context.Context, subject string, rawBody string, opts Options) (*Result, error) {
+	c.beginActivity()
+	defer c.endActivity()
+
 	release, err := c.acquireQueueTurn(ctx)
 	if err != nil {
 		return nil, err

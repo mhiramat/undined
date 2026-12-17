@@ -100,6 +100,28 @@ func TestGetConfigValue(t *testing.T) {
 		t.Fatalf(`expected ["new", "queued"], got %q (err: %v)`, val, err)
 	}
 
+	cfg.Translate.StartCmd = "local-jp-translate serve"
+	cfg.Translate.StopCmd = "systemctl --user stop local-jp-translate"
+	cfg.Translate.StartupTimeoutSeconds = 45.0
+	cfg.Translate.IdleTimeoutSeconds = 300
+
+	val, err = GetConfigValue(cfg, "translate.start_cmd")
+	if err != nil || val != "local-jp-translate serve" {
+		t.Fatalf("GetConfigValue(translate.start_cmd) = %q (err=%v), want %q", val, err, "local-jp-translate serve")
+	}
+	val, err = GetConfigValue(cfg, "translate.stop_cmd")
+	if err != nil || val != "systemctl --user stop local-jp-translate" {
+		t.Fatalf("GetConfigValue(translate.stop_cmd) = %q (err=%v), want %q", val, err, "systemctl --user stop local-jp-translate")
+	}
+	val, err = GetConfigValue(cfg, "translate.startup_timeout_seconds")
+	if err != nil || val != "45.0" {
+		t.Fatalf("GetConfigValue(translate.startup_timeout_seconds) = %q (err=%v), want %q", val, err, "45.0")
+	}
+	val, err = GetConfigValue(cfg, "translate.idle_timeout_seconds")
+	if err != nil || val != "300" {
+		t.Fatalf("GetConfigValue(translate.idle_timeout_seconds) = %q (err=%v), want %q", val, err, "300")
+	}
+
 	_, err = GetConfigValue(cfg, "unknown.key")
 	if err == nil {
 		t.Fatalf("expected error for unknown key")

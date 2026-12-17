@@ -117,16 +117,39 @@ When the user clicks **🌐 Translate** in the message viewer:
 
 ---
 
-## 5. Configuration (`[translate]` in `config.toml`)
+## 5. On-Demand Auto-Start & Idle Auto-Stop (`internal/translate/server_manager.go`)
+
+Because local LLM translation servers consume significant GPU VRAM / RAM while resident, UndineD supports starting the translation backend on demand when the user clicks **🌐 Translate** and stopping it automatically after an idle period:
+
+1. **On-Demand Trigger (`start_cmd`)**:
+   - When a translation request encounters a connection failure (`ECONNREFUSED` / dial error) and `[translate].start_cmd` is configured, `translate.Client` serializes startup under `startMu`, parses `start_cmd` directly without invoking `/bin/sh` (supporting quotes, backslash escapes, and `~/` path expansion), and spawns the command in its own process group (`Setpgid: true`).
+   - **Foreground & Daemonizing Command Support**:
+     - *Foreground server commands* (e.g., `local-jp-translate serve`) stay running as a managed child process group while `Client` polls `GET <url>/health` (and retries `POST /translate` on `503 not_ready`) until ready or `startup_timeout_seconds` expires.
+     - *Daemonizing commands* (e.g., `systemctl --user start local-jp-translate` or a backgrounding wrapper script) exit with status `0` immediately; UndineD treats `exit 0` as a daemonized launch and continues polling `<url>` until it responds as ready (failing fast only if `start_cmd` exits non-zero and `<url>` is not reachable).
+   - If the translation server is already running externally when **🌐 Translate** is clicked, `start_cmd` is never invoked and UndineD will not stop that external server.
+2. **Idle Auto-Stop & Graceful Shutdown (`idle_timeout_seconds`, `stop_cmd`)**:
+   - Active translation jobs are reference-counted (`beginActivity` / `endActivity`), ensuring the idle timer never fires mid-translation or while queued jobs are pending.
+   - When `idle_timeout_seconds > 0` and all active jobs complete for a server started by UndineD, an idle timer is armed (guarded by a monotonic generation counter). When it expires — or when UndineD shuts down (`Client.Close()`) — UndineD executes `[translate].stop_cmd` if configured, or sends `SIGTERM` (escalating to `SIGKILL` after a 5-second grace period) to the managed child process group (`-pgid`).
+
+---
+
+## 6. Configuration (`[translate]` in `config.toml`)
 
 Translation is **disabled by default** (`enabled = false`). When disabled, `GET /api/config` reports `translate.enabled = false`, the Web UI hides `#btn-translate-message` in `ViewerPane.js` (retrieving `/api/config` at session start and reacting to `EVENT_CONFIG_LOADED`), and `POST /api/messages/{id}/translate` / `POST /api/translate` return `403 Forbidden`.
 
-To enable local email translation, set `enabled = true` under `[translate]` in `config.toml`:
+To enable local email translation (with optional on-demand auto-start and idle auto-stop), configure `[translate]` in `config.toml`:
 
 ```toml
 [translate]
 enabled = true
 url = "http://127.0.0.1:8787"
+# Optional: auto-start command when server is not running (foreground or daemonizing)
+# start_cmd = "local-jp-translate serve"
+# Optional: stop command for daemonized servers (e.g. systemd); empty stops child PGID
+# stop_cmd = ""
+startup_timeout_seconds = 60.0
+# Optional: stop auto-started server after N idle seconds (0 disables auto-stop)
+idle_timeout_seconds = 0
 source_lang = "en"
 target_lang = "ja"
 # Style when target_lang = "ja": "default", "polite", or "plain"

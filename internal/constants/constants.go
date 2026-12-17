@@ -112,12 +112,14 @@ const (
 	DefaultPatchworkTimeoutSeconds = 10.0
 
 	// Local Translation Server Defaults
-	DefaultTranslateURL            = "http://127.0.0.1:8787"
-	DefaultTranslateSourceLang     = "en"
-	DefaultTranslateTargetLang     = "ja"
-	DefaultTranslateStyle          = "default"
-	DefaultTranslateMaxTokens      = 2048
-	DefaultTranslateTimeoutSeconds = 180.0
+	DefaultTranslateURL                   = "http://127.0.0.1:8787"
+	DefaultTranslateSourceLang            = "en"
+	DefaultTranslateTargetLang            = "ja"
+	DefaultTranslateStyle                 = "default"
+	DefaultTranslateMaxTokens             = 2048
+	DefaultTranslateTimeoutSeconds        = 180.0
+	DefaultTranslateStartupTimeoutSeconds = 60.0
+	DefaultTranslateIdleTimeoutSeconds    = 0
 
 	// AI Review Defaults
 	DefaultReviewCmd    = "agy --print"

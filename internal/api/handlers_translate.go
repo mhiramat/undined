@@ -25,11 +25,19 @@ type translateRequestPayload struct {
 func (s *Server) writeTranslateError(w http.ResponseWriter, err error) {
 	if errors.Is(err, translate.ErrServerUnreachable) {
 		urlStr := "http://127.0.0.1:8787"
-		if s.Config != nil && strings.TrimSpace(s.Config.Translate.URL) != "" {
-			urlStr = strings.TrimSpace(s.Config.Translate.URL)
+		hasStartCmd := false
+		if s.Config != nil {
+			if strings.TrimSpace(s.Config.Translate.URL) != "" {
+				urlStr = strings.TrimSpace(s.Config.Translate.URL)
+			}
+			hasStartCmd = strings.TrimSpace(s.Config.Translate.StartCmd) != ""
+		}
+		errMsg := fmt.Sprintf("Local translation server is not running at %s (%v). Please start local-jp-translate and try again.", urlStr, err)
+		if hasStartCmd {
+			errMsg = fmt.Sprintf("Local translation server failed to start or become ready at %s (%v). Please check [translate].start_cmd and server logs.", urlStr, err)
 		}
 		writeJSON(w, http.StatusServiceUnavailable, map[string]any{
-			"error": fmt.Sprintf("Local translation server is not running at %s (%v). Please start local-jp-translate and try again.", urlStr, err),
+			"error": errMsg,
 			"code":  "translate_server_unreachable",
 		})
 		return

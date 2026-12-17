@@ -782,6 +782,9 @@ func main() {
 		log.Printf("Server shutdown error: %v", err)
 	}
 	apiServer.CancelGmailOAuth()
+	if apiServer.Translate != nil {
+		apiServer.Translate.Close()
+	}
 
 	_ = process.RemovePIDFile(pidFile)
 	log.Println("UndineD daemon terminated.")

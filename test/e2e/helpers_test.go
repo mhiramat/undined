@@ -285,6 +285,7 @@ func setupE2EEnv(t *testing.T) *E2EEnv {
 	}
 
 	t.Cleanup(func() {
+		translateClient.Close()
 		ts.Close()
 		imapServer.Close()
 		smtpServer.Close()

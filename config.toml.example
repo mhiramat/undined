@@ -203,6 +203,21 @@ timeout_seconds = 10.0
 # Set enabled = true when running a local-jp-translate server.
 enabled = false
 url = "http://127.0.0.1:8787"
+# Optional command (or wrapper script) executed on demand when Translate is clicked
+# and the translation server at `url` is not yet running. Supports both foreground
+# server commands (managed as a child process group) and daemonizing commands
+# (e.g., `systemctl --user start local-jp-translate` or a background wrapper script)
+# as long as `url` starts responding within `startup_timeout_seconds`.
+# start_cmd = "local-jp-translate serve"
+# Optional command to stop an auto-started server on idle timeout or UndineD shutdown
+# (recommended when `start_cmd` uses an external service manager like systemd/docker).
+# When empty, UndineD terminates the managed foreground child process group directly.
+# stop_cmd = ""
+# Maximum seconds to wait for the server to become ready after running `start_cmd`.
+startup_timeout_seconds = 60.0
+# Automatically stop an auto-started translation server after this many idle seconds
+# without translation requests (0 disables idle auto-stop).
+idle_timeout_seconds = 0
 source_lang = "en"
 target_lang = "ja"
 # Style when target_lang = "ja": "default", "polite", or "plain"

@@ -2496,6 +2496,15 @@ func TestTranslateMessageAPI_SuccessAndServerOffline(t *testing.T) {
 	if transCfg["enabled"] != false {
 		t.Errorf("transCfg[enabled] = %v, want false by default", transCfg["enabled"])
 	}
+	if transCfg["has_start_cmd"] != false {
+		t.Errorf("transCfg[has_start_cmd] = %v, want false by default", transCfg["has_start_cmd"])
+	}
+	if transCfg["startup_timeout_seconds"] != 60.0 {
+		t.Errorf("transCfg[startup_timeout_seconds] = %v, want 60.0", transCfg["startup_timeout_seconds"])
+	}
+	if transCfg["idle_timeout_seconds"] != float64(0) {
+		t.Errorf("transCfg[idle_timeout_seconds] = %v, want 0", transCfg["idle_timeout_seconds"])
+	}
 
 	disabledReq, err := http.NewRequest("POST", fmt.Sprintf("%s/api/messages/%d/translate", ts.URL, msgID), strings.NewReader(`{}`))
 	if err != nil {

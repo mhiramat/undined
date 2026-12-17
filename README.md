@@ -236,6 +236,10 @@ delegate-users = ["dev", "reviewer"]
 [translate]
 # enabled = false
 # url = "http://127.0.0.1:8787"
+# start_cmd = ""
+# stop_cmd = ""
+# startup_timeout_seconds = 60.0
+# idle_timeout_seconds = 0
 # source_lang = "en"
 # target_lang = "ja"
 # style = "default"
@@ -378,6 +382,13 @@ todo_states = ["new", "under-review"]
 # Disabled by default; set to true to show the 🌐 Translate button in the Web UI
 enabled = false
 url = "http://127.0.0.1:8787"
+# Optional: auto-start command when 🌐 Translate is clicked and the server is not running
+# start_cmd = "local-jp-translate serve"
+# Optional: stop command for daemonized servers (e.g. systemd); empty stops the managed child PGID
+# stop_cmd = ""
+# startup_timeout_seconds = 60.0
+# Optional: stop an auto-started server after N idle seconds (0 disables idle auto-stop)
+# idle_timeout_seconds = 600
 source_lang = "en"
 target_lang = "ja"
 style = "default"
@@ -767,7 +778,7 @@ curl -s http://127.0.0.1:8787/ready
 # Expected output: {"ready":true,"model":"..."}
 ```
 
-> **Note**: You do **not** need to pass `--cors-origin` to `local-jp-translate`, because UndineD proxies translation requests server-to-server (`POST /api/messages/{id}/translate` -> `http://127.0.0.1:8787/translate`). If `local-jp-translate` is not running when you click **🌐 Translate**, UndineD displays an error toast notifying you to start the server.
+> **Note**: You do **not** need to pass `--cors-origin` to `local-jp-translate`, because UndineD proxies translation requests server-to-server (`POST /api/messages/{id}/translate` -> `http://127.0.0.1:8787/translate`). If `local-jp-translate` is not running when you click **🌐 Translate**, UndineD either auto-starts it (when `[translate].start_cmd` is configured) or displays an error toast notifying you to start the server.
 
 #### 2. Enable Translation in Configuration
 Translation is **disabled by default** (`translate.enabled = false`), and the **🌐 Translate** button is hidden in the Web UI until enabled. Enable it in `config.toml` (`[translate] enabled = true`) or via `undined config set`:
@@ -785,6 +796,37 @@ undined config set translate.style polite
 # Optional: use a custom local-jp-translate URL/port (default: "http://127.0.0.1:8787")
 undined config set translate.url "http://127.0.0.1:8787"
 ```
+
+#### 3. Optional: On-Demand Auto-Start & Idle Auto-Stop
+Because local LLM translation backends consume GPU VRAM / RAM while resident, you can configure UndineD to start the server on demand only when you click **🌐 Translate** and stop it automatically after an idle period:
+
+```toml
+[translate]
+enabled = true
+url = "http://127.0.0.1:8787"
+# Command (or wrapper script) executed if the server at `url` is not yet running.
+# Supports both foreground commands and daemonizing launchers (e.g., systemd or a background script).
+start_cmd = "local-jp-translate serve"
+# Optional stop command (recommended when `start_cmd` starts an external service such as systemd).
+# When empty, UndineD terminates the managed foreground child process group directly.
+# stop_cmd = "systemctl --user stop local-jp-translate"
+# Maximum seconds to wait for `url` to respond and finish loading the model (default: 60.0)
+startup_timeout_seconds = 60.0
+# Automatically stop an auto-started server after N idle seconds (0 disables idle auto-stop)
+idle_timeout_seconds = 600
+```
+
+Or via `undined config set`:
+```bash
+undined config set translate.start_cmd "local-jp-translate serve"
+undined config set translate.startup_timeout_seconds 60.0
+undined config set translate.idle_timeout_seconds 600
+# Optional (for daemonized services like systemd):
+# undined config set translate.stop_cmd "systemctl --user stop local-jp-translate"
+```
+
+* **Foreground & daemonizing commands**: `start_cmd` is executed directly without `/bin/sh` (respecting quotes and `~/` paths). Both long-running foreground processes and daemonizing commands that exit `0` immediately are supported as long as `url` becomes ready within `startup_timeout_seconds`.
+* **Safe lifecycle management**: Pre-existing servers started manually outside UndineD are never stopped by idle timeout or UndineD shutdown. For servers started by UndineD, the idle timer pauses while translations are running, stops the server after `idle_timeout_seconds` of inactivity, and cleans up automatically when `undined` exits.
 
 ---
 

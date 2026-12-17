@@ -753,13 +753,17 @@ func (p *PatchworkConfig) GetDelegateUsers() []string {
 
 // TranslateConfig holds settings for the local translation server (local-jp-translate).
 type TranslateConfig struct {
-	Enabled        bool    `toml:"enabled" json:"enabled"`
-	URL            string  `toml:"url" json:"url"`
-	SourceLang     string  `toml:"source_lang" json:"source_lang"`
-	TargetLang     string  `toml:"target_lang" json:"target_lang"`
-	Style          string  `toml:"style" json:"style"`
-	MaxTokens      int     `toml:"max_tokens" json:"max_tokens"`
-	TimeoutSeconds float64 `toml:"timeout_seconds" json:"timeout_seconds"`
+	Enabled               bool    `toml:"enabled" json:"enabled"`
+	URL                   string  `toml:"url" json:"url"`
+	StartCmd              string  `toml:"start_cmd" json:"start_cmd"`
+	StopCmd               string  `toml:"stop_cmd" json:"stop_cmd"`
+	StartupTimeoutSeconds float64 `toml:"startup_timeout_seconds" json:"startup_timeout_seconds"`
+	IdleTimeoutSeconds    int     `toml:"idle_timeout_seconds" json:"idle_timeout_seconds"`
+	SourceLang            string  `toml:"source_lang" json:"source_lang"`
+	TargetLang            string  `toml:"target_lang" json:"target_lang"`
+	Style                 string  `toml:"style" json:"style"`
+	MaxTokens             int     `toml:"max_tokens" json:"max_tokens"`
+	TimeoutSeconds        float64 `toml:"timeout_seconds" json:"timeout_seconds"`
 }
 
 // Config represents the complete UndineD configuration tree.
@@ -956,13 +960,15 @@ func NewDefaultConfig() *Config {
 			TimeoutSeconds:    constants.DefaultPatchworkTimeoutSeconds,
 		},
 		Translate: TranslateConfig{
-			Enabled:        false,
-			URL:            constants.DefaultTranslateURL,
-			SourceLang:     constants.DefaultTranslateSourceLang,
-			TargetLang:     constants.DefaultTranslateTargetLang,
-			Style:          constants.DefaultTranslateStyle,
-			MaxTokens:      constants.DefaultTranslateMaxTokens,
-			TimeoutSeconds: constants.DefaultTranslateTimeoutSeconds,
+			Enabled:               false,
+			URL:                   constants.DefaultTranslateURL,
+			StartupTimeoutSeconds: constants.DefaultTranslateStartupTimeoutSeconds,
+			IdleTimeoutSeconds:    constants.DefaultTranslateIdleTimeoutSeconds,
+			SourceLang:            constants.DefaultTranslateSourceLang,
+			TargetLang:            constants.DefaultTranslateTargetLang,
+			Style:                 constants.DefaultTranslateStyle,
+			MaxTokens:             constants.DefaultTranslateMaxTokens,
+			TimeoutSeconds:        constants.DefaultTranslateTimeoutSeconds,
 		},
 		Tags: DefaultTags(),
 	}

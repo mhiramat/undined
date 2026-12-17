@@ -147,6 +147,10 @@ func getSectionSpecs() []sectionSpec {
 			fields: []fieldSpec{
 				{key: "enabled", getValue: func(c *Config) any { return c.Translate.Enabled }},
 				{key: "url", getValue: func(c *Config) any { return c.Translate.URL }},
+				{key: "start_cmd", getValue: func(c *Config) any { return c.Translate.StartCmd }},
+				{key: "stop_cmd", getValue: func(c *Config) any { return c.Translate.StopCmd }},
+				{key: "startup_timeout_seconds", getValue: func(c *Config) any { return c.Translate.StartupTimeoutSeconds }},
+				{key: "idle_timeout_seconds", getValue: func(c *Config) any { return c.Translate.IdleTimeoutSeconds }},
 				{key: "source_lang", getValue: func(c *Config) any { return c.Translate.SourceLang }},
 				{key: "target_lang", getValue: func(c *Config) any { return c.Translate.TargetLang }},
 				{key: "style", getValue: func(c *Config) any { return c.Translate.Style }},

@@ -38,6 +38,10 @@ func TestFormatActiveConfig_NonExistentFile(t *testing.T) {
 		`# delegate-users = []`,
 		`# enabled = false`,
 		`# url = "http://127.0.0.1:8787"`,
+		`# start_cmd = ""`,
+		`# stop_cmd = ""`,
+		`# startup_timeout_seconds = 60.0`,
+		`# idle_timeout_seconds = 0`,
 		`# "$cl_1" = { tag = "Red", color = "#CC0000" }`,
 	}
 	for _, exp := range expectedCommented {
