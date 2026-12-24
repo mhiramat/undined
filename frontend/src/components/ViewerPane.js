@@ -33,6 +33,14 @@ function isPendingAiReviewStatus(status) {
   return status === "in-progress" || status === "running" || status === "queued";
 }
 
+function getDetailMessageKey(detail) {
+  const msg = detail?.message;
+  if (!msg) return null;
+  if (msg.id != null) return `id:${msg.id}`;
+  if (msg.message_id) return `mid:${String(msg.message_id).replace(/^<+|>+$/g, "").trim()}`;
+  return null;
+}
+
 export function renderViewerPane(container) {
   let headerMode = localStorage.getItem("undine_header_mode") || "abbreviated";
   if (!["abbreviated", "full", "from_only"].includes(headerMode)) {
@@ -159,9 +167,23 @@ export function renderViewerPane(container) {
 
   function render(detail) {
     if (!detail || !detail.message) {
+      currentDetail = null;
       container.innerHTML = `<div style="padding: 24px; color: var(--text-muted);">Select an email from the summary list above.</div>`;
       return;
     }
+
+    const prevKey = getDetailMessageKey(currentDetail);
+    const nextKey = getDetailMessageKey(detail);
+    const isSameMessage = Boolean(prevKey && nextKey && prevKey === nextKey);
+    const prevBodyContainer = isSameMessage ? container.querySelector("#viewer-diff-body") : null;
+    const savedScrollTop =
+      prevBodyContainer && typeof prevBodyContainer.scrollTop === "number"
+        ? prevBodyContainer.scrollTop
+        : null;
+    const savedScrollLeft =
+      prevBodyContainer && typeof prevBodyContainer.scrollLeft === "number"
+        ? prevBodyContainer.scrollLeft
+        : null;
 
     currentDetail = detail;
     const m = detail.message;
@@ -759,6 +781,11 @@ export function renderViewerPane(container) {
       `;
     } else {
       updateBodyView();
+    }
+
+    if (isSameMessage && bodyContainer) {
+      if (savedScrollTop != null) bodyContainer.scrollTop = savedScrollTop;
+      if (savedScrollLeft != null) bodyContainer.scrollLeft = savedScrollLeft;
     }
 
     // Event: Toggle Diff / Plain text view

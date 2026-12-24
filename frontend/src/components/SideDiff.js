@@ -93,6 +93,8 @@ export function renderSideDiff(container, parsedDiff) {
   let resizeObserver = null;
 
   function render() {
+    const prevScrollTop = typeof container.scrollTop === "number" ? container.scrollTop : null;
+    const prevScrollLeft = typeof container.scrollLeft === "number" ? container.scrollLeft : null;
     const width = container.clientWidth || store.getState().containerWidth || 1200;
     const isSideBySide = width >= BREAKPOINT_WIDTH;
     const notes = store.getState().activeNotes || {};
@@ -271,6 +273,8 @@ export function renderSideDiff(container, parsedDiff) {
     }
 
     container.innerHTML = html;
+    if (prevScrollTop != null) container.scrollTop = prevScrollTop;
+    if (prevScrollLeft != null) container.scrollLeft = prevScrollLeft;
 
     // Attach gutter click listeners for mounting NoteBubbles
     container.querySelectorAll(".diff-gutter").forEach((gutter) => {
