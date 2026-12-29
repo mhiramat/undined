@@ -516,3 +516,123 @@ test("SeriesWorkspace renders missing Signed-off-by as red blocker and prevents 
     store.setSeriesList([]);
   }
 });
+
+test("SeriesWorkspace preserves #series-patch-list scroll position when switching patches in the same series", async () => {
+  const seriesA = structuredClone(baseSeriesDetail);
+  const seriesB = {
+    ...structuredClone(baseSeriesDetail),
+    series_id: "ser_send_002",
+    series_key: "other-series",
+  };
+
+  const origFetch = globalThis.fetch;
+  globalThis.fetch = async (url) => {
+    const u = String(url);
+    if (u.endsWith("/api/series/ser_send_001")) {
+      return { ok: true, json: async () => seriesA };
+    }
+    if (u.endsWith("/api/series/ser_send_002")) {
+      return { ok: true, json: async () => seriesB };
+    }
+    throw new Error(`Unexpected fetch: ${u}`);
+  };
+
+  function createScrollableSeriesContainer() {
+    let html = "";
+    const idEls = new Map();
+    let patchItemBtns = [];
+
+    const makeEl = (sel) => {
+      if (!idEls.has(sel)) {
+        const listeners = new Map();
+        idEls.set(sel, {
+          disabled: false,
+          scrollTop: 0,
+          scrollLeft: 0,
+          addEventListener(type, fn) {
+            listeners.set(type, fn);
+          },
+          async trigger(type, ev = { stopPropagation() {}, preventDefault() {} }) {
+            const fn = listeners.get(type);
+            if (fn) return await fn(ev);
+          },
+        });
+      }
+      return idEls.get(sel);
+    };
+
+    return {
+      get innerHTML() {
+        return html;
+      },
+      set innerHTML(val) {
+        html = String(val || "");
+        idEls.clear();
+        patchItemBtns = [];
+        const re = /class="series-patch-item[^"]*"\s+data-seq-index="(\d+)"/g;
+        let m;
+        while ((m = re.exec(html)) !== null) {
+          const seq = m[1];
+          const listeners = new Map();
+          patchItemBtns.push({
+            getAttribute(attr) {
+              return attr === "data-seq-index" ? seq : null;
+            },
+            addEventListener(type, fn) {
+              listeners.set(type, fn);
+            },
+            async trigger(type, ev = { stopPropagation() {}, preventDefault() {} }) {
+              const fn = listeners.get(type);
+              if (fn) return await fn(ev);
+            },
+          });
+        }
+      },
+      querySelector(sel) {
+        if (!sel.startsWith("#")) return null;
+        const targetId = sel.slice(1);
+        if (!html.includes(`id="${targetId}"`)) return null;
+        return makeEl(sel);
+      },
+      querySelectorAll(sel) {
+        if (sel === ".series-patch-item") return patchItemBtns;
+        return [];
+      },
+    };
+  }
+
+  try {
+    store.setSeriesList([seriesA, seriesB]);
+    store.selectSeries("ser_send_001");
+
+    const container = createScrollableSeriesContainer();
+    const stateRef = {};
+    await renderSeriesWorkspace(container, "ser_send_001", stateRef);
+
+    const listBefore = container.querySelector("#series-patch-list");
+    assert.ok(listBefore, "#series-patch-list must exist");
+    listBefore.scrollTop = 340;
+    listBefore.scrollLeft = 12;
+
+    // Click patch #1 in the series list
+    const patch1Btn = container.querySelectorAll(".series-patch-item").find((b) => b.getAttribute("data-seq-index") === "1");
+    assert.ok(patch1Btn, "patch #1 button must exist");
+    await patch1Btn.trigger("click");
+
+    const listAfterClick = container.querySelector("#series-patch-list");
+    assert.notEqual(listAfterClick, listBefore, "DOM should have re-rendered");
+    assert.equal(listAfterClick.scrollTop, 340, "scrollTop must be preserved when selecting another patch in the same series");
+    assert.equal(listAfterClick.scrollLeft, 12, "scrollLeft must be preserved when selecting another patch in the same series");
+
+    // Switching to a different series must reset scroll position to 0
+    store.selectSeries("ser_send_002");
+    await renderSeriesWorkspace(container, "ser_send_002", stateRef);
+    const listAfterSwitch = container.querySelector("#series-patch-list");
+    assert.equal(listAfterSwitch.scrollTop, 0, "scrollTop must reset to 0 when switching to a different series");
+    assert.equal(listAfterSwitch.scrollLeft, 0, "scrollLeft must reset to 0 when switching to a different series");
+  } finally {
+    globalThis.fetch = origFetch;
+    store.selectSeries(null);
+    store.setSeriesList([]);
+  }
+});

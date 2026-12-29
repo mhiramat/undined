@@ -301,6 +301,8 @@ export async function renderSeriesWorkspace(container, seriesId, stateRef = {}) 
     stateRef.editMode = false;
     stateRef.editedIndices = new Set();
     stateRef.blockerBannerExpanded = false;
+    stateRef.patchListScrollTop = 0;
+    stateRef.patchListScrollLeft = 0;
   }
   stateRef.currentSeriesId = seriesId;
   if (!detail.is_sending_now && detail.status !== "sending") {
@@ -369,6 +371,19 @@ export async function renderSeriesWorkspace(container, seriesId, stateRef = {}) 
   }
 
   function renderWorkspace() {
+    const isSameSeriesDom =
+      typeof container.innerHTML === "string" &&
+      container.innerHTML.includes(`data-series-id="${escapeHtml(detail.series_id)}"`);
+    const prevPatchList = isSameSeriesDom ? container.querySelector("#series-patch-list") : null;
+    if (prevPatchList) {
+      if (typeof prevPatchList.scrollTop === "number") {
+        stateRef.patchListScrollTop = prevPatchList.scrollTop;
+      }
+      if (typeof prevPatchList.scrollLeft === "number") {
+        stateRef.patchListScrollLeft = prevPatchList.scrollLeft;
+      }
+    }
+
     stateRef.selectedSeqIndex = selectedSeqIndex;
     stateRef.editMode = editMode;
     stateRef.editedIndices = editedIndices;
@@ -676,6 +691,29 @@ export async function renderSeriesWorkspace(container, seriesId, stateRef = {}) 
       container.querySelector("#series-cc-input"),
       container.querySelector("#series-cc-autocomplete")
     );
+
+    // Restore & track series patch list scroll position across item switches and refreshes
+    const patchListEl = container.querySelector("#series-patch-list");
+    if (patchListEl) {
+      if (typeof stateRef.patchListScrollTop === "number") {
+        patchListEl.scrollTop = stateRef.patchListScrollTop;
+      }
+      if (typeof stateRef.patchListScrollLeft === "number") {
+        patchListEl.scrollLeft = stateRef.patchListScrollLeft;
+      }
+      patchListEl.addEventListener(
+        "scroll",
+        () => {
+          if (typeof patchListEl.scrollTop === "number") {
+            stateRef.patchListScrollTop = patchListEl.scrollTop;
+          }
+          if (typeof patchListEl.scrollLeft === "number") {
+            stateRef.patchListScrollLeft = patchListEl.scrollLeft;
+          }
+        },
+        { passive: true }
+      );
+    }
 
     // Wire collapsible blocker banner state
     const blockerBanner = container.querySelector("#series-blocker-banner");
