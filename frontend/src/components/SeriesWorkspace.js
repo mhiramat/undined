@@ -300,6 +300,7 @@ export async function renderSeriesWorkspace(container, seriesId, stateRef = {}) 
     stateRef.selectedSeqIndex = null;
     stateRef.editMode = false;
     stateRef.editedIndices = new Set();
+    stateRef.blockerBannerExpanded = false;
   }
   stateRef.currentSeriesId = seriesId;
   if (!detail.is_sending_now && detail.status !== "sending") {
@@ -565,12 +566,14 @@ export async function renderSeriesWorkspace(container, seriesId, stateRef = {}) 
               </div>
 
               ${displayedBlockers.length > 0 ? `
-                <div class="series-blocker-banner" id="series-blocker-banner" role="alert">
-                  <strong>⛔ ${activeItemBlockers.length > 0 ? "Blocker (must fix before sending)" : "Series Blocker (must fix before sending)"}:</strong>
+                <details class="series-blocker-banner" id="series-blocker-banner" role="alert"${stateRef.blockerBannerExpanded ? " open" : ""}>
+                  <summary class="series-blocker-summary">
+                    <strong>⛔ ${activeItemBlockers.length > 0 ? "Blocker (must fix before sending)" : "Series Blocker (must fix before sending)"} (${displayedBlockers.length})</strong>
+                  </summary>
                   <ul>
                     ${displayedBlockers.map((w) => `<li>${escapeHtml(w.message)}</li>`).join("")}
                   </ul>
-                </div>
+                </details>
               ` : ""}
 
               ${activeItemNonBlockingWarnings.length > 0 ? `
@@ -673,6 +676,14 @@ export async function renderSeriesWorkspace(container, seriesId, stateRef = {}) 
       container.querySelector("#series-cc-input"),
       container.querySelector("#series-cc-autocomplete")
     );
+
+    // Wire collapsible blocker banner state
+    const blockerBanner = container.querySelector("#series-blocker-banner");
+    if (blockerBanner) {
+      blockerBanner.addEventListener("toggle", () => {
+        stateRef.blockerBannerExpanded = Boolean(blockerBanner.open);
+      });
+    }
 
     // Wire item selection
     container.querySelectorAll(".series-patch-item").forEach((btn) => {

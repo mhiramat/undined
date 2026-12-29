@@ -493,13 +493,19 @@ test("SeriesWorkspace renders missing Signed-off-by as red blocker and prevents 
     const stateRef = { selectedSeqIndex: 1 };
     await renderSeriesWorkspace(container, "ser_send_001", stateRef);
 
-    // Red blocker banner is rendered, non-blocking warning banner is separate, and send button is disabled
-    assert.equal(container.innerHTML.includes('class="series-blocker-banner"'), true);
+    // Red blocker banner is rendered collapsed by default (<details> without open), non-blocking warning banner is separate, and send button is disabled
+    assert.equal(container.innerHTML.includes('<details class="series-blocker-banner" id="series-blocker-banner" role="alert">'), true);
+    assert.equal(container.innerHTML.includes('<details class="series-blocker-banner" id="series-blocker-banner" role="alert" open>'), false);
     assert.equal(container.innerHTML.includes("Patch 1 is missing a Signed-off-by: trailer."), true);
     assert.equal(container.innerHTML.includes('class="series-warning-banner"'), true);
     assert.equal(container.innerHTML.includes("Patch 1 has leading spaces instead of tabs."), true);
     assert.equal(container.innerHTML.includes("has-blocker"), true);
     assert.equal(isButtonDisabledInHtml(container.innerHTML, "btn-series-send"), true);
+
+    // Explicitly expanded state renders <details ... open>
+    stateRef.blockerBannerExpanded = true;
+    await renderSeriesWorkspace(container, "ser_send_001", stateRef);
+    assert.equal(container.innerHTML.includes('<details class="series-blocker-banner" id="series-blocker-banner" role="alert" open>'), true);
 
     // Clicking disabled send button must not open confirmation modal
     await container.querySelector("#btn-series-send").trigger("click");
