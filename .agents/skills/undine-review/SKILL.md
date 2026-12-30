@@ -47,11 +47,11 @@ Posts an inline review comment onto a patch email diff at a specified `FILE:LINE
   *Note*: If `target` points to an existing file in the patch diff but outside the hunk context window, `mapped` is `false`, but the comment is still persisted as a draft so review feedback is not lost.
 
 ### 2. `get_email` (and alias `get_message`)
-Finds a specific email by Message-ID (or database ID) and returns its metadata, `tags`, `body_hydrated`, `trailers`, `diffstat`, and plaintext body (`body_plain`). Uses the local Maildir/SQLite cache by default; pass `hydrate: true` to fetch an uncached IMAP body on demand via `BODY.PEEK[]` (preserving unread status) and cache it locally.
+Finds a specific email by Message-ID (or database ID) and returns its metadata, `tags`, `body_hydrated`, `trailers`, `diffstat`, and plaintext body (`body_plain`). Uses the local Maildir/SQLite cache by default; pass `hydrate: true` to fetch an uncached remote body on demand (via IMAP `BODY.PEEK[]` or Gmail API using the dedicated read-only MCP OAuth token configured with `[gmail].mcp_credentials_file` and `undined auth gmail login --mcp`, preserving unread status) and cache it locally.
 - **Parameters**:
   - `message_id` (*str*, required): Canonical Message-ID (with or without angle brackets `<...>`), or numeric database ID.
   - `include_diff` (*bool*, optional, default `true`): Set `false` to strip unified diff hunks while keeping commit log, trailers, and diffstat.
-  - `hydrate` (*bool*, optional, default `false`): Set `true` to download an uncached email body from IMAP via `BODY.PEEK[]` (without marking it read) and save it in Maildir/SQLite.
+  - `hydrate` (*bool*, optional, default `false`): Set `true` to download an uncached email body from IMAP (`BODY.PEEK[]`) or Gmail API (via the dedicated MCP `gmail.readonly` OAuth token) without marking it read and save it in Maildir/SQLite.
 - **Returns**: Complete email object including `body_plain`, `body_hydrated`, `tags`, `trailers`, `diffstat`, `subject`, `from_name`, `from_addr`, `date`, `is_patch` (and `hydration_error` if hydration failed).
 
 ### 3. `list_recent_emails`
@@ -74,12 +74,12 @@ Searches indexed email messages using SQLite full-text search (FTS5) with option
   - `has_tags` / `without_tags` (*list[str]*, optional): Filter by tags.
 
 ### 5. `get_thread_context`
-Retrieves the thread conversation and patch content using locally cached bodies by default, with opt-in on-demand IMAP hydration (`hydrate: true`).
+Retrieves the thread conversation and patch content using locally cached bodies by default, with opt-in on-demand remote hydration (`hydrate: true`, via IMAP `BODY.PEEK[]` or dedicated MCP Gmail OAuth).
 - **Parameters**:
   - `message_id` (*str*, required): Root or member message ID of the thread.
   - `include_diff` (*bool*, optional, default `true`): Set `false` during lightweight triage to strip unified diffs.
   - `deduplicate` (*bool*, optional, default `true`): Merge duplicate copies across folders, preferring hydrated copies and returning `folders` / `folder_ids`.
-  - `hydrate` (*bool*, optional, default `false`): Set `true` to download uncached IMAP message bodies in the thread on demand via `BODY.PEEK[]` (up to 20 uncached messages per call, after cross-folder deduplication, preserving unread status).
+  - `hydrate` (*bool*, optional, default `false`): Set `true` to download uncached remote message bodies in the thread on demand (via IMAP `BODY.PEEK[]` or dedicated MCP Gmail OAuth; up to 20 uncached messages per call after cross-folder deduplication, preserving unread status).
 - **Returns**: List of messages in thread hierarchy with `body_plain`, `body_hydrated`, `tags`, `folders`, `folder_ids` (and `hydration_error` on per-message fetch failure).
 
 ### 5a. Triage Tools (`list_threads`, `update_email_tags`, `list_tags`, `get_user_identity`)

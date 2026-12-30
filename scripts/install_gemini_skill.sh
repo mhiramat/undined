@@ -238,7 +238,7 @@ if [ "$CONFIGURE_MCP" = true ]; then
     fi
 
     if [ -n "$UNDINED_BIN" ]; then
-        agy mcp add undine -- "$UNDINED_BIN" --mcp-stdio
+        agy mcp add undine -- "$UNDINED_BIN" --mcp-stdio --auto-reload
     elif [ -n "$PYTHON_BIN" ]; then
         agy mcp add --env "PYTHONPATH=$PROJECT_ROOT" undine "$PYTHON_BIN" -m backend.mcp.server
     else

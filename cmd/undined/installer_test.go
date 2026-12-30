@@ -128,8 +128,8 @@ func TestInstallerMockAgy(t *testing.T) {
 		t.Fatalf("failed reading agy calls log: %v", err)
 	}
 	callsStr := string(callsData)
-	if !strings.Contains(callsStr, "mcp add undine") || !strings.Contains(callsStr, "--mcp-stdio") {
-		t.Errorf("expected agy call to contain 'mcp add undine' and '--mcp-stdio', got:\n%s", callsStr)
+	if !strings.Contains(callsStr, "mcp add undine") || !strings.Contains(callsStr, "--mcp-stdio --auto-reload") {
+		t.Errorf("expected agy call to contain 'mcp add undine' and '--mcp-stdio --auto-reload', got:\n%s", callsStr)
 	}
 
 	// Verify symlinks created in target skills dir

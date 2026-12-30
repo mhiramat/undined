@@ -35,9 +35,15 @@ In STDIO mode, the client spawns Undine's MCP server as a subprocess and communi
 
 - **Command**:
   ```bash
-  /path/to/undined/bin/undined --mcp-stdio
+  /path/to/undined/bin/undined --mcp-stdio --auto-reload
   ```
-  *(or `undined --mcp-stdio` if installed on `PATH`)*
+  *(or `undined --mcp-stdio --auto-reload` if installed on `PATH`; omit `--auto-reload` to disable automatic in-place reloads)*
+- **In-Place Auto-Reload (`--auto-reload`)**:
+  - When `--auto-reload` is combined with `--mcp-stdio`, UndineD watches both its own executable binary and active `config.toml` (debounced) using unbuffered line reads and `select(2)`.
+  - On update, it closes SQLite cleanly and calls `syscall.Exec` to reload in place while keeping the same PID and MCP client `stdin`/`stdout` pipes intact.
+- **Gmail OAuth Agentic Token Isolation**:
+  - When `[gmail] enabled = true`, MCP on-demand hydration (`hydrate: true`) requires dedicated MCP/agentic OAuth client credentials (`[gmail].mcp_credentials_file` or `mcp_client_id`) and a separate token file (`[gmail].mcp_token_file`, defaulting to `~/.local/share/undined/gmail_mcp_oauth_token.json`), authenticated via `undined auth gmail login --mcp` with read-only `gmail.readonly` scope.
+  - If MCP credentials are not configured, remote Gmail hydration from MCP is disabled and never falls back to the human-facing `gmail_oauth_token.json`.
 - **Standard I/O Invariant**:
   - `stdout` is strictly reserved for newline-delimited JSON-RPC messages.
   - Diagnostics, status traces, and access logs are written to the rotating log file (`~/.cache/undined/undined.log`) and stderr, never to `stdout`.
@@ -505,7 +511,7 @@ tail -f ~/.cache/undined/undined.log | grep --line-buffered "\[undine.mcp\]"
 ### agy CLI Configuration
 Register Undine's MCP server with `agy`:
 ```bash
-agy mcp add undine -- /path/to/undined/bin/undined --mcp-stdio
+agy mcp add undine -- /path/to/undined/bin/undined --mcp-stdio --auto-reload
 ```
 
 ### Antigravity / Claude Desktop Configuration (`mcp_config.json`)
@@ -514,7 +520,7 @@ agy mcp add undine -- /path/to/undined/bin/undined --mcp-stdio
   "mcpServers": {
     "undine": {
       "command": "/path/to/undined/bin/undined",
-      "args": ["--mcp-stdio"]
+      "args": ["--mcp-stdio", "--auto-reload"]
     }
   }
 }
