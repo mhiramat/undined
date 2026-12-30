@@ -103,6 +103,17 @@ credentials_file = "~/.config/undined/gmail_credentials.json"
 # client_secret_cmd = "secret-tool lookup service undined-gmail-oauth user dev@example.com"
 # client_secret = ""
 
+# Dedicated MCP / AI-agent OAuth client & token file (per Google Cloud Agentic Client policy:
+# https://support.google.com/cloud/answer/15549257#agentic-client).
+# MCP on-demand hydration (--mcp-stdio) strictly uses this separate token file (defaults to
+# <data_dir>/gmail_mcp_oauth_token.json) and never falls back to the human-facing gmail_oauth_token.json.
+# Authenticate with: undined auth gmail login --mcp
+# mcp_token_file = "~/.local/share/undined/gmail_mcp_oauth_token.json"
+# mcp_credentials_file = "~/.config/undined/gmail_mcp_credentials.json"
+# mcp_client_id = ""
+# mcp_client_secret_cmd = ""
+# mcp_client_secret = ""
+
 # Selective Label Sync:
 # - Plain Gmail label name:        "INBOX", "lkml/trace"
 # - Aliased LocalFolder=GmailLabel: "Gmail-INBOX=INBOX"

@@ -24,6 +24,8 @@ import (
 const (
 	// DefaultOAuthScope is the minimum Gmail API scope required for bidirectional label sync and send.
 	DefaultOAuthScope = "https://www.googleapis.com/auth/gmail.modify"
+	// MCPReadOnlyOAuthScope is the read-only Gmail API scope for MCP/agentic on-demand message hydration.
+	MCPReadOnlyOAuthScope = "https://www.googleapis.com/auth/gmail.readonly"
 
 	defaultOAuthFlowTimeout = 3 * time.Minute
 	maxOAuthRedirects       = 10
@@ -159,6 +161,7 @@ func readLimitedBody(r io.Reader, limit int64) ([]byte, error) {
 type OAuthFlowOptions struct {
 	Port        int
 	LoginHint   string
+	Scope       string
 	Timeout     time.Duration
 	OpenBrowser func(authURL string) error
 	// ManualURLReader optionally reads a pasted callback URL in headless mode.
@@ -227,7 +230,13 @@ func prepareLoopbackFlow(store *TokenStore, clientID, clientSecret string, endpo
 	}
 	redirectURI := fmt.Sprintf("http://127.0.0.1:%d/oauth2/callback", tcpAddr.Port)
 
-	authURL, err := buildAuthURL(resolved.AuthURL, clientID, redirectURI, state, challenge, opts.LoginHint)
+	scope := strings.TrimSpace(opts.Scope)
+	if scope == "" {
+		scope = DefaultOAuthScope
+	}
+	opts.Scope = scope
+
+	authURL, err := buildAuthURL(resolved.AuthURL, clientID, redirectURI, state, challenge, opts.LoginHint, scope)
 	if err != nil {
 		_ = ln.Close() // best-effort listener cleanup on URL build error
 		return nil, err
@@ -258,16 +267,19 @@ func prepareLoopbackFlow(store *TokenStore, clientID, clientSecret string, endpo
 	return flow, nil
 }
 
-func buildAuthURL(baseAuthURL, clientID, redirectURI, state, challenge, loginHint string) (string, error) {
+func buildAuthURL(baseAuthURL, clientID, redirectURI, state, challenge, loginHint, scope string) (string, error) {
 	u, err := url.Parse(baseAuthURL)
 	if err != nil {
 		return "", fmt.Errorf("invalid oauth authorization url: %w", err)
+	}
+	if strings.TrimSpace(scope) == "" {
+		scope = DefaultOAuthScope
 	}
 	q := u.Query()
 	q.Set("response_type", "code")
 	q.Set("client_id", clientID)
 	q.Set("redirect_uri", redirectURI)
-	q.Set("scope", DefaultOAuthScope)
+	q.Set("scope", scope)
 	q.Set("state", state)
 	q.Set("code_challenge", challenge)
 	q.Set("code_challenge_method", "S256")
@@ -512,6 +524,9 @@ func (f *preparedLoopbackFlow) waitAndExchange(ctx context.Context) (*StoredToke
 
 	if tokenType == "" {
 		tokenType = "Bearer"
+	}
+	if scope == "" {
+		scope = strings.TrimSpace(f.opts.Scope)
 	}
 	if scope == "" {
 		scope = DefaultOAuthScope

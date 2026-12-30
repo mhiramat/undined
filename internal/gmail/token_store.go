@@ -101,12 +101,22 @@ func NewTokenStore(dataDir string, clientID, clientSecret string, endpoints Endp
 	if strings.TrimSpace(dataDir) != "" {
 		tokenPath = filepath.Join(dataDir, constants.GmailOAuthTokenFileName)
 	}
+	return NewTokenStoreAtPath(tokenPath, clientID, clientSecret, endpoints, httpClient)
+}
+
+// NewTokenStoreAtPath creates a TokenStore backed by the exact tokenPath file.
+func NewTokenStoreAtPath(tokenPath string, clientID, clientSecret string, endpoints Endpoints, httpClient *http.Client) *TokenStore {
+	trimmedPath := strings.TrimSpace(tokenPath)
+	var dataDir string
+	if trimmedPath != "" {
+		dataDir = filepath.Dir(trimmedPath)
+	}
 	if httpClient == nil {
 		httpClient = NewHardenedHTTPClient(defaultHTTPTimeout)
 	}
 	return &TokenStore{
 		dataDir:      dataDir,
-		path:         tokenPath,
+		path:         trimmedPath,
 		clientID:     strings.TrimSpace(clientID),
 		clientSecret: strings.TrimSpace(clientSecret),
 		endpoints:    resolveEndpoints(endpoints),

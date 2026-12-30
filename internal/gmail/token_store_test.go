@@ -14,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"undined-go/internal/config"
 	"undined-go/internal/constants"
 )
 
@@ -388,4 +389,69 @@ func containsAny(haystack string, needles ...string) bool {
 		}
 	}
 	return false
+}
+
+func TestNewTokenStoreAtPathAndMCPPollerIsolation(t *testing.T) {
+	t.Parallel()
+
+	tmpDir := t.TempDir()
+	dataDir := filepath.Join(tmpDir, "data")
+	customMCPTokenPath := filepath.Join(tmpDir, "agent-tokens", "mcp_gmail.json")
+
+	// Save a human token in <dataDir>/gmail_oauth_token.json.
+	humanStore := NewTokenStore(dataDir, "human-cid", "human-csec", Endpoints{}, nil)
+	if err := humanStore.Save(&StoredToken{
+		AccessToken:  "human-only-access-token",
+		RefreshToken: "human-only-refresh-token",
+		Expiry:       time.Now().Add(time.Hour),
+		Email:        "dev@example.com",
+	}); err != nil {
+		t.Fatalf("humanStore.Save() error = %v", err)
+	}
+
+	// MCP poller pointing at default path must NOT see the human token.
+	cfgDefault := config.NewDefaultConfig()
+	cfgDefault.General.DataDir = dataDir
+	cfgDefault.Gmail.Enabled = true
+	cfgDefault.Gmail.ClientID = "human-cid"
+	cfgDefault.Gmail.ClientSecret = "human-csec"
+
+	mcpPollerDefault := NewMCPPoller(cfgDefault, nil, nil)
+	if mcpPollerDefault.TokenStore().Path() != filepath.Join(dataDir, constants.GmailMCPOAuthTokenFileName) {
+		t.Fatalf("default MCP token path = %q, want %q", mcpPollerDefault.TokenStore().Path(), filepath.Join(dataDir, constants.GmailMCPOAuthTokenFileName))
+	}
+	if _, err := mcpPollerDefault.TokenStore().ValidAccessToken(context.Background()); !errors.Is(err, ErrTokenNotFound) {
+		t.Fatalf("MCP ValidAccessToken() with only human token = %v, want ErrTokenNotFound", err)
+	}
+
+	// Save a separate MCP token at customMCPTokenPath and verify NewMCPPoller uses it exclusively.
+	mcpStore := NewTokenStoreAtPath(customMCPTokenPath, "mcp-cid", "mcp-csec", Endpoints{}, nil)
+	if err := mcpStore.Save(&StoredToken{
+		AccessToken:  "mcp-agent-access-token",
+		RefreshToken: "mcp-agent-refresh-token",
+		Scope:        MCPReadOnlyOAuthScope,
+		Expiry:       time.Now().Add(time.Hour),
+		Email:        "dev@example.com",
+	}); err != nil {
+		t.Fatalf("mcpStore.Save() error = %v", err)
+	}
+
+	cfgCustom := config.NewDefaultConfig()
+	cfgCustom.General.DataDir = dataDir
+	cfgCustom.Gmail.Enabled = true
+	cfgCustom.Gmail.MCPTokenFile = customMCPTokenPath
+	cfgCustom.Gmail.MCPClientID = "mcp-cid"
+	cfgCustom.Gmail.MCPClientSecret = "mcp-csec"
+
+	mcpPollerCustom := NewMCPPoller(cfgCustom, nil, nil)
+	if mcpPollerCustom.TokenStore().Path() != customMCPTokenPath {
+		t.Fatalf("custom MCP token path = %q, want %q", mcpPollerCustom.TokenStore().Path(), customMCPTokenPath)
+	}
+	tok, err := mcpPollerCustom.TokenStore().ValidAccessToken(context.Background())
+	if err != nil {
+		t.Fatalf("MCP ValidAccessToken(custom) error = %v", err)
+	}
+	if tok != "mcp-agent-access-token" {
+		t.Fatalf("MCP ValidAccessToken(custom) = %q, want %q", tok, "mcp-agent-access-token")
+	}
 }

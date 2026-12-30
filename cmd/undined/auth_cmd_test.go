@@ -732,3 +732,144 @@ func TestResolveLoopbackEndpointsFromEnv(t *testing.T) {
 		})
 	}
 }
+
+func TestAuthGmailMCPFlagUsesSeparateTokenAndReadOnlyScope(t *testing.T) {
+	tmpDir := t.TempDir()
+	dataDir := filepath.Join(tmpDir, "data")
+	customMCPToken := filepath.Join(tmpDir, "mcp-tokens", "agent_token.json")
+	confPath := filepath.Join(tmpDir, "config.toml")
+
+	const (
+		mcpClientID     = "mcp-agent-client-id"
+		mcpClientSecret = "mcp-agent-client-secret"
+		mcpAccess       = "mcp-access-token-secret"
+		mcpRefresh      = "mcp-refresh-token-secret"
+	)
+
+	var seenScope string
+	var revokeCalls int
+	oauthSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/token":
+			if err := r.ParseForm(); err != nil {
+				http.Error(w, err.Error(), http.StatusBadRequest)
+				return
+			}
+			if r.Form.Get("client_id") != mcpClientID || r.Form.Get("client_secret") != mcpClientSecret {
+				http.Error(w, "invalid client credentials", http.StatusUnauthorized)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			// Mock HTTP test server response; encoding a static map cannot fail.
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"access_token":  mcpAccess,
+				"refresh_token": mcpRefresh,
+				"token_type":    "Bearer",
+				"expires_in":    3600,
+				"scope":         gmail.MCPReadOnlyOAuthScope,
+			})
+		case "/profile":
+			w.Header().Set("Content-Type", "application/json")
+			// Mock HTTP test server response; encoding a static map cannot fail.
+			_ = json.NewEncoder(w).Encode(map[string]any{"emailAddress": "dev@example.com"})
+		case "/revoke":
+			revokeCalls++
+			w.WriteHeader(http.StatusOK)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer oauthSrv.Close()
+
+	cfgContent := fmt.Sprintf(`[general]
+data_dir = %q
+maildir_path = %q
+db_path = %q
+
+[gmail]
+enabled = true
+email = "dev@example.com"
+client_id = "human-client-id"
+client_secret = "human-client-secret"
+mcp_token_file = %q
+mcp_client_id = %q
+mcp_client_secret = %q
+`, dataDir, filepath.Join(dataDir, "maildir"), filepath.Join(dataDir, "undined.db"), customMCPToken, mcpClientID, mcpClientSecret)
+	if err := os.WriteFile(confPath, []byte(cfgContent), 0600); err != nil {
+		t.Fatalf("WriteFile(config.toml) failed: %v", err)
+	}
+
+	endpoints := gmail.Endpoints{
+		AuthURL:    oauthSrv.URL + "/auth",
+		TokenURL:   oauthSrv.URL + "/token",
+		RevokeURL:  oauthSrv.URL + "/revoke",
+		ProfileURL: oauthSrv.URL + "/profile",
+	}
+
+	var stdout, stderr bytes.Buffer
+	deps := authCommandDeps{
+		stdout:     &stdout,
+		stderr:     &stderr,
+		endpoints:  endpoints,
+		httpClient: oauthSrv.Client(),
+		openBrowser: func(authURL string) error {
+			parsed, err := url.Parse(authURL)
+			if err != nil {
+				return err
+			}
+			seenScope = parsed.Query().Get("scope")
+			redirectURI := parsed.Query().Get("redirect_uri")
+			state := parsed.Query().Get("state")
+			go func() {
+				cbURL := fmt.Sprintf("%s?code=mcp-auth-code&state=%s", redirectURI, url.QueryEscape(state))
+				resp, getErr := oauthSrv.Client().Get(cbURL)
+				if getErr == nil {
+					// Callback response body is unused; best-effort close in test helper.
+					_ = resp.Body.Close()
+				}
+			}()
+			return nil
+		},
+	}
+
+	// 1. Login with --mcp writes to customMCPToken with gmail.readonly scope and leaves human token untouched.
+	code := runAuthCommandWithDeps([]string{"gmail", "login", "--mcp", "-C", confPath}, deps)
+	if code != 0 {
+		t.Fatalf("login --mcp = %d, want 0; stderr=%s", code, stderr.String())
+	}
+	if seenScope != gmail.MCPReadOnlyOAuthScope {
+		t.Errorf("OAuth scope = %q, want %q", seenScope, gmail.MCPReadOnlyOAuthScope)
+	}
+	if _, err := os.Stat(customMCPToken); err != nil {
+		t.Fatalf("expected MCP token file at %s, stat error = %v", customMCPToken, err)
+	}
+	humanTokenPath := filepath.Join(dataDir, constants.GmailOAuthTokenFileName)
+	if _, err := os.Stat(humanTokenPath); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("human token file %s should not be created by --mcp login (err=%v)", humanTokenPath, err)
+	}
+
+	// 2. Status with --mcp reports authenticated and gmail.readonly scope.
+	stdout.Reset()
+	stderr.Reset()
+	code = runAuthCommandWithDeps([]string{"gmail", "status", "--mcp", "--verify", "-C", confPath}, deps)
+	if code != 0 {
+		t.Fatalf("status --mcp --verify = %d, want 0; stderr=%s", code, stderr.String())
+	}
+	if !strings.Contains(stdout.String(), gmail.MCPReadOnlyOAuthScope) || !strings.Contains(stdout.String(), "Verified:      true") {
+		t.Errorf("status --mcp stdout unexpected:\n%s", stdout.String())
+	}
+
+	// 3. Logout with --mcp revokes and deletes customMCPToken.
+	stdout.Reset()
+	stderr.Reset()
+	code = runAuthCommandWithDeps([]string{"gmail", "logout", "--mcp", "-C", confPath}, deps)
+	if code != 0 {
+		t.Fatalf("logout --mcp = %d, want 0; stderr=%s", code, stderr.String())
+	}
+	if revokeCalls != 1 {
+		t.Errorf("revokeCalls = %d, want 1", revokeCalls)
+	}
+	if _, err := os.Stat(customMCPToken); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("customMCPToken still exists after logout --mcp (err=%v)", err)
+	}
+}

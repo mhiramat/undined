@@ -204,6 +204,7 @@ func runAuthGmailLogin(args []string, defaultConfig string, deps authCommandDeps
 
 	var configPath string
 	var noBrowser bool
+	var mcpMode bool
 	var port int
 	timeout := defaultAuthLoginTimeout
 
@@ -212,6 +213,7 @@ func runAuthGmailLogin(args []string, defaultConfig string, deps authCommandDeps
 	fs.StringVar(&configPath, "config", defaultConfig, "Path to config.toml configuration file")
 	fs.StringVar(&configPath, "C", defaultConfig, "Path to config.toml configuration file (shorthand)")
 	fs.BoolVar(&noBrowser, "no-browser", false, "Print authorization URL and read pasted callback URL from stdin")
+	fs.BoolVar(&mcpMode, "mcp", false, "Authenticate the dedicated MCP/agentic Gmail OAuth client and token file")
 	fs.IntVar(&port, "port", 0, "Loopback OAuth callback port (0 for ephemeral)")
 	fs.DurationVar(&timeout, "timeout", defaultAuthLoginTimeout, "Authorization flow timeout")
 	fs.Usage = func() {
@@ -243,7 +245,12 @@ func runAuthGmailLogin(args []string, defaultConfig string, deps authCommandDeps
 		return 1
 	}
 
-	clientID, clientSecret, err := cfg.Gmail.ResolveClientCredentials()
+	var clientID, clientSecret string
+	if mcpMode {
+		clientID, clientSecret, err = cfg.Gmail.ResolveMCPClientCredentials()
+	} else {
+		clientID, clientSecret, err = cfg.Gmail.ResolveClientCredentials()
+	}
 	if err != nil {
 		fmt.Fprintf(stderr, "Error: %v\n", err)
 		return 1
@@ -254,14 +261,28 @@ func runAuthGmailLogin(args []string, defaultConfig string, deps authCommandDeps
 		fmt.Fprintf(stderr, "Error: %v\n", err)
 		return 1
 	}
-	store := gmail.NewTokenStore(resolveDataDir(cfg), clientID, clientSecret, endpoints, deps.httpClient)
+	var store *gmail.TokenStore
+	if mcpMode {
+		if err := cfg.Gmail.ValidateMCPTokenFile(resolveDataDir(cfg)); err != nil {
+			fmt.Fprintf(stderr, "Error: %v\n", err)
+			return 1
+		}
+		store = gmail.NewTokenStoreAtPath(cfg.Gmail.ResolveMCPTokenPath(resolveDataDir(cfg)), clientID, clientSecret, endpoints, deps.httpClient)
+	} else {
+		store = gmail.NewTokenStore(resolveDataDir(cfg), clientID, clientSecret, endpoints, deps.httpClient)
+	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
+	scope := gmail.DefaultOAuthScope
+	if mcpMode {
+		scope = gmail.MCPReadOnlyOAuthScope
+	}
 	opts := gmail.OAuthFlowOptions{
 		Port:      port,
 		LoginHint: strings.TrimSpace(cfg.Gmail.Email),
+		Scope:     scope,
 		Timeout:   timeout,
 		OnURLReady: func(authURL, redirectURI string) {
 			if noBrowser {
@@ -325,12 +346,14 @@ func runAuthGmailStatus(args []string, defaultConfig string, deps authCommandDep
 
 	var configPath string
 	var verify bool
+	var mcpMode bool
 
 	fs := flag.NewFlagSet("undined auth gmail status", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	fs.StringVar(&configPath, "config", defaultConfig, "Path to config.toml configuration file")
 	fs.StringVar(&configPath, "C", defaultConfig, "Path to config.toml configuration file (shorthand)")
 	fs.BoolVar(&verify, "verify", false, "Verify token validity and test token refresh if expired")
+	fs.BoolVar(&mcpMode, "mcp", false, "Inspect the dedicated MCP/agentic Gmail OAuth token file")
 	fs.Usage = func() {
 		printAuthGmailStatusHelp(stderr)
 	}
@@ -354,7 +377,13 @@ func runAuthGmailStatus(args []string, defaultConfig string, deps authCommandDep
 
 	// Resolve client credentials best-effort so status works even without credentials,
 	// while still enabling refresh during --verify when credentials are configured.
-	clientID, clientSecret, credErr := cfg.Gmail.ResolveClientCredentials()
+	var clientID, clientSecret string
+	var credErr error
+	if mcpMode {
+		clientID, clientSecret, credErr = cfg.Gmail.ResolveMCPClientCredentials()
+	} else {
+		clientID, clientSecret, credErr = cfg.Gmail.ResolveClientCredentials()
+	}
 	if credErr != nil {
 		clientID = ""
 		clientSecret = ""
@@ -365,7 +394,16 @@ func runAuthGmailStatus(args []string, defaultConfig string, deps authCommandDep
 		fmt.Fprintf(stderr, "Error: %v\n", err)
 		return 1
 	}
-	store := gmail.NewTokenStore(resolveDataDir(cfg), clientID, clientSecret, endpoints, deps.httpClient)
+	var store *gmail.TokenStore
+	if mcpMode {
+		if err := cfg.Gmail.ValidateMCPTokenFile(resolveDataDir(cfg)); err != nil {
+			fmt.Fprintf(stderr, "Error: %v\n", err)
+			return 1
+		}
+		store = gmail.NewTokenStoreAtPath(cfg.Gmail.ResolveMCPTokenPath(resolveDataDir(cfg)), clientID, clientSecret, endpoints, deps.httpClient)
+	} else {
+		store = gmail.NewTokenStore(resolveDataDir(cfg), clientID, clientSecret, endpoints, deps.httpClient)
+	}
 
 	var verifyErr error
 	if verify {
@@ -422,12 +460,14 @@ func runAuthGmailLogout(args []string, defaultConfig string, deps authCommandDep
 
 	var configPath string
 	var noRevoke bool
+	var mcpMode bool
 
 	fs := flag.NewFlagSet("undined auth gmail logout", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	fs.StringVar(&configPath, "config", defaultConfig, "Path to config.toml configuration file")
 	fs.StringVar(&configPath, "C", defaultConfig, "Path to config.toml configuration file (shorthand)")
 	fs.BoolVar(&noRevoke, "no-revoke", false, "Remove local token file without revoking token remotely")
+	fs.BoolVar(&mcpMode, "mcp", false, "Revoke and remove the dedicated MCP/agentic Gmail OAuth token file")
 	fs.Usage = func() {
 		printAuthGmailLogoutHelp(stderr)
 	}
@@ -454,7 +494,16 @@ func runAuthGmailLogout(args []string, defaultConfig string, deps authCommandDep
 		fmt.Fprintf(stderr, "Error: %v\n", err)
 		return 1
 	}
-	store := gmail.NewTokenStore(resolveDataDir(cfg), "", "", endpoints, deps.httpClient)
+	var store *gmail.TokenStore
+	if mcpMode {
+		if err := cfg.Gmail.ValidateMCPTokenFile(resolveDataDir(cfg)); err != nil {
+			fmt.Fprintf(stderr, "Error: %v\n", err)
+			return 1
+		}
+		store = gmail.NewTokenStoreAtPath(cfg.Gmail.ResolveMCPTokenPath(resolveDataDir(cfg)), "", "", endpoints, deps.httpClient)
+	} else {
+		store = gmail.NewTokenStore(resolveDataDir(cfg), "", "", endpoints, deps.httpClient)
+	}
 	displayPath := config.DisplayPath(store.Path())
 
 	tok, loadErr := store.Load()
@@ -585,6 +634,7 @@ func printAuthGmailLoginHelp(w io.Writer) {
 
 Options:
   -C, --config <path>                 Specify custom path to config.toml
+      --mcp                           Authenticate dedicated MCP/agentic OAuth client (gmail.readonly)
       --no-browser                    Print URL and paste callback URL into stdin
       --port <port>                   Loopback callback port (default 0)
       --timeout <duration>            Authorization timeout (default 3m)`)
@@ -595,6 +645,7 @@ func printAuthGmailStatusHelp(w io.Writer) {
 
 Options:
   -C, --config <path>                 Specify custom path to config.toml
+      --mcp                           Inspect dedicated MCP/agentic Gmail OAuth token
       --verify                        Verify token validity and refresh if expired`)
 }
 
@@ -603,5 +654,6 @@ func printAuthGmailLogoutHelp(w io.Writer) {
 
 Options:
   -C, --config <path>                 Specify custom path to config.toml
+      --mcp                           Revoke and delete dedicated MCP/agentic Gmail OAuth token
       --no-revoke                     Delete local token without remote revocation`)
 }

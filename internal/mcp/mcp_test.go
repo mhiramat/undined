@@ -1044,18 +1044,32 @@ func TestMCPWriteDraftWithAttachments(t *testing.T) {
 	if err := os.WriteFile(gmailTokenPath, []byte(`{"access_token":"secret"}`), 0600); err != nil {
 		t.Fatalf("os.WriteFile(gmail_oauth_token.json) failed: %v", err)
 	}
+	gmailMCPTokenPath := filepath.Join(artifactDir, constants.GmailMCPOAuthTokenFileName)
+	if err := os.WriteFile(gmailMCPTokenPath, []byte(`{"access_token":"mcp-secret"}`), 0600); err != nil {
+		t.Fatalf("os.WriteFile(gmail_mcp_oauth_token.json) failed: %v", err)
+	}
 	customCredsDir := t.TempDir()
 	customCredsPath := filepath.Join(customCredsDir, "oauth_client.json")
 	if err := os.WriteFile(customCredsPath, []byte(`{"installed":{"client_id":"id","client_secret":"sec"}}`), 0600); err != nil {
 		t.Fatalf("os.WriteFile(customCredsPath) failed: %v", err)
 	}
+	customMCPCredsPath := filepath.Join(customCredsDir, "mcp_oauth_client.json")
+	if err := os.WriteFile(customMCPCredsPath, []byte(`{"installed":{"client_id":"mcp-id","client_secret":"mcp-sec"}}`), 0600); err != nil {
+		t.Fatalf("os.WriteFile(customMCPCredsPath) failed: %v", err)
+	}
+	customMCPTokenPath := filepath.Join(customCredsDir, "custom_agent_token.json")
+	if err := os.WriteFile(customMCPTokenPath, []byte(`{"access_token":"custom-mcp-secret"}`), 0600); err != nil {
+		t.Fatalf("os.WriteFile(customMCPTokenPath) failed: %v", err)
+	}
 	server.Config.Gmail.CredentialsFile = customCredsPath
+	server.Config.Gmail.MCPCredentialsFile = customMCPCredsPath
+	server.Config.Gmail.MCPTokenFile = customMCPTokenPath
 	customCredsSymlink := filepath.Join(artifactDir, "creds_link.json")
 	if err := os.Symlink(customCredsPath, customCredsSymlink); err != nil {
 		t.Fatalf("os.Symlink(customCredsPath) failed: %v", err)
 	}
 
-	for _, blockedPath := range []string{tokenPath, symlinkPath, gmailTokenPath, customCredsPath, customCredsSymlink} {
+	for _, blockedPath := range []string{tokenPath, symlinkPath, gmailTokenPath, gmailMCPTokenPath, customCredsPath, customMCPCredsPath, customMCPTokenPath, customCredsSymlink} {
 		blockedRes, callErr := server.CallTool(ctx, "write_draft_message", map[string]interface{}{
 			"to":          "dev@example.com",
 			"subject":     "Blocked attachment",

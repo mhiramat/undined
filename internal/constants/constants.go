@@ -18,15 +18,16 @@ const (
 	EnvXDGCacheHome       = "XDG_CACHE_HOME"
 
 	// File and Path Names
-	ConfigFileName          = "config.toml"
-	ConfigExampleName       = "config.toml.example"
-	LogFileName             = "undined.log"
-	DBFileName              = "undined.db"
-	AuthTokenFileName       = "auth_token"
-	GmailOAuthTokenFileName = "gmail_oauth_token.json"
-	SessionCookieName       = "undine_session"
-	PIDFileName             = "undined.pid"
-	BrowserProfileDirName   = "browser-profile"
+	ConfigFileName             = "config.toml"
+	ConfigExampleName          = "config.toml.example"
+	LogFileName                = "undined.log"
+	DBFileName                 = "undined.db"
+	AuthTokenFileName          = "auth_token"
+	GmailOAuthTokenFileName    = "gmail_oauth_token.json"
+	GmailMCPOAuthTokenFileName = "gmail_mcp_oauth_token.json"
+	SessionCookieName          = "undine_session"
+	PIDFileName                = "undined.pid"
+	BrowserProfileDirName      = "browser-profile"
 	// AppWMClass matches Chromium's Ozone/Wayland --app app_id format (chrome-<host>__-Default)
 	// and is also passed via --class so X11/XWayland and Wayland map to StartupWMClass consistently.
 	AppWMClass       = "chrome-127.0.0.1__-Default"

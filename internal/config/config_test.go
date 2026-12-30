@@ -800,3 +800,76 @@ func TestHasClientCredentialsConfiguredNoSubprocess(t *testing.T) {
 		t.Fatal("HasClientCredentialsConfigured(dir) = true, want false")
 	}
 }
+
+func TestGmailMCPTokenSeparationAndCredentials(t *testing.T) {
+	tmpDir := t.TempDir()
+	dataDir := filepath.Join(tmpDir, "data")
+	customToken := filepath.Join(tmpDir, "tokens", "agent_gmail_token.json")
+	mcpCreds := filepath.Join(tmpDir, "mcp_creds.json")
+	if err := os.WriteFile(mcpCreds, []byte(`{"installed":{"client_id":"mcp-cid","client_secret":"mcp-csec"}}`), 0600); err != nil {
+		t.Fatalf("WriteFile(mcpCreds) failed: %v", err)
+	}
+
+	// Default MCP token path must be distinct from human gmail_oauth_token.json.
+	gDefault := &GmailConfig{ClientID: "human-cid", ClientSecret: "human-csec"}
+	gotDefaultToken := gDefault.ResolveMCPTokenPath(dataDir)
+	wantDefaultToken := filepath.Join(dataDir, constants.GmailMCPOAuthTokenFileName)
+	if gotDefaultToken != wantDefaultToken {
+		t.Errorf("ResolveMCPTokenPath(default) = %q, want %q", gotDefaultToken, wantDefaultToken)
+	}
+
+	// ResolveMCPClientCredentials must NOT fall back to human ClientID/ClientSecret.
+	if _, _, err := gDefault.ResolveMCPClientCredentials(); err == nil {
+		t.Fatalf("ResolveMCPClientCredentials() unexpectedly succeeded using human credentials")
+	}
+
+	// Custom MCP token path and credentials file resolve cleanly.
+	gMCP := &GmailConfig{
+		MCPTokenFile:       customToken,
+		MCPCredentialsFile: mcpCreds,
+	}
+	if got := gMCP.ResolveMCPTokenPath(dataDir); got != customToken {
+		t.Errorf("ResolveMCPTokenPath(custom) = %q, want %q", got, customToken)
+	}
+	if !gMCP.HasMCPClientCredentialsConfigured() {
+		t.Errorf("HasMCPClientCredentialsConfigured() = false, want true")
+	}
+	cid, csec, err := gMCP.ResolveMCPClientCredentials()
+	if err != nil {
+		t.Fatalf("ResolveMCPClientCredentials() error = %v", err)
+	}
+	if cid != "mcp-cid" || csec != "mcp-csec" {
+		t.Errorf("ResolveMCPClientCredentials() = (%q, %q), want (%q, %q)", cid, csec, "mcp-cid", "mcp-csec")
+	}
+
+	// ValidateMailSyncConfig must reject mcp_token_file colliding with human gmail_oauth_token.json.
+	cfgCollide := NewDefaultConfig()
+	cfgCollide.General.DataDir = dataDir
+	cfgCollide.Gmail.Enabled = true
+	cfgCollide.Gmail.MCPTokenFile = filepath.Join(dataDir, constants.GmailOAuthTokenFileName)
+	if err := cfgCollide.ValidateMailSyncConfig(); err == nil {
+		t.Fatalf("ValidateMailSyncConfig() accepted mcp_token_file identical to primary gmail_oauth_token.json")
+	}
+
+	// Distinct mcp_token_file passes validation.
+	cfgCollide.Gmail.MCPTokenFile = customToken
+	if err := cfgCollide.ValidateMailSyncConfig(); err != nil {
+		t.Fatalf("ValidateMailSyncConfig(distinct mcp_token_file) error = %v", err)
+	}
+
+	// FormatActiveConfig must redact mcp_client_secret.
+	redactedConfPath := filepath.Join(tmpDir, "redacted.toml")
+	if err := os.WriteFile(redactedConfPath, []byte("[gmail]\nmcp_client_secret = \"super-secret-agent-value\"\n"), 0600); err != nil {
+		t.Fatalf("WriteFile(redacted.toml) failed: %v", err)
+	}
+	formatted, err := FormatActiveConfig(redactedConfPath)
+	if err != nil {
+		t.Fatalf("FormatActiveConfig() error = %v", err)
+	}
+	if strings.Contains(formatted, "super-secret-agent-value") {
+		t.Errorf("FormatActiveConfig leaked gmail.mcp_client_secret")
+	}
+	if !strings.Contains(formatted, `mcp_client_secret = "[REDACTED]"`) {
+		t.Errorf("FormatActiveConfig missing redacted mcp_client_secret entry:\n%s", formatted)
+	}
+}

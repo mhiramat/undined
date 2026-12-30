@@ -235,6 +235,10 @@ func GetConfigValue(cfg *Config, keyPath string) (string, error) {
 				"credentials_file":      cfg.Gmail.CredentialsFile,
 				"client_id":             cfg.Gmail.ClientID,
 				"client_secret_cmd":     cfg.Gmail.ClientSecretCmd,
+				"mcp_token_file":        cfg.Gmail.MCPTokenFile,
+				"mcp_credentials_file":  cfg.Gmail.MCPCredentialsFile,
+				"mcp_client_id":         cfg.Gmail.MCPClientID,
+				"mcp_client_secret_cmd": cfg.Gmail.MCPClientSecretCmd,
 				"sync_labels":           cfg.Gmail.SyncLabels,
 				"tag_label_prefix":      cfg.Gmail.TagLabelPrefix,
 				"poll_interval_seconds": cfg.Gmail.PollIntervalSeconds,
@@ -256,6 +260,16 @@ func GetConfigValue(cfg *Config, keyPath string) (string, error) {
 			return cfg.Gmail.ClientSecret, nil
 		case "client_secret_cmd":
 			return cfg.Gmail.ClientSecretCmd, nil
+		case "mcp_token_file":
+			return cfg.Gmail.MCPTokenFile, nil
+		case "mcp_credentials_file":
+			return cfg.Gmail.MCPCredentialsFile, nil
+		case "mcp_client_id":
+			return cfg.Gmail.MCPClientID, nil
+		case "mcp_client_secret":
+			return cfg.Gmail.MCPClientSecret, nil
+		case "mcp_client_secret_cmd":
+			return cfg.Gmail.MCPClientSecretCmd, nil
 		case "sync_labels":
 			return formatStringSlice(cfg.Gmail.SyncLabels), nil
 		case "tag_label_prefix":

@@ -89,17 +89,31 @@ func initSyncProviders(base *BaseRuntime) (*imap.Poller, *gmail.Poller, *service
 	return poller, gmailPoller, coord
 }
 
+func initMCPSyncProviders(base *BaseRuntime) (*imap.Poller, *gmail.Poller, *service.MultiProviderCoordinator) {
+	var poller *imap.Poller
+	if base.Config.IMAP.Enabled && strings.TrimSpace(base.Config.IMAP.Username) != "" {
+		poller = imap.NewPoller(base.Config, base.Maildir, base.DB)
+	}
+	var gmailPoller *gmail.Poller
+	if base.Config.Gmail.Enabled {
+		gmailPoller = gmail.NewMCPPoller(base.Config, base.Maildir, base.DB)
+	}
+	coord := service.NewMultiProviderCoordinator(base.Config, base.DB, poller, gmailPoller)
+	return poller, gmailPoller, coord
+}
+
 // BuildMCPServer wires the standalone --mcp-stdio server with NoOpEventPublisher
 // and QueuedIMAPSyncer so out-of-process MCP calls remain decoupled from daemon memory.
 // When IMAP or Gmail backends are configured, an inactive coordinator is wired solely for
-// explicit opt-in body hydration (get_email / get_thread_context with hydrate=true) and
-// remote Gmail Trash cleanup.
+// explicit opt-in body hydration (get_email / get_thread_context with hydrate=true).
+// Gmail hydration strictly uses the dedicated MCP/agentic OAuth token file and never
+// falls back to the human-facing daemon token.
 // Precondition: base and base.Config must be non-nil (returned from InitBaseRuntime).
 func BuildMCPServer(base *BaseRuntime) *mcp.Server {
 	ms := service.NewMailStore(base.DB, base.Maildir)
 	pub := service.NoOpEventPublisher{}
 	cmtSvc := service.NewCommentService(base.DB, pub)
-	poller, _, coord := initSyncProviders(base)
+	poller, _, coord := initMCPSyncProviders(base)
 	msgSvc := service.NewMessageService(
 		base.Config,
 		base.DB,
@@ -110,7 +124,6 @@ func BuildMCPServer(base *BaseRuntime) *mcp.Server {
 	)
 	if coord.HasAnyBackend() {
 		msgSvc.SetRemoteHydrator(coord)
-		msgSvc.SetRemoteTrasher(coord)
 	}
 	draftSvc := service.NewDraftService(base.Config, base.DB, base.Maildir, ms, nil, msgSvc, cmtSvc, pub)
 	seriesMgr := series.NewManager(base.Config, base.DB, base.Maildir, nil, nil)

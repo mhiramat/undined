@@ -116,6 +116,39 @@ func NewPollerFromConfig(cfg *config.Config, store *maildir.MaildirStore, db *da
 	}, nil
 }
 
+// NewMCPPoller creates an inactive Gmail Poller for MCP/agentic on-demand hydration using
+// dedicated MCP OAuth credentials and token file (never sharing the human-facing token).
+func NewMCPPoller(cfg *config.Config, store *maildir.MaildirStore, db *database.Database) *Poller {
+	dataDir := resolveGmailDataDir(cfg)
+	var tokenPath, clientID, clientSecret string
+	timeout := defaultHTTPTimeout
+	if cfg != nil {
+		tokenPath = cfg.Gmail.ResolveMCPTokenPath(dataDir)
+		if id, secret, credErr := cfg.Gmail.ResolveMCPClientCredentials(); credErr == nil {
+			clientID = id
+			clientSecret = secret
+		}
+		if cfg.Gmail.TimeoutSeconds > 0 {
+			timeout = time.Duration(cfg.Gmail.TimeoutSeconds * float64(time.Second))
+		}
+	}
+	httpClient := NewHardenedHTTPClient(timeout)
+	tokenStore := NewTokenStoreAtPath(tokenPath, clientID, clientSecret, Endpoints{}, httpClient)
+	client := NewClient(tokenStore, httpClient)
+	return &Poller{
+		Config:          cfg,
+		Maildir:         store,
+		DB:              db,
+		Client:          client,
+		tokenStore:      tokenStore,
+		syncProgress:    make(map[int64]*imap.SyncStatus),
+		cancelRequested: make(map[int64]bool),
+		syncCancels:     make(map[int64]context.CancelFunc),
+		immediateSyncCh: make(chan struct{}, 1),
+		reauthCooldown:  defaultReauthCooldown,
+	}
+}
+
 func initClientFromConfig(cfg *config.Config, client *Client) (*TokenStore, *Client, error) {
 	if client != nil {
 		return client.tokenStore, client, nil
@@ -1392,6 +1425,9 @@ func (p *Poller) processTagSyncQueue(ctx context.Context) (int, error) {
 // HydrateMessage downloads a raw RFC 5322 Gmail message on demand, stores it in Maildir,
 // and updates or indexes the SQLite message record without emitting SSE events.
 func (p *Poller) HydrateMessage(folderName string, folderID int64, gmailMsgID string, messageDBID int64) (*database.Message, error) {
+	if p != nil && p.initErr != nil {
+		return nil, p.initErr
+	}
 	if p == nil || p.Client == nil || p.DB == nil || p.Maildir == nil {
 		return nil, fmt.Errorf("gmail hydration dependencies are not initialized")
 	}

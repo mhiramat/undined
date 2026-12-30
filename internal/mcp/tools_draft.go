@@ -115,6 +115,20 @@ func isBlockedMCPAttachmentPath(expandedPath string, cfg *config.Config, configP
 			blockedFiles = append(blockedFiles, absCred)
 		}
 	}
+	if cfg != nil && strings.TrimSpace(cfg.Gmail.MCPCredentialsFile) != "" {
+		credPath := config.ExpandPath(strings.TrimSpace(cfg.Gmail.MCPCredentialsFile))
+		blockedFiles = append(blockedFiles, canonicalPath(credPath))
+		if absCred, err := filepath.Abs(credPath); err == nil {
+			blockedFiles = append(blockedFiles, absCred)
+		}
+	}
+	if cfg != nil && strings.TrimSpace(cfg.Gmail.MCPTokenFile) != "" {
+		tokPath := config.ExpandPath(strings.TrimSpace(cfg.Gmail.MCPTokenFile))
+		blockedFiles = append(blockedFiles, canonicalPath(tokPath))
+		if absTok, err := filepath.Abs(tokPath); err == nil {
+			blockedFiles = append(blockedFiles, absTok)
+		}
+	}
 
 	if home, err := os.UserHomeDir(); err == nil && home != "" {
 		for _, relDir := range []string{
@@ -150,7 +164,10 @@ func isBlockedMCPAttachmentPath(expandedPath string, cfg *config.Config, configP
 		if strings.EqualFold(base, constants.AuthTokenFileName) || strings.HasPrefix(lowerBase, ".auth_token.") {
 			return true, "UndineD authentication token file"
 		}
-		if strings.EqualFold(base, constants.GmailOAuthTokenFileName) || strings.HasPrefix(lowerBase, ".gmail_oauth_token.") {
+		if strings.EqualFold(base, constants.GmailOAuthTokenFileName) ||
+			strings.HasPrefix(lowerBase, ".gmail_oauth_token.") ||
+			strings.EqualFold(base, constants.GmailMCPOAuthTokenFileName) ||
+			strings.HasPrefix(lowerBase, ".gmail_mcp_oauth_token.") {
 			return true, "UndineD Gmail OAuth token file"
 		}
 		for _, bf := range blockedFiles {

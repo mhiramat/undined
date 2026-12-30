@@ -203,6 +203,11 @@ type GmailConfig struct {
 	ClientID            string   `toml:"client_id" json:"client_id"`
 	ClientSecret        string   `toml:"client_secret" json:"client_secret"`
 	ClientSecretCmd     string   `toml:"client_secret_cmd" json:"client_secret_cmd"`
+	MCPTokenFile        string   `toml:"mcp_token_file" json:"mcp_token_file"`
+	MCPCredentialsFile  string   `toml:"mcp_credentials_file" json:"mcp_credentials_file"`
+	MCPClientID         string   `toml:"mcp_client_id" json:"mcp_client_id"`
+	MCPClientSecret     string   `toml:"mcp_client_secret" json:"mcp_client_secret"`
+	MCPClientSecretCmd  string   `toml:"mcp_client_secret_cmd" json:"mcp_client_secret_cmd"`
 	SyncLabels          []string `toml:"sync_labels" json:"sync_labels"`
 	TagLabelPrefix      string   `toml:"tag_label_prefix" json:"tag_label_prefix"`
 	PollIntervalSeconds int      `toml:"poll_interval_seconds" json:"poll_interval_seconds"`
@@ -294,10 +299,23 @@ func (g *GmailConfig) HasClientCredentialsConfigured() bool {
 	if g == nil {
 		return false
 	}
-	if strings.TrimSpace(g.ClientID) != "" {
-		return strings.TrimSpace(g.ClientSecret) != "" || strings.TrimSpace(g.ClientSecretCmd) != ""
+	return hasOAuthCredentialsConfigured(g.ClientID, g.ClientSecret, g.ClientSecretCmd, g.CredentialsFile)
+}
+
+// HasMCPClientCredentialsConfigured reports whether MCP-dedicated (agentic) Gmail OAuth
+// client credentials are configured without executing external mcp_client_secret_cmd subprocesses.
+func (g *GmailConfig) HasMCPClientCredentialsConfigured() bool {
+	if g == nil {
+		return false
 	}
-	credsPath := strings.TrimSpace(g.CredentialsFile)
+	return hasOAuthCredentialsConfigured(g.MCPClientID, g.MCPClientSecret, g.MCPClientSecretCmd, g.MCPCredentialsFile)
+}
+
+func hasOAuthCredentialsConfigured(clientID, clientSecret, clientSecretCmd, credsFile string) bool {
+	if strings.TrimSpace(clientID) != "" {
+		return strings.TrimSpace(clientSecret) != "" || strings.TrimSpace(clientSecretCmd) != ""
+	}
+	credsPath := strings.TrimSpace(credsFile)
 	if credsPath == "" {
 		return false
 	}
@@ -321,28 +339,88 @@ func (g *GmailConfig) HasClientCredentialsConfigured() bool {
 	return true
 }
 
+// ValidateMCPTokenFile ensures mcp_token_file (when explicitly set) contains no control
+// characters and does not collide with the primary human-facing Gmail OAuth token file.
+func (g *GmailConfig) ValidateMCPTokenFile(dataDir string) error {
+	if g == nil {
+		return nil
+	}
+	rawMCPToken := strings.TrimSpace(g.MCPTokenFile)
+	if rawMCPToken == "" {
+		return nil
+	}
+	if strings.ContainsAny(rawMCPToken, "\x00\r\n") {
+		return fmt.Errorf("gmail mcp_token_file contains invalid control characters")
+	}
+	if strings.TrimSpace(dataDir) == "" {
+		dataDir = constants.DefaultDataDir
+	}
+	humanTokenPath := filepath.Clean(filepath.Join(ExpandPath(dataDir), constants.GmailOAuthTokenFileName))
+	mcpTokenPath := filepath.Clean(ExpandPath(rawMCPToken))
+	if absHuman, err := filepath.Abs(humanTokenPath); err == nil {
+		humanTokenPath = absHuman
+	}
+	if absMCP, err := filepath.Abs(mcpTokenPath); err == nil {
+		mcpTokenPath = absMCP
+	}
+	if mcpTokenPath == humanTokenPath {
+		return fmt.Errorf("gmail mcp_token_file must be separate from the primary Gmail OAuth token file (%s)", DisplayPath(humanTokenPath))
+	}
+	return nil
+}
+
+// ResolveMCPTokenPath returns the persisted OAuth token path for MCP/agentic Gmail access.
+// When mcp_token_file is unset, it defaults to <dataDir>/gmail_mcp_oauth_token.json so it
+// never shares the human-facing gmail_oauth_token.json file.
+func (g *GmailConfig) ResolveMCPTokenPath(dataDir string) string {
+	if g != nil {
+		if custom := strings.TrimSpace(g.MCPTokenFile); custom != "" {
+			return ExpandPath(custom)
+		}
+	}
+	if strings.TrimSpace(dataDir) == "" {
+		return ""
+	}
+	return filepath.Join(ExpandPath(dataDir), constants.GmailMCPOAuthTokenFileName)
+}
+
 // ResolveClientCredentials resolves the OAuth client ID and secret from inline settings,
 // client_secret_cmd, or the Google Cloud OAuth credentials JSON file.
 func (g *GmailConfig) ResolveClientCredentials() (clientID, clientSecret string, err error) {
 	if g == nil {
 		return "", "", fmt.Errorf("gmail config is nil")
 	}
+	return resolveOAuthClientCredentials("gmail", g.ClientID, g.ClientSecret, g.ClientSecretCmd, g.CredentialsFile)
+}
 
-	clientID = strings.TrimSpace(g.ClientID)
-	clientSecret = strings.TrimSpace(g.ClientSecret)
+// ResolveMCPClientCredentials resolves the MCP-dedicated (agentic) OAuth client ID and secret
+// without ever falling back to the human-facing [gmail] client credentials.
+func (g *GmailConfig) ResolveMCPClientCredentials() (clientID, clientSecret string, err error) {
+	if g == nil {
+		return "", "", fmt.Errorf("gmail config is nil")
+	}
+	return resolveOAuthClientCredentials("gmail mcp", g.MCPClientID, g.MCPClientSecret, g.MCPClientSecretCmd, g.MCPCredentialsFile)
+}
+
+func resolveOAuthClientCredentials(label, rawClientID, rawClientSecret, rawClientSecretCmd, rawCredsFile string) (clientID, clientSecret string, err error) {
+	clientID = strings.TrimSpace(rawClientID)
+	clientSecret = strings.TrimSpace(rawClientSecret)
 	if clientID != "" {
-		if clientSecret == "" && strings.TrimSpace(g.ClientSecretCmd) != "" {
-			secret, cmdErr := ExecuteSecretCommand(g.ClientSecretCmd)
+		if clientSecret == "" && strings.TrimSpace(rawClientSecretCmd) != "" {
+			secret, cmdErr := ExecuteSecretCommand(rawClientSecretCmd)
 			if cmdErr != nil {
-				return "", "", fmt.Errorf("failed to resolve gmail client secret: %w", cmdErr)
+				return "", "", fmt.Errorf("failed to resolve %s client secret: %w", label, cmdErr)
 			}
 			clientSecret = strings.TrimSpace(secret)
 		}
 		return clientID, clientSecret, nil
 	}
 
-	credsPath := strings.TrimSpace(g.CredentialsFile)
+	credsPath := strings.TrimSpace(rawCredsFile)
 	if credsPath == "" {
+		if label == "gmail mcp" {
+			return "", "", fmt.Errorf("gmail mcp_client_id or mcp_credentials_file is not configured")
+		}
 		return "", "", fmt.Errorf("gmail client_id or credentials_file is not configured")
 	}
 
@@ -350,21 +428,21 @@ func (g *GmailConfig) ResolveClientCredentials() (clientID, clientSecret string,
 	display := DisplayPath(expanded)
 	info, err := os.Lstat(expanded)
 	if err != nil {
-		return "", "", fmt.Errorf("failed to stat gmail credentials file %s: %w", display, err)
+		return "", "", fmt.Errorf("failed to stat %s credentials file %s: %w", label, display, err)
 	}
 	if info.Mode()&os.ModeSymlink != 0 {
-		return "", "", fmt.Errorf("gmail credentials file %s must not be a symlink", display)
+		return "", "", fmt.Errorf("%s credentials file %s must not be a symlink", label, display)
 	}
 	if !info.Mode().IsRegular() {
-		return "", "", fmt.Errorf("gmail credentials file %s must be a regular file", display)
+		return "", "", fmt.Errorf("%s credentials file %s must be a regular file", label, display)
 	}
 
 	f, err := os.OpenFile(expanded, os.O_RDONLY|syscall.O_NOFOLLOW, 0)
 	if err != nil {
 		if errors.Is(err, syscall.ELOOP) {
-			return "", "", fmt.Errorf("gmail credentials file %s must not be a symlink", display)
+			return "", "", fmt.Errorf("%s credentials file %s must not be a symlink", label, display)
 		}
-		return "", "", fmt.Errorf("failed to open gmail credentials file %s: %w", display, err)
+		return "", "", fmt.Errorf("failed to open %s credentials file %s: %w", label, display, err)
 	}
 	defer func() {
 		// Read-only file; close errors do not affect already-read bytes.
@@ -373,24 +451,24 @@ func (g *GmailConfig) ResolveClientCredentials() (clientID, clientSecret string,
 
 	finfo, err := f.Stat()
 	if err != nil {
-		return "", "", fmt.Errorf("failed to stat opened gmail credentials file %s: %w", display, err)
+		return "", "", fmt.Errorf("failed to stat opened %s credentials file %s: %w", label, display, err)
 	}
 	if !finfo.Mode().IsRegular() {
-		return "", "", fmt.Errorf("gmail credentials file %s must be a regular file", display)
+		return "", "", fmt.Errorf("%s credentials file %s must be a regular file", label, display)
 	}
 	if finfo.Size() > maxGmailCredentialsFileBytes {
-		return "", "", fmt.Errorf("gmail credentials file %s exceeds 1 MiB limit", display)
+		return "", "", fmt.Errorf("%s credentials file %s exceeds 1 MiB limit", label, display)
 	}
 	if perm := finfo.Mode().Perm(); perm&0077 != 0 {
-		log.Printf("Warning: gmail credentials file %s has permissive permissions %04o (recommend 0600)", display, perm)
+		log.Printf("Warning: %s credentials file %s has permissive permissions %04o (recommend 0600)", label, display, perm)
 	}
 
 	data, err := io.ReadAll(io.LimitReader(f, maxGmailCredentialsFileBytes+1))
 	if err != nil {
-		return "", "", fmt.Errorf("failed to read gmail credentials file %s: %w", display, err)
+		return "", "", fmt.Errorf("failed to read %s credentials file %s: %w", label, display, err)
 	}
 	if int64(len(data)) > maxGmailCredentialsFileBytes {
-		return "", "", fmt.Errorf("gmail credentials file %s exceeds 1 MiB limit", display)
+		return "", "", fmt.Errorf("%s credentials file %s exceeds 1 MiB limit", label, display)
 	}
 
 	type oauthClientBlock struct {
@@ -402,7 +480,7 @@ func (g *GmailConfig) ResolveClientCredentials() (clientID, clientSecret string,
 		Web       *oauthClientBlock `json:"web"`
 	}
 	if err := json.Unmarshal(data, &parsed); err != nil {
-		return "", "", fmt.Errorf("failed to parse gmail credentials file %s: %w", display, err)
+		return "", "", fmt.Errorf("failed to parse %s credentials file %s: %w", label, display, err)
 	}
 
 	var block *oauthClientBlock
@@ -412,7 +490,7 @@ func (g *GmailConfig) ResolveClientCredentials() (clientID, clientSecret string,
 		block = parsed.Web
 	}
 	if block == nil {
-		return "", "", fmt.Errorf("gmail credentials file %s missing installed or web client_id", display)
+		return "", "", fmt.Errorf("%s credentials file %s missing installed or web client_id", label, display)
 	}
 
 	return strings.TrimSpace(block.ClientID), strings.TrimSpace(block.ClientSecret), nil
@@ -484,6 +562,10 @@ func (c *Config) ValidateMailSyncConfig() error {
 						m.LocalFolder, imapFolder, "Gmail-"+m.LocalFolder+"="+m.GmailLabel)
 				}
 			}
+		}
+
+		if err := c.Gmail.ValidateMCPTokenFile(c.General.DataDir); err != nil {
+			return err
 		}
 	}
 
@@ -1062,6 +1144,12 @@ func Load(explicitPath ...string) (*Config, error) {
 	cfg.SMTP.SignatureFile = ExpandPath(cfg.SMTP.SignatureFile)
 	if cfg.Gmail.CredentialsFile != "" {
 		cfg.Gmail.CredentialsFile = ExpandPath(cfg.Gmail.CredentialsFile)
+	}
+	if cfg.Gmail.MCPTokenFile != "" {
+		cfg.Gmail.MCPTokenFile = ExpandPath(cfg.Gmail.MCPTokenFile)
+	}
+	if cfg.Gmail.MCPCredentialsFile != "" {
+		cfg.Gmail.MCPCredentialsFile = ExpandPath(cfg.Gmail.MCPCredentialsFile)
 	}
 	if cfg.Review.PromptFile != "" {
 		cfg.Review.PromptFile = ExpandPath(cfg.Review.PromptFile)
