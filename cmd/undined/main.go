@@ -289,6 +289,7 @@ func main() {
 	var showConfigPath bool
 	var openApp bool
 	var browserFlag string
+	var autoReload bool
 
 	flag.StringVar(&configPath, "config", "", "Path to config.toml configuration file.")
 	flag.StringVar(&configPath, "C", "", "Path to config.toml configuration file (shorthand).")
@@ -296,6 +297,7 @@ func main() {
 	flag.IntVar(&port, "port", 0, "Port number to bind Web UI and API (overrides config).")
 	flag.IntVar(&port, "p", 0, "Port number to bind Web UI and API (shorthand).")
 	flag.BoolVar(&mcpStdio, "mcp-stdio", false, "Run in MCP STDIO mode (JSON-RPC 2.0 over stdin/stdout).")
+	flag.BoolVar(&autoReload, "auto-reload", false, "Automatically re-exec --mcp-stdio in place when the undined binary or config.toml changes.")
 	flag.StringVar(&logLevel, "log-level", "", "Logging level (debug, info, warning, error).")
 	flag.BoolVar(&showVersion, "version", false, "Print version and exit.")
 	flag.BoolVar(&showVersion, "v", false, "Print version and exit (shorthand).")
@@ -617,12 +619,14 @@ func main() {
 		// In STDIO mode, stdout is strictly reserved for JSON-RPC messages.
 		ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 		defer cancel()
-		mcpServer := BuildMCPServer(base)
-		if err := mcpServer.HandleSTDIO(ctx, os.Stdin, os.Stdout); err != nil && err != io.EOF && err != context.Canceled {
+		if err := runMCPSTDIO(ctx, base, confFile, autoReload); err != nil && !errors.Is(err, io.EOF) && !errors.Is(err, context.Canceled) {
 			fmt.Fprintf(os.Stderr, "MCP STDIO error: %v\n", err)
 			os.Exit(1)
 		}
 		return
+	}
+	if autoReload {
+		log.Printf("Warning: --auto-reload is only supported with --mcp-stdio and will be ignored")
 	}
 
 	// Mode B: Main Daemon Web UI and REST API Mode

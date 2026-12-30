@@ -81,136 +81,195 @@ func (s *Server) writeAccessLog(level, message string) {
 	}
 }
 
+// ErrReloadRequested is returned by HandleSTDIOWithOptions when an in-place reload is requested
+// between JSON-RPC messages (with zero unread bytes buffered from r).
+var ErrReloadRequested = errors.New("mcp stdio reload requested")
+
+// STDIOOptions configures optional reload coordination for HandleSTDIOWithOptions.
+type STDIOOptions struct {
+	// WaitForReadable, when non-nil, is invoked before reading each JSON-RPC line.
+	// Returning ErrReloadRequested aborts the loop cleanly without consuming bytes from r.
+	WaitForReadable func(ctx context.Context) error
+	// ShouldReload, when non-nil, is checked after writing a response. Returning true
+	// causes HandleSTDIOWithOptions to return ErrReloadRequested.
+	ShouldReload func() bool
+	// UnbufferedRead reads one byte at a time up to '\n' instead of using bufio.Scanner
+	// so no bytes from subsequent lines are buffered in userspace across an execve reload.
+	UnbufferedRead bool
+}
+
+const maxSTDIOLineBytes = 16 * 1024 * 1024
+
+func readLineUnbuffered(r io.Reader, maxBytes int) ([]byte, error) {
+	var line []byte
+	var single [1]byte
+	for {
+		n, err := r.Read(single[:])
+		if n > 0 {
+			if single[0] == '\n' {
+				return line, nil
+			}
+			if len(line) >= maxBytes {
+				return nil, bufio.ErrTooLong
+			}
+			line = append(line, single[0])
+		}
+		if err != nil {
+			if errors.Is(err, io.EOF) && len(line) > 0 {
+				return line, nil
+			}
+			return nil, err
+		}
+	}
+}
+
 // HandleSTDIO reads newline-delimited JSON-RPC requests from r and writes responses to w.
 func (s *Server) HandleSTDIO(ctx context.Context, r io.Reader, w io.Writer) error {
-	scanner := bufio.NewScanner(r)
-	// Support up to 16MB per JSON message line
-	const maxScanTokenSize = 16 * 1024 * 1024
-	buf := make([]byte, 64*1024)
-	scanner.Buffer(buf, maxScanTokenSize)
+	return s.HandleSTDIOWithOptions(ctx, r, w, STDIOOptions{})
+}
 
-	for scanner.Scan() {
+// HandleSTDIOWithOptions reads newline-delimited JSON-RPC requests from r and writes responses to w,
+// supporting optional reload coordination between messages.
+func (s *Server) HandleSTDIOWithOptions(ctx context.Context, r io.Reader, w io.Writer, opts STDIOOptions) error {
+	var scanner *bufio.Scanner
+	if !opts.UnbufferedRead {
+		scanner = bufio.NewScanner(r)
+		buf := make([]byte, 64*1024)
+		scanner.Buffer(buf, maxSTDIOLineBytes)
+	}
+
+	for {
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
-		line := bytes.TrimSpace(scanner.Bytes())
+		if opts.WaitForReadable != nil {
+			if err := opts.WaitForReadable(ctx); err != nil {
+				return err
+			}
+		}
+
+		var rawLine []byte
+		if opts.UnbufferedRead {
+			var err error
+			rawLine, err = readLineUnbuffered(r, maxSTDIOLineBytes)
+			if err != nil {
+				if errors.Is(err, io.EOF) {
+					return nil
+				}
+				return err
+			}
+		} else {
+			if !scanner.Scan() {
+				return scanner.Err()
+			}
+			rawLine = scanner.Bytes()
+		}
+
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		line := bytes.TrimSpace(rawLine)
 		if len(line) == 0 {
 			continue
 		}
 
-		var req jsonRPCRequest
-		if err := json.Unmarshal(line, &req); err != nil {
-			errResp := jsonRPCResponse{
+		s.handleSTDIOLine(ctx, line, w)
+
+		if opts.ShouldReload != nil && opts.ShouldReload() {
+			return ErrReloadRequested
+		}
+	}
+}
+
+func (s *Server) handleSTDIOLine(ctx context.Context, line []byte, w io.Writer) {
+	var req jsonRPCRequest
+	if err := json.Unmarshal(line, &req); err != nil {
+		errResp := jsonRPCResponse{
+			JSONRPC: "2.0",
+			Error: &jsonRPCError{
+				Code:    -32700,
+				Message: "Parse error",
+			},
+		}
+		s.writeJSON(w, errResp)
+		return
+	}
+
+	// Notifications (no ID) do not receive a response
+	if req.ID == nil {
+		// E.g. notifications/initialized
+		return
+	}
+
+	switch req.Method {
+	case "initialize":
+		resp := jsonRPCResponse{
+			JSONRPC: "2.0",
+			ID:      req.ID,
+			Result: map[string]interface{}{
+				"protocolVersion": "2024-11-05",
+				"capabilities": map[string]interface{}{
+					"prompts":   map[string]interface{}{"listChanged": false},
+					"resources": map[string]interface{}{"listChanged": false, "subscribe": false},
+					"tools":     map[string]interface{}{"listChanged": false},
+				},
+				"serverInfo": map[string]interface{}{
+					"name":    "undined",
+					"version": "0.1",
+				},
+			},
+		}
+		s.writeJSON(w, resp)
+
+	case "ping":
+		resp := jsonRPCResponse{
+			JSONRPC: "2.0",
+			ID:      req.ID,
+			Result:  map[string]interface{}{},
+		}
+		s.writeJSON(w, resp)
+
+	case "tools/list":
+		resp := jsonRPCResponse{
+			JSONRPC: "2.0",
+			ID:      req.ID,
+			Result: map[string]interface{}{
+				"tools": s.getToolsList(),
+			},
+		}
+		s.writeJSON(w, resp)
+
+	case "tools/call":
+		var p toolCallParams
+		if err := json.Unmarshal(req.Params, &p); err != nil {
+			resp := jsonRPCResponse{
 				JSONRPC: "2.0",
+				ID:      req.ID,
 				Error: &jsonRPCError{
-					Code:    -32700,
-					Message: "Parse error",
+					Code:    -32602,
+					Message: "Invalid request parameters",
 				},
 			}
-			s.writeJSON(w, errResp)
-			continue
+			s.writeJSON(w, resp)
+			return
 		}
 
-		// Notifications (no ID) do not receive a response
-		if req.ID == nil {
-			// E.g. notifications/initialized
-			continue
-		}
-
-		switch req.Method {
-		case "initialize":
-			resp := jsonRPCResponse{
-				JSONRPC: "2.0",
-				ID:      req.ID,
-				Result: map[string]interface{}{
-					"protocolVersion": "2024-11-05",
-					"capabilities": map[string]interface{}{
-						"prompts":   map[string]interface{}{"listChanged": false},
-						"resources": map[string]interface{}{"listChanged": false, "subscribe": false},
-						"tools":     map[string]interface{}{"listChanged": false},
-					},
-					"serverInfo": map[string]interface{}{
-						"name":    "undined",
-						"version": "0.1",
-					},
-				},
-			}
-			s.writeJSON(w, resp)
-
-		case "ping":
-			resp := jsonRPCResponse{
-				JSONRPC: "2.0",
-				ID:      req.ID,
-				Result:  map[string]interface{}{},
-			}
-			s.writeJSON(w, resp)
-
-		case "tools/list":
-			resp := jsonRPCResponse{
-				JSONRPC: "2.0",
-				ID:      req.ID,
-				Result: map[string]interface{}{
-					"tools": s.getToolsList(),
-				},
-			}
-			s.writeJSON(w, resp)
-
-		case "tools/call":
-			var p toolCallParams
-			if err := json.Unmarshal(req.Params, &p); err != nil {
+		result, err := s.CallTool(ctx, p.Name, p.Arguments)
+		if err != nil {
+			var invalidErr *InvalidParamsError
+			if errors.As(err, &invalidErr) {
 				resp := jsonRPCResponse{
 					JSONRPC: "2.0",
 					ID:      req.ID,
 					Error: &jsonRPCError{
 						Code:    -32602,
-						Message: "Invalid request parameters",
+						Message: invalidErr.Message,
 					},
 				}
 				s.writeJSON(w, resp)
-				continue
+				return
 			}
-
-			result, err := s.CallTool(ctx, p.Name, p.Arguments)
-			if err != nil {
-				var invalidErr *InvalidParamsError
-				if errors.As(err, &invalidErr) {
-					resp := jsonRPCResponse{
-						JSONRPC: "2.0",
-						ID:      req.ID,
-						Error: &jsonRPCError{
-							Code:    -32602,
-							Message: invalidErr.Message,
-						},
-					}
-					s.writeJSON(w, resp)
-					continue
-				}
-				// Tool not found or execution failure
-				resp := jsonRPCResponse{
-					JSONRPC: "2.0",
-					ID:      req.ID,
-					Result: map[string]interface{}{
-						"content": []map[string]interface{}{
-							{
-								"type": "text",
-								"text": err.Error(),
-							},
-						},
-						"isError": true,
-					},
-				}
-				s.writeJSON(w, resp)
-				continue
-			}
-
-			// Format standard MCP tool response
-			var textContent string
-			if b, err := json.MarshalIndent(result, "", "  "); err == nil {
-				textContent = string(b)
-			} else {
-				textContent = fmt.Sprint(result)
-			}
-
+			// Tool not found or execution failure
 			resp := jsonRPCResponse{
 				JSONRPC: "2.0",
 				ID:      req.ID,
@@ -218,31 +277,53 @@ func (s *Server) HandleSTDIO(ctx context.Context, r io.Reader, w io.Writer) erro
 					"content": []map[string]interface{}{
 						{
 							"type": "text",
-							"text": textContent,
+							"text": err.Error(),
 						},
 					},
-					"isError": false,
-					"structuredContent": map[string]interface{}{
-						"result": result,
+					"isError": true,
+				},
+			}
+			s.writeJSON(w, resp)
+			return
+		}
+
+		// Format standard MCP tool response
+		var textContent string
+		if b, err := json.MarshalIndent(result, "", "  "); err == nil {
+			textContent = string(b)
+		} else {
+			textContent = fmt.Sprint(result)
+		}
+
+		resp := jsonRPCResponse{
+			JSONRPC: "2.0",
+			ID:      req.ID,
+			Result: map[string]interface{}{
+				"content": []map[string]interface{}{
+					{
+						"type": "text",
+						"text": textContent,
 					},
 				},
-			}
-			s.writeJSON(w, resp)
-
-		default:
-			resp := jsonRPCResponse{
-				JSONRPC: "2.0",
-				ID:      req.ID,
-				Error: &jsonRPCError{
-					Code:    -32601,
-					Message: fmt.Sprintf("Method not found: %s", req.Method),
+				"isError": false,
+				"structuredContent": map[string]interface{}{
+					"result": result,
 				},
-			}
-			s.writeJSON(w, resp)
+			},
 		}
-	}
+		s.writeJSON(w, resp)
 
-	return scanner.Err()
+	default:
+		resp := jsonRPCResponse{
+			JSONRPC: "2.0",
+			ID:      req.ID,
+			Error: &jsonRPCError{
+				Code:    -32601,
+				Message: fmt.Sprintf("Method not found: %s", req.Method),
+			},
+		}
+		s.writeJSON(w, resp)
+	}
 }
 
 func (s *Server) writeJSON(w io.Writer, v interface{}) {
