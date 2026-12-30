@@ -52,6 +52,7 @@ type Poller struct {
 	syncProgress    map[int64]*SyncStatus
 	cancelRequested map[int64]bool
 	running         bool
+	lastPollErr     string
 }
 
 // SetEvents attaches an Event Hub to the IMAP Poller.
@@ -930,6 +931,34 @@ func (p *Poller) PollOnce() error {
 	return nil
 }
 
+func (p *Poller) publishPollError(err error) {
+	if err == nil {
+		return
+	}
+	errStr := err.Error()
+	p.mu.Lock()
+	if p.lastPollErr == errStr {
+		p.mu.Unlock()
+		return
+	}
+	p.lastPollErr = errStr
+	hub := p.Events
+	p.mu.Unlock()
+
+	if hub != nil {
+		hub.Publish("mail.sync_error", map[string]any{
+			"provider": "imap",
+			"error":    errStr,
+		})
+	}
+}
+
+func (p *Poller) clearPollError() {
+	p.mu.Lock()
+	p.lastPollErr = ""
+	p.mu.Unlock()
+}
+
 // Start launches a periodic polling background loop until ctx is cancelled.
 func (p *Poller) Start(ctx context.Context) {
 	interval := time.Duration(p.Config.IMAP.PollIntervalSeconds) * time.Second
@@ -943,6 +972,9 @@ func (p *Poller) Start(ctx context.Context) {
 	// Initial poll on startup
 	if err := p.PollOnce(); err != nil {
 		log.Printf("Initial IMAP poll failed: %v", err)
+		p.publishPollError(err)
+	} else {
+		p.clearPollError()
 	}
 
 	for {
@@ -952,6 +984,9 @@ func (p *Poller) Start(ctx context.Context) {
 		case <-ticker.C:
 			if err := p.PollOnce(); err != nil {
 				log.Printf("Periodic IMAP poll failed: %v", err)
+				p.publishPollError(err)
+			} else {
+				p.clearPollError()
 			}
 		}
 	}

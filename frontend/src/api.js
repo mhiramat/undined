@@ -172,7 +172,9 @@ export async function fetchMessageDetail(idOrMsgId, { bypassCache = false } = {}
   const data = await res.json();
   if (data?.message?.id != null) suppressEventForMessage(data.message.id, 1000);
   if (data?.message?.message_id) suppressEventForMessage(data.message.message_id, 1000);
-  setCachedMessageDetail(idOrMsgId, data);
+  if (!data?.hydration_error) {
+    setCachedMessageDetail(idOrMsgId, data);
+  }
   return data;
 }
 

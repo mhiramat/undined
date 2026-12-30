@@ -154,6 +154,17 @@ export class NotificationChannel {
       }
     });
 
+    this.es.addEventListener("mail.sync_error", (e) => {
+      try {
+        const data = JSON.parse(e.data);
+        if (!data || !data.error) return;
+        const provider = data.provider ? String(data.provider).toUpperCase() : "Mail";
+        showToast(`${provider} sync failed: ${data.error}`, "error");
+      } catch (err) {
+        console.warn("[UndineD SSE] Error handling mail.sync_error event:", err);
+      }
+    });
+
     this.es.addEventListener("message.updated", (e) => {
       try {
         const data = JSON.parse(e.data);

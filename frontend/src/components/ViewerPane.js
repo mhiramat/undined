@@ -140,8 +140,12 @@ export function renderViewerPane(container) {
       }
       store.setActiveMessageDetail(detail);
 
-      // Auto mark as read
-      if (!msg.is_read) {
+      if (detail.hydration_error) {
+        showToast(`Failed to fetch message body from server: ${detail.hydration_error}`, "error");
+      }
+
+      // Auto mark as read (skip if body failed to hydrate from remote server)
+      if (!msg.is_read && !detail.hydration_error) {
         msg.is_read = 1;
         if (detail.message) detail.message.is_read = 1;
         store.updateMessageRead(requestedId, true);
@@ -575,18 +579,61 @@ export function renderViewerPane(container) {
       `;
     }
 
+    const hydrationError = detail.hydration_error || "";
+    const hydrationErrorBannerHtml = hydrationError
+      ? `
+        <div class="viewer-hydration-error-banner" id="viewer-hydration-error-banner" role="alert">
+          <div class="hydration-error-content">
+            <span class="hydration-error-icon">⚠️</span>
+            <div class="hydration-error-text">
+              <div class="hydration-error-title">Failed to fetch message body from server</div>
+              <div class="hydration-error-detail">${escapeHtml(hydrationError)}</div>
+            </div>
+          </div>
+          <button type="button" class="action-btn" id="btn-retry-hydrate" title="Retry fetching message body from server">
+            🔄 Retry
+          </button>
+        </div>
+      `
+      : "";
+
     html += `
       <div class="action-toolbar">
         ${toolbarHtml}
       </div>
 
       ${reviewBannerHtml}
+      ${hydrationErrorBannerHtml}
 
       <!-- Main Body Container -->
       <div class="viewer-body-container" id="viewer-diff-body"></div>
     `;
 
     container.innerHTML = html;
+
+    const retryHydrateBtn = container.querySelector("#btn-retry-hydrate");
+    if (retryHydrateBtn) {
+      retryHydrateBtn.addEventListener("click", async () => {
+        retryHydrateBtn.disabled = true;
+        retryHydrateBtn.textContent = "⏳ Retrying...";
+        try {
+          const refreshed = await fetchMessageDetail(m.id, { bypassCache: true });
+          if (store.getState().selectedSeriesId || store.getState().selectedMessageId !== m.id) {
+            return;
+          }
+          store.setActiveMessageDetail(refreshed);
+          if (refreshed?.hydration_error) {
+            showToast(`Failed to fetch message body from server: ${refreshed.hydration_error}`, "error");
+          } else {
+            showToast("Message body fetched successfully.", "success");
+          }
+        } catch (err) {
+          showToast(`Retry failed: ${err.message}`, "error");
+          retryHydrateBtn.disabled = false;
+          retryHydrateBtn.textContent = "🔄 Retry";
+        }
+      });
+    }
 
     // Mount Patch or Plain Text Body
     const bodyContainer = container.querySelector("#viewer-diff-body");

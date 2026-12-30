@@ -680,3 +680,104 @@ func TestMessageServiceLocateMessagesAndSelfAddresses(t *testing.T) {
 		t.Errorf("LocateMessages(blank) err = %v, want ErrEmptyMessageID", err)
 	}
 }
+
+type mockFailingRemoteHydrator struct {
+	err   error
+	calls int
+}
+
+func (m *mockFailingRemoteHydrator) HydrateRemoteMessage(msg *database.Message) (*database.Message, error) {
+	m.calls++
+	return nil, m.err
+}
+
+func TestGetMessageDetailPropagatesHydrationError(t *testing.T) {
+	cfg, db, md, _, _ := setupMessageServiceTestEnv(t)
+	folder, err := db.GetOrCreateFolder("INBOX", true)
+	if err != nil {
+		t.Fatalf("GetOrCreateFolder failed: %v", err)
+	}
+
+	uid := uint32(701)
+	msgID, err := db.UpsertHeaderSummary(database.MessageRecord{
+		FolderID:  folder.ID,
+		IMAPUID:   &uid,
+		MessageID: "hydrate-err-imap@kernel.org",
+		FromName:  "Kernel Developer",
+		FromAddr:  "dev@kernel.org",
+		Subject:   "IMAP hydration error test",
+		Date:      "Tue, 30 Dec 2026 10:00:00 +0000",
+	})
+	if err != nil {
+		t.Fatalf("UpsertHeaderSummary failed: %v", err)
+	}
+
+	svc := NewMessageService(cfg, db, md, nil, nil, nil)
+	shouldFail := true
+	svc.SetBodyFetcher(&mockIMAPBodyFetcher{
+		fn: func(folderName string, folderID int64, imapUID uint32, messageDBID int64) (*database.Message, error) {
+			if shouldFail {
+				return nil, errors.New("IMAP login failed for user dev@example.com: Invalid credentials (Failure)")
+			}
+			if err := db.HydrateMessageBody(messageDBID, "", "Recovered body from IMAP", false); err != nil {
+				return nil, err
+			}
+			return db.GetMessageByID(messageDBID)
+		},
+	})
+
+	detail, err := svc.GetMessageDetail(fmt.Sprintf("%d", msgID), nil, nil)
+	if err != nil {
+		t.Fatalf("GetMessageDetail() returned unexpected error: %v", err)
+	}
+	if detail.HydrationError == "" || !strings.Contains(detail.HydrationError, "Invalid credentials") {
+		t.Errorf("detail.HydrationError = %q, want substring %q", detail.HydrationError, "Invalid credentials")
+	}
+	if detail.Message.BodyPlain != "" {
+		t.Errorf("detail.Message.BodyPlain = %q, want empty on failed hydration", detail.Message.BodyPlain)
+	}
+
+	// Once credentials recover, retrying GetMessageDetail hydrates the body and clears HydrationError.
+	shouldFail = false
+	detailOK, err := svc.GetMessageDetail(fmt.Sprintf("%d", msgID), nil, nil)
+	if err != nil {
+		t.Fatalf("GetMessageDetail(retry) returned unexpected error: %v", err)
+	}
+	if detailOK.HydrationError != "" {
+		t.Errorf("detailOK.HydrationError = %q, want empty after recovery", detailOK.HydrationError)
+	}
+	if detailOK.Message.BodyPlain != "Recovered body from IMAP" {
+		t.Errorf("detailOK.Message.BodyPlain = %q, want %q", detailOK.Message.BodyPlain, "Recovered body from IMAP")
+	}
+
+	// Also verify Gmail RemoteMessageHydrator error propagation.
+	gmailFolder, err := db.GetOrCreateFolder("Gmail-INBOX", true)
+	if err != nil {
+		t.Fatalf("GetOrCreateFolder(Gmail-INBOX) failed: %v", err)
+	}
+	gmailRowID, err := db.UpsertHeaderSummary(database.MessageRecord{
+		FolderID:   gmailFolder.ID,
+		GmailMsgID: "gm-err-1",
+		MessageID:  "hydrate-err-gmail@kernel.org",
+		FromName:   "Kernel Developer",
+		FromAddr:   "dev@kernel.org",
+		Subject:    "Gmail hydration error test",
+		Date:       "Tue, 30 Dec 2026 10:05:00 +0000",
+	})
+	if err != nil {
+		t.Fatalf("UpsertHeaderSummary(gmail) failed: %v", err)
+	}
+	hydrator := &mockFailingRemoteHydrator{err: errors.New("gmail OAuth token expired")}
+	svc.SetRemoteHydrator(hydrator)
+
+	gmailDetail, err := svc.GetMessageDetail(fmt.Sprintf("%d", gmailRowID), nil, nil)
+	if err != nil {
+		t.Fatalf("GetMessageDetail(gmail) returned unexpected error: %v", err)
+	}
+	if hydrator.calls != 1 {
+		t.Errorf("hydrator.calls = %d, want 1", hydrator.calls)
+	}
+	if !strings.Contains(gmailDetail.HydrationError, "gmail OAuth token expired") {
+		t.Errorf("gmailDetail.HydrationError = %q, want substring %q", gmailDetail.HydrationError, "gmail OAuth token expired")
+	}
+}

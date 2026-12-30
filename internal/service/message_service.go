@@ -583,8 +583,16 @@ func (s *MessageService) ResolveAndHydrateFromDisk(idOrMsgID string) (*database.
 
 // EnsureHydrated lazily fetches missing remote bodies (Gmail or IMAP) for msg without publishing SSE events.
 func (s *MessageService) EnsureHydrated(msg *database.Message) *database.Message {
+	// Best-effort hydration; remote fetch errors are already logged by ensureHydratedWithError.
+	hydrated, _ := s.ensureHydratedWithError(msg)
+	return hydrated
+}
+
+// ensureHydratedWithError lazily fetches missing remote bodies (Gmail or IMAP) for msg without publishing SSE events,
+// returning both the resulting message and any remote fetch error encountered.
+func (s *MessageService) ensureHydratedWithError(msg *database.Message) (*database.Message, error) {
 	if msg == nil || !s.hasDB() {
-		return msg
+		return msg, nil
 	}
 	needHydrate := msg.FilePath == ""
 	if !needHydrate && msg.HasRemoteRef() {
@@ -593,38 +601,54 @@ func (s *MessageService) EnsureHydrated(msg *database.Message) *database.Message
 		}
 	}
 	if !needHydrate || !msg.HasRemoteRef() {
-		return msg
+		return msg, nil
 	}
 
 	if msg.GmailMsgID != "" {
 		if hydrator := s.getRemoteHydrator(); hydrator != nil {
 			hydrated, hErr := hydrator.HydrateRemoteMessage(msg)
-			if hErr == nil && hydrated != nil {
-				return hydrated
+			if hErr != nil {
+				log.Printf("Warning: on-demand Gmail body fetch failed for message %d: %v", msg.ID, hErr)
+				return msg, hErr
+			}
+			if hydrated != nil {
+				return hydrated, nil
 			}
 		}
-		return msg
+		return msg, nil
 	}
 
 	if msg.IMAPUID != nil && *msg.IMAPUID > 0 {
 		if fetcher := s.getBodyFetcher(); fetcher != nil {
 			folder, fErr := s.db.GetFolderByID(msg.FolderID)
-			if fErr == nil && folder != nil {
+			if fErr != nil {
+				log.Printf("Warning: on-demand IMAP body fetch failed to resolve folder %d for message %d: %v", msg.FolderID, msg.ID, fErr)
+				return msg, fErr
+			}
+			if folder != nil {
 				hydrated, hErr := fetcher.FetchAndHydrateMessage(folder.Name, msg.FolderID, *msg.IMAPUID, msg.ID)
-				if hErr == nil && hydrated != nil {
-					return hydrated
+				if hErr != nil {
+					log.Printf("Warning: on-demand IMAP body fetch failed for message %d (%s): %v", msg.ID, folder.Name, hErr)
+					return msg, hErr
+				}
+				if hydrated != nil {
+					return hydrated, nil
 				}
 			}
-			return msg
+			return msg, nil
 		}
 		if hydrator := s.getRemoteHydrator(); hydrator != nil {
 			hydrated, hErr := hydrator.HydrateRemoteMessage(msg)
-			if hErr == nil && hydrated != nil {
-				return hydrated
+			if hErr != nil {
+				log.Printf("Warning: on-demand remote body fetch failed for message %d: %v", msg.ID, hErr)
+				return msg, hErr
+			}
+			if hydrated != nil {
+				return hydrated, nil
 			}
 		}
 	}
-	return msg
+	return msg, nil
 }
 
 // HydrateFromIMAP downloads the full RFC822 body for msg from its remote provider

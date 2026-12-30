@@ -2,6 +2,7 @@ package imap
 
 import (
 	"bufio"
+	"errors"
 	"fmt"
 	"net"
 	"os"
@@ -12,6 +13,7 @@ import (
 	"testing"
 
 	"undined-go/internal/config"
+	"undined-go/internal/events"
 	"undined-go/internal/storage/database"
 	"undined-go/internal/storage/maildir"
 	"undined-go/internal/storage/mailstore"
@@ -1123,5 +1125,43 @@ func TestPollerProcessTagSyncQueue(t *testing.T) {
 	}
 	if !strings.Contains(cmds[1], "+FLAGS.SILENT") || !strings.Contains(cmds[1], "$cl_1") {
 		t.Errorf("expected second command to add $cl_1 silently, got %q", cmds[1])
+	}
+}
+
+func TestPollerPublishPollErrorDeduplicatesAndResets(t *testing.T) {
+	cfg := config.NewDefaultConfig()
+	poller := NewPoller(cfg, nil, nil)
+	hub := events.NewHub()
+	poller.SetEvents(hub)
+
+	authErr := errors.New("IMAP login failed for user dev@example.com: Invalid credentials (Failure)")
+	poller.publishPollError(authErr)
+	poller.publishPollError(authErr) // Duplicate must be suppressed
+
+	evs := hub.EventsSince(0)
+	if len(evs) != 1 {
+		t.Fatalf("len(EventsSince(0)) = %d, want 1", len(evs))
+	}
+	if evs[0].Type != "mail.sync_error" {
+		t.Fatalf("event type = %q, want %q", evs[0].Type, "mail.sync_error")
+	}
+	payload, ok := evs[0].Payload.(map[string]any)
+	if !ok {
+		t.Fatalf("payload type = %T, want map[string]any", evs[0].Payload)
+	}
+	if payload["provider"] != "imap" {
+		t.Errorf("provider = %v, want imap", payload["provider"])
+	}
+	if !strings.Contains(fmt.Sprint(payload["error"]), "Invalid credentials") {
+		t.Errorf("error = %v, want substring Invalid credentials", payload["error"])
+	}
+
+	// After a successful poll clears the error, a subsequent failure publishes again.
+	poller.clearPollError()
+	poller.publishPollError(authErr)
+
+	evsAfter := hub.EventsSince(evs[0].ID)
+	if len(evsAfter) != 1 || evsAfter[0].Type != "mail.sync_error" {
+		t.Fatalf("EventsSince(%d) = %+v, want single re-published mail.sync_error", evs[0].ID, evsAfter)
 	}
 }

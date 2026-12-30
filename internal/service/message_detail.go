@@ -45,6 +45,7 @@ type MessageDetail struct {
 	AIReviewMessage *database.ReviewedMessage `json:"ai_review_message"`
 	HasAIReview     bool                      `json:"has_ai_review"`
 	LoreURL         string                    `json:"lore_url"`
+	HydrationError  string                    `json:"hydration_error,omitempty"`
 }
 
 // AttachmentResult represents a sanitized downloadable MIME attachment payload.
@@ -119,7 +120,11 @@ func (s *MessageService) GetMessageDetail(idOrMsgID string, commentsSvc *Comment
 		return nil, err
 	}
 
-	msg = s.EnsureHydrated(msg)
+	msg, hydrationErr := s.ensureHydratedWithError(msg)
+	var hydrationErrStr string
+	if hydrationErr != nil {
+		hydrationErrStr = hydrationErr.Error()
+	}
 	s.AttachTagInfo(msg)
 
 	isAIReview := msg.IsAIReview || msg.FolderName == constants.FolderAIReviews || msg.FromName == "AI review"
@@ -229,6 +234,7 @@ func (s *MessageService) GetMessageDetail(idOrMsgID string, commentsSvc *Comment
 		AIReviewMessage: aiReviewMsg,
 		HasAIReview:     aiReviewMsg != nil,
 		LoreURL:         loreURL,
+		HydrationError:  hydrationErrStr,
 	}, nil
 }
 
