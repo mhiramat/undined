@@ -1994,3 +1994,167 @@ func TestPollerRejectsCyclicPaginationTokens(t *testing.T) {
 		t.Errorf("listLatestMissingIDs(cyclic) error = %v, want repeated pageToken error", err)
 	}
 }
+
+func TestPollerMigratesLegacyIMAPFolderToGmailAndHydratesByRFCMessageID(t *testing.T) {
+	rawEmail := "From: Kernel Developer <dev@kernel.org>\r\n" +
+		"To: linux-kernel@vger.kernel.org\r\n" +
+		"Subject: Migrated message\r\n" +
+		"Message-ID: <migrated-101@kernel.org>\r\n" +
+		"Date: Tue, 30 Dec 2026 12:00:00 +0000\r\n" +
+		"\r\n" +
+		"Full body fetched from Gmail after IMAP migration.\r\n"
+
+	var listAllCalls int
+	env := newPollerTestEnv(t, []string{"kernel.org/dev"}, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/users/me/labels":
+			writeJSONResponse(t, w, http.StatusOK, map[string]any{
+				"labels": []Label{
+					{ID: "Label_Dev", Name: "kernel.org/dev", Type: "user"},
+				},
+			})
+		case r.Method == http.MethodGet && r.URL.Path == "/users/me/profile":
+			writeJSONResponse(t, w, http.StatusOK, Profile{EmailAddress: "dev@example.com", HistoryID: "200"})
+		case r.Method == http.MethodGet && r.URL.Path == "/users/me/messages":
+			if q := r.URL.Query().Get("q"); strings.Contains(q, "rfc822msgid:<ondemand-103@kernel.org>") {
+				writeJSONResponse(t, w, http.StatusOK, ListMessagesResponse{
+					Messages: []MessageRef{{ID: "gm-103", ThreadID: "gt-103"}},
+				})
+				return
+			}
+			listAllCalls++
+			writeJSONResponse(t, w, http.StatusOK, ListMessagesResponse{
+				Messages: []MessageRef{{ID: "gm-101", ThreadID: "gt-101"}},
+			})
+		case r.Method == http.MethodGet && r.URL.Path == "/users/me/messages/gm-101":
+			if r.URL.Query().Get("format") == "raw" {
+				writeJSONResponse(t, w, http.StatusOK, map[string]any{
+					"id":       "gm-101",
+					"threadId": "gt-101",
+					"raw":      base64.RawURLEncoding.EncodeToString([]byte(rawEmail)),
+				})
+				return
+			}
+			writeJSONResponse(t, w, http.StatusOK, map[string]any{
+				"id":       "gm-101",
+				"threadId": "gt-101",
+				"labelIds": []string{"Label_Dev"},
+				"payload": map[string]any{
+					"headers": []MessageHeader{
+						{Name: "Message-ID", Value: "<migrated-101@kernel.org>"},
+						{Name: "Subject", Value: "Migrated message"},
+						{Name: "From", Value: "Kernel Developer <dev@kernel.org>"},
+						{Name: "Date", Value: "Tue, 30 Dec 2026 12:00:00 +0000"},
+					},
+				},
+			})
+		case r.Method == http.MethodGet && r.URL.Path == "/users/me/messages/gm-103":
+			writeJSONResponse(t, w, http.StatusOK, map[string]any{
+				"id":       "gm-103",
+				"threadId": "gt-103",
+				"raw":      base64.RawURLEncoding.EncodeToString([]byte(strings.ReplaceAll(rawEmail, "migrated-101@kernel.org", "ondemand-103@kernel.org"))),
+			})
+		case r.Method == http.MethodGet && r.URL.Path == "/users/me/history":
+			writeJSONResponse(t, w, http.StatusOK, ListHistoryResponse{HistoryID: "200"})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}), nil)
+
+	// Seed a legacy IMAP folder with an already-populated gmail_history_id (simulating post-bootstrap state)
+	// plus two legacy IMAP-only rows (one present in Gmail, one absent from Gmail).
+	folder, err := env.db.GetOrCreateProviderFolder("kernel.org/dev", constants.SyncProviderIMAP, true)
+	if err != nil {
+		t.Fatalf("GetOrCreateProviderFolder(imap) error = %v", err)
+	}
+	if err := env.db.UpdateFolderGmailMeta(folder.ID, "Label_Dev", "150"); err != nil {
+		t.Fatalf("UpdateFolderGmailMeta() error = %v", err)
+	}
+	uid101, uid102, uid103 := uint32(101), uint32(102), uint32(103)
+	id101, err := env.db.UpsertHeaderSummary(database.MessageRecord{
+		FolderID:  folder.ID,
+		IMAPUID:   &uid101,
+		MessageID: "migrated-101@kernel.org",
+		FromName:  "Kernel Developer",
+		FromAddr:  "dev@kernel.org",
+		Subject:   "Migrated message",
+		Date:      "Tue, 30 Dec 2026 12:00:00 +0000",
+	})
+	if err != nil {
+		t.Fatalf("UpsertHeaderSummary(101) error = %v", err)
+	}
+	id102, err := env.db.UpsertHeaderSummary(database.MessageRecord{
+		FolderID:  folder.ID,
+		IMAPUID:   &uid102,
+		MessageID: "gone-102@kernel.org",
+		FromName:  "Kernel Developer",
+		FromAddr:  "dev@kernel.org",
+		Subject:   "Old IMAP-only message absent from Gmail",
+		Date:      "Tue, 30 Dec 2026 11:00:00 +0000",
+	})
+	if err != nil {
+		t.Fatalf("UpsertHeaderSummary(102) error = %v", err)
+	}
+
+	if err := env.poller.PollOnce(); err != nil {
+		t.Fatalf("PollOnce(migration) error = %v", err)
+	}
+	if listAllCalls != 1 {
+		t.Errorf("listAllCalls after migration poll = %d, want 1", listAllCalls)
+	}
+
+	updatedFolder, err := env.db.GetFolderByID(folder.ID)
+	if err != nil {
+		t.Fatalf("GetFolderByID() error = %v", err)
+	}
+	if updatedFolder.SyncProvider != constants.SyncProviderGmail {
+		t.Errorf("folder.SyncProvider = %q, want %q", updatedFolder.SyncProvider, constants.SyncProviderGmail)
+	}
+
+	msg101, err := env.db.GetMessageByID(id101)
+	if err != nil {
+		t.Fatalf("GetMessageByID(101) error = %v", err)
+	}
+	if msg101.GmailMsgID != "gm-101" || msg101.IMAPUID != nil {
+		t.Errorf("msg101 = (gmail_msg_id=%q, imap_uid=%v), want (gm-101, nil)", msg101.GmailMsgID, msg101.IMAPUID)
+	}
+	msg102, err := env.db.GetMessageByID(id102)
+	if err != nil {
+		t.Fatalf("GetMessageByID(102) error = %v", err)
+	}
+	if msg102.IMAPUID != nil {
+		t.Errorf("msg102.IMAPUID = %v, want nil after migration cleanup", msg102.IMAPUID)
+	}
+
+	// Second PollOnce must use incremental history (not re-run full migration backfill).
+	if err := env.poller.PollOnce(); err != nil {
+		t.Fatalf("PollOnce(second) error = %v", err)
+	}
+	if listAllCalls != 1 {
+		t.Errorf("listAllCalls after second poll = %d, want 1", listAllCalls)
+	}
+
+	// Verify on-demand rfc822msgid fallback resolves and hydrates a legacy IMAP-only row immediately.
+	id103, err := env.db.UpsertHeaderSummary(database.MessageRecord{
+		FolderID:  folder.ID,
+		IMAPUID:   &uid103,
+		MessageID: "ondemand-103@kernel.org",
+		FromName:  "Kernel Developer",
+		FromAddr:  "dev@kernel.org",
+		Subject:   "On-demand fallback",
+		Date:      "Tue, 30 Dec 2026 12:05:00 +0000",
+	})
+	if err != nil {
+		t.Fatalf("UpsertHeaderSummary(103) error = %v", err)
+	}
+	hydrated103, err := env.poller.HydrateMessageByRFCMessageID(folder.Name, folder.ID, "ondemand-103@kernel.org", id103)
+	if err != nil {
+		t.Fatalf("HydrateMessageByRFCMessageID() error = %v", err)
+	}
+	if hydrated103.GmailMsgID != "gm-103" || hydrated103.IMAPUID != nil {
+		t.Errorf("hydrated103 IDs = (gmail_msg_id=%q, imap_uid=%v), want (gm-103, nil)", hydrated103.GmailMsgID, hydrated103.IMAPUID)
+	}
+	if !strings.Contains(hydrated103.BodyPlain, "Full body fetched from Gmail after IMAP migration.") {
+		t.Errorf("hydrated103.BodyPlain = %q, want migrated body text", hydrated103.BodyPlain)
+	}
+}

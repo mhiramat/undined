@@ -78,7 +78,7 @@ func (d *Database) GetOrCreateFolder(name string, syncEnabled bool) (*Folder, er
 }
 
 func (d *Database) backfillFolderSyncProvider(f *Folder, provider string) error {
-	if f == nil || f.SyncProvider != "" || provider == "" {
+	if f == nil || provider == "" || f.SyncProvider == provider {
 		return nil
 	}
 	if _, err := d.DB.Exec("UPDATE folders SET sync_provider = ? WHERE id = ?;", provider, f.ID); err != nil {
@@ -90,7 +90,7 @@ func (d *Database) backfillFolderSyncProvider(f *Folder, provider string) error 
 }
 
 // GetOrCreateProviderFolder retrieves a folder by name or creates it with the given sync provider.
-// If the folder already exists with an empty sync_provider and provider is non-empty, it updates sync_provider.
+// If the folder already exists with a different sync_provider and provider is non-empty, it updates sync_provider.
 func (d *Database) GetOrCreateProviderFolder(name, provider string, syncEnabled bool) (*Folder, error) {
 	query := "SELECT " + folderSelectColumns + " FROM folders WHERE name = ?;"
 	f, err := scanFolderRow(d.DB.QueryRow(query, name))

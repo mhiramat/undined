@@ -3,6 +3,7 @@ package service
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"strconv"
 	"strings"
@@ -172,6 +173,10 @@ func (m *mockGmailBackend) HydrateMessage(folderName string, folderID int64, gma
 		return fn(folderName, folderID, gmailMsgID, messageDBID)
 	}
 	return nil, errors.New("unexpected gmail hydrate call")
+}
+
+func (m *mockGmailBackend) HydrateMessageByRFCMessageID(folderName string, folderID int64, rfcMsgID string, messageDBID int64) (*database.Message, error) {
+	return m.HydrateMessage(folderName, folderID, "rfc:"+rfcMsgID, messageDBID)
 }
 
 func (m *mockGmailBackend) MarkMessageRead(gmailMsgID string, isRead bool) error {
@@ -687,5 +692,64 @@ func TestNormalizeMailSenderAndTypedNilSafety(t *testing.T) {
 	draftSvc.SetSMTP(nilSMTP)
 	if draftSvc.smtpClient() != nil {
 		t.Errorf("draftSvc.smtpClient() after SetSMTP(typed-nil) = %#v, want nil", draftSvc.smtpClient())
+	}
+}
+
+func TestCoordinatorHydratesLegacyIMAPRowViaGmailWhenMigrated(t *testing.T) {
+	_, db, md, _, pub := setupMessageServiceTestEnv(t)
+	cfg := config.NewDefaultConfig()
+	cfg.IMAP.Enabled = false
+	cfg.Gmail.Enabled = true
+	cfg.Gmail.SyncLabels = []string{"kernel.org/dev"}
+
+	folder, err := db.GetOrCreateProviderFolder("kernel.org/dev", constants.SyncProviderIMAP, true)
+	if err != nil {
+		t.Fatalf("GetOrCreateProviderFolder failed: %v", err)
+	}
+	uid := uint32(55)
+	msgID, err := db.UpsertHeaderSummary(database.MessageRecord{
+		FolderID:  folder.ID,
+		IMAPUID:   &uid,
+		MessageID: "legacy-imap-55@kernel.org",
+		FromName:  "Kernel Developer",
+		FromAddr:  "dev@kernel.org",
+		Subject:   "Legacy IMAP message in migrated Gmail folder",
+		Date:      "Tue, 30 Dec 2026 12:00:00 +0000",
+	})
+	if err != nil {
+		t.Fatalf("UpsertHeaderSummary failed: %v", err)
+	}
+
+	gmailMock := &mockGmailBackend{
+		hydrateFn: func(folderName string, folderID int64, gmailMsgID string, messageDBID int64) (*database.Message, error) {
+			if gmailMsgID != "rfc:legacy-imap-55@kernel.org" {
+				return nil, fmt.Errorf("unexpected gmailMsgID %q", gmailMsgID)
+			}
+			if err := db.SetMessageGmailIDs(messageDBID, "gm-resolved-55", "gt-55"); err != nil {
+				return nil, err
+			}
+			if err := db.HydrateMessageBody(messageDBID, "", "Hydrated via Gmail rfc822msgid fallback", false); err != nil {
+				return nil, err
+			}
+			return db.GetMessageByID(messageDBID)
+		},
+	}
+
+	coord := NewMultiProviderCoordinator(cfg, db, nil, gmailMock)
+	svc := NewMessageService(cfg, db, md, nil, nil, pub)
+	svc.SetRemoteHydrator(coord)
+
+	detail, err := svc.GetMessageDetail(fmt.Sprintf("%d", msgID), nil, nil)
+	if err != nil {
+		t.Fatalf("GetMessageDetail() error = %v", err)
+	}
+	if detail.HydrationError != "" {
+		t.Fatalf("detail.HydrationError = %q, want empty", detail.HydrationError)
+	}
+	if detail.Message.BodyPlain != "Hydrated via Gmail rfc822msgid fallback" {
+		t.Errorf("detail.Message.BodyPlain = %q, want %q", detail.Message.BodyPlain, "Hydrated via Gmail rfc822msgid fallback")
+	}
+	if detail.Message.GmailMsgID != "gm-resolved-55" || detail.Message.IMAPUID != nil {
+		t.Errorf("reconciled IDs = (gmail=%q, imap_uid=%v), want (gm-resolved-55, nil)", detail.Message.GmailMsgID, detail.Message.IMAPUID)
 	}
 }

@@ -93,6 +93,7 @@ type RemoteTrasher interface {
 type GmailSyncBackend interface {
 	FolderSynchronizer
 	HydrateMessage(folderName string, folderID int64, gmailMsgID string, messageDBID int64) (*database.Message, error)
+	HydrateMessageByRFCMessageID(folderName string, folderID int64, rfcMsgID string, messageDBID int64) (*database.Message, error)
 	MarkMessageRead(gmailMsgID string, isRead bool) error
 	MarkMessageReplied(gmailMsgID string, isReplied bool) error
 	UpdateMessageCustomTags(gmailMsgID string, addTags, removeTags []string) error

@@ -280,7 +280,10 @@ func (d *Database) UpsertHeaderSummary(rec MessageRecord) (int64, error) {
 		body_plain, is_patch, is_read, is_replied, has_notes, flags, review_commit_id
 	) VALUES (?, ?, ?, ?, ?, '', ?, ?, ?, ?, ?, ?, ?, ?, ?, '', 0, ?, ?, 0, ?, ?)
 	ON CONFLICT(folder_id, message_id) DO UPDATE SET
-		imap_uid = COALESCE(excluded.imap_uid, messages.imap_uid),
+		imap_uid = CASE
+			WHEN excluded.gmail_msg_id != '' AND excluded.imap_uid IS NULL THEN NULL
+			ELSE COALESCE(excluded.imap_uid, messages.imap_uid)
+		END,
 		gmail_msg_id = CASE
 			WHEN excluded.gmail_msg_id != '' THEN excluded.gmail_msg_id
 			ELSE COALESCE(messages.gmail_msg_id, '')
@@ -958,6 +961,67 @@ func (d *Database) DeleteMessagesWithoutIMAPUID(folderID int64) ([]*Message, err
 // DeleteMessagesWithoutRemoteRef removes any messages in the specified folder that lack both an IMAP UID and a Gmail message ID.
 func (d *Database) DeleteMessagesWithoutRemoteRef(folderID int64) ([]*Message, error) {
 	return d.deleteMessagesByFolderCondition(folderID, "(imap_uid IS NULL OR imap_uid = 0) AND COALESCE(gmail_msg_id, '') = ''")
+}
+
+// CountFolderIMAPOnlyMessages returns the number of messages in folderID that still carry
+// an IMAP UID without a Gmail message ID (used to detect folders migrated from IMAP to Gmail).
+func (d *Database) CountFolderIMAPOnlyMessages(folderID int64) (int64, error) {
+	if d == nil || d.DB == nil {
+		return 0, fmt.Errorf("database is not initialized")
+	}
+	var count int64
+	err := d.DB.QueryRow(
+		"SELECT COUNT(*) FROM messages WHERE folder_id = ? AND imap_uid IS NOT NULL AND imap_uid > 0 AND COALESCE(gmail_msg_id, '') = '';",
+		folderID,
+	).Scan(&count)
+	return count, err
+}
+
+// ClearFolderIMAPUIDs clears legacy imap_uid values across folderID and resets its
+// last_synced_uid checkpoint after migrating a folder from IMAP to Gmail.
+func (d *Database) ClearFolderIMAPUIDs(folderID int64) (int64, error) {
+	if d == nil || d.DB == nil {
+		return 0, fmt.Errorf("database is not initialized")
+	}
+	res, err := d.DB.Exec(
+		"UPDATE messages SET imap_uid = NULL WHERE folder_id = ? AND imap_uid IS NOT NULL;",
+		folderID,
+	)
+	if err != nil {
+		return 0, err
+	}
+	affected, err := res.RowsAffected()
+	if err != nil {
+		return 0, err
+	}
+	if affected > 0 {
+		d.MarkInProcessWrite()
+	}
+	folderRes, err := d.DB.Exec("UPDATE folders SET last_synced_uid = 0 WHERE id = ? AND last_synced_uid != 0;", folderID)
+	if err != nil {
+		return affected, err
+	}
+	if folderAffected, rErr := folderRes.RowsAffected(); rErr == nil && folderAffected > 0 {
+		d.MarkInProcessWrite()
+	}
+	return affected, nil
+}
+
+// SetMessageGmailIDs associates a resolved Gmail message/thread ID with an existing message row
+// and clears any legacy imap_uid so future hydrations route through Gmail.
+func (d *Database) SetMessageGmailIDs(id int64, gmailMsgID, gmailThreadID string) error {
+	if d == nil || d.DB == nil {
+		return fmt.Errorf("database is not initialized")
+	}
+	_, err := d.DB.Exec(
+		"UPDATE messages SET gmail_msg_id = ?, gmail_thread_id = CASE WHEN ? != '' THEN ? ELSE gmail_thread_id END, imap_uid = NULL WHERE id = ?;",
+		gmailMsgID, gmailThreadID, gmailThreadID, id,
+	)
+	if err != nil {
+		return err
+	}
+	d.MarkInProcessWrite()
+	return nil
 }
 
 // GetFolderGmailMsgIDs retrieves all known Gmail message IDs for a folder.

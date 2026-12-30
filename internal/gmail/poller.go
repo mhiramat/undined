@@ -662,6 +662,9 @@ func (p *Poller) SyncFullFolder(folderID int64, folderName string) (int, error) 
 		if err := p.DB.UpdateFolderGmailMeta(folderID, mm.GmailLabelID, baselineHistoryID); err != nil {
 			return setErrorStatus(fmt.Errorf("update gmail metadata for %s: %w", folderName, err))
 		}
+		if _, clearErr := p.DB.ClearFolderIMAPUIDs(folderID); clearErr != nil {
+			log.Printf("Warning: failed to clear legacy IMAP UIDs for Gmail folder %s: %v", folderName, clearErr)
+		}
 		p.clearReauthOnSuccess()
 		p.mu.Lock()
 		p.syncProgress[folderID].IsSyncing = false
@@ -797,8 +800,9 @@ func (p *Poller) pollOnce(ctx context.Context) error {
 }
 
 type activeGmailFolder struct {
-	mapping MailboxMapping
-	folder  *database.Folder
+	mapping          MailboxMapping
+	folder           *database.Folder
+	migratedFromIMAP bool
 }
 
 func (p *Poller) prepareSyncFolders(mappings []MailboxMapping) (all, bootstrap, incremental []activeGmailFolder, err error) {
@@ -815,12 +819,18 @@ func (p *Poller) prepareSyncFolders(mappings []MailboxMapping) (all, bootstrap, 
 			log.Printf("Gmail sync warning: remote label %q for folder %q not found", mm.GmailLabel, mm.LocalFolder)
 			continue
 		}
+		legacyIMAPCount, countErr := p.DB.CountFolderIMAPOnlyMessages(folder.ID)
+		if countErr != nil {
+			log.Printf("Gmail sync warning: failed to count legacy IMAP messages in %s: %v", mm.LocalFolder, countErr)
+		}
+		migratedFromIMAP := legacyIMAPCount > 0
 		af := activeGmailFolder{
-			mapping: mm,
-			folder:  folder,
+			mapping:          mm,
+			folder:           folder,
+			migratedFromIMAP: migratedFromIMAP,
 		}
 		all = append(all, af)
-		if strings.TrimSpace(folder.GmailHistoryID) == "" {
+		if strings.TrimSpace(folder.GmailHistoryID) == "" || migratedFromIMAP {
 			bootstrap = append(bootstrap, af)
 		} else {
 			incremental = append(incremental, af)
@@ -846,9 +856,25 @@ func (p *Poller) bootstrapFolders(ctx context.Context, folders []activeGmailFold
 			localSet[gid] = true
 		}
 
-		missingIDs, err := p.listLatestMissingIDs(ctx, af.mapping.GmailLabelID, localSet, gmailBootstrapSummaryLimit)
-		if err != nil {
-			return fmt.Errorf("list bootstrap messages for %s: %w", af.mapping.LocalFolder, err)
+		var missingIDs []string
+		if af.migratedFromIMAP {
+			log.Printf("Gmail folder %s contains legacy IMAP-synced messages; running full header backfill from Gmail", af.mapping.LocalFolder)
+			serverIDs, _, listErr := p.listAllLabelMessageIDs(ctx, af.mapping.GmailLabelID, nil)
+			if listErr != nil {
+				return fmt.Errorf("list all gmail messages for IMAP-to-Gmail migration in %s: %w", af.mapping.LocalFolder, listErr)
+			}
+			missingIDs = make([]string, 0, len(serverIDs))
+			for _, gid := range serverIDs {
+				if !localSet[gid] {
+					missingIDs = append(missingIDs, gid)
+				}
+			}
+		} else {
+			var listErr error
+			missingIDs, listErr = p.listLatestMissingIDs(ctx, af.mapping.GmailLabelID, localSet, gmailBootstrapSummaryLimit)
+			if listErr != nil {
+				return fmt.Errorf("list bootstrap messages for %s: %w", af.mapping.LocalFolder, listErr)
+			}
 		}
 
 		syncedCount, fetchErr := p.fetchAndInsertSummaries(ctx, af.folder.ID, missingIDs, nil)
@@ -857,6 +883,16 @@ func (p *Poller) bootstrapFolders(ctx context.Context, folders []activeGmailFold
 		}
 		if syncedCount < len(missingIDs) {
 			return fmt.Errorf("incomplete bootstrap sync for %s: synced %d of %d messages", af.mapping.LocalFolder, syncedCount, len(missingIDs))
+		}
+
+		if af.migratedFromIMAP {
+			cleared, clearErr := p.DB.ClearFolderIMAPUIDs(af.folder.ID)
+			if clearErr != nil {
+				return fmt.Errorf("clear legacy IMAP UIDs for %s: %w", af.mapping.LocalFolder, clearErr)
+			}
+			if cleared > 0 {
+				log.Printf("Cleared %d legacy IMAP UID(s) in migrated Gmail folder %s", cleared, af.mapping.LocalFolder)
+			}
 		}
 
 		if err := p.DB.UpdateFolderGmailMeta(af.folder.ID, af.mapping.GmailLabelID, baselineHistoryID); err != nil {
@@ -1424,6 +1460,34 @@ func (p *Poller) processTagSyncQueue(ctx context.Context) (int, error) {
 	}
 
 	return totalSynced, nil
+}
+
+// HydrateMessageByRFCMessageID resolves a Gmail message ID on demand via RFC 5322 Message-ID
+// (used when a folder migrated from IMAP to Gmail still has legacy rows without gmail_msg_id),
+// persists the resolved Gmail IDs, and downloads the full raw message body.
+func (p *Poller) HydrateMessageByRFCMessageID(folderName string, folderID int64, rfcMsgID string, messageDBID int64) (*database.Message, error) {
+	if p != nil && p.initErr != nil {
+		return nil, p.initErr
+	}
+	if p == nil || p.Client == nil || p.DB == nil || p.Maildir == nil {
+		return nil, fmt.Errorf("gmail hydration dependencies are not initialized")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), defaultOperationTimeout)
+	defer cancel()
+
+	ref, err := p.Client.FindMessageByRFC822MessageID(ctx, rfcMsgID)
+	if err != nil {
+		return nil, p.handleAuthError(fmt.Errorf("resolve gmail message by RFC Message-ID %q: %w", rfcMsgID, err))
+	}
+	if ref == nil || strings.TrimSpace(ref.ID) == "" {
+		return nil, fmt.Errorf("message %q was not found in Gmail", rfcMsgID)
+	}
+	if messageDBID > 0 {
+		if setErr := p.DB.SetMessageGmailIDs(messageDBID, ref.ID, ref.ThreadID); setErr != nil {
+			log.Printf("Warning: failed to persist resolved gmail_msg_id %s for message %d: %v", ref.ID, messageDBID, setErr)
+		}
+	}
+	return p.HydrateMessage(folderName, folderID, ref.ID, messageDBID)
 }
 
 // HydrateMessage downloads a raw RFC 5322 Gmail message on demand, stores it in Maildir,

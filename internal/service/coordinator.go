@@ -84,12 +84,11 @@ func (c *MultiProviderCoordinator) SetEvents(hub *events.Hub) {
 
 func (c *MultiProviderCoordinator) resolveFolderProvider(folderID int64, folderName string) string {
 	var dbName string
+	var dbProvider string
 	if c != nil && c.db != nil && c.db.DB != nil && folderID > 0 {
 		if folder, err := c.db.GetFolderByID(folderID); err == nil && folder != nil {
-			if folder.SyncProvider == constants.SyncProviderGmail || folder.SyncProvider == constants.SyncProviderIMAP {
-				return folder.SyncProvider
-			}
 			dbName = folder.Name
+			dbProvider = folder.SyncProvider
 		}
 	}
 
@@ -98,7 +97,7 @@ func (c *MultiProviderCoordinator) resolveFolderProvider(folderID int64, folderN
 		name = strings.TrimSpace(folderName)
 	}
 	if c != nil && c.cfg != nil && name != "" {
-		if len(c.cfg.Gmail.SyncLabels) > 0 {
+		if c.cfg.Gmail.Enabled && len(c.cfg.Gmail.SyncLabels) > 0 {
 			if mappings, err := config.ParseGmailSyncLabels(c.cfg.Gmail.SyncLabels); err == nil {
 				for _, m := range mappings {
 					if strings.EqualFold(m.LocalFolder, name) {
@@ -107,11 +106,16 @@ func (c *MultiProviderCoordinator) resolveFolderProvider(folderID int64, folderN
 				}
 			}
 		}
-		for _, f := range c.cfg.IMAP.SyncFolders {
-			if strings.EqualFold(strings.TrimSpace(f), name) {
-				return constants.SyncProviderIMAP
+		if c.cfg.IMAP.Enabled {
+			for _, f := range c.cfg.IMAP.SyncFolders {
+				if strings.EqualFold(strings.TrimSpace(f), name) {
+					return constants.SyncProviderIMAP
+				}
 			}
 		}
+	}
+	if dbProvider == constants.SyncProviderGmail || dbProvider == constants.SyncProviderIMAP {
+		return dbProvider
 	}
 	return ""
 }
@@ -241,10 +245,17 @@ func (c *MultiProviderCoordinator) HydrateRemoteMessage(msg *database.Message) (
 		return c.gmail.HydrateMessage(folderName, msg.FolderID, msg.GmailMsgID, msg.ID)
 	}
 	if msg.IMAPUID != nil && *msg.IMAPUID > 0 {
+		folderProvider := c.resolveFolderProvider(msg.FolderID, folderName)
+		if c.gmail != nil && msg.MessageID != "" && (c.imap == nil || folderProvider == constants.SyncProviderGmail) {
+			return c.gmail.HydrateMessageByRFCMessageID(folderName, msg.FolderID, msg.MessageID, msg.ID)
+		}
 		if c.imap == nil {
 			return nil, errors.New("IMAP hydration is not configured")
 		}
 		return c.imap.FetchAndHydrateMessage(folderName, msg.FolderID, *msg.IMAPUID, msg.ID)
+	}
+	if c.gmail != nil && msg.MessageID != "" && c.resolveFolderProvider(msg.FolderID, folderName) == constants.SyncProviderGmail {
+		return c.gmail.HydrateMessageByRFCMessageID(folderName, msg.FolderID, msg.MessageID, msg.ID)
 	}
 	return msg, nil
 }

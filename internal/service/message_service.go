@@ -619,6 +619,16 @@ func (s *MessageService) ensureHydratedWithError(msg *database.Message) (*databa
 	}
 
 	if msg.IMAPUID != nil && *msg.IMAPUID > 0 {
+		if hydrator := s.getRemoteHydrator(); hydrator != nil {
+			hydrated, hErr := hydrator.HydrateRemoteMessage(msg)
+			if hErr != nil {
+				log.Printf("Warning: on-demand remote body fetch failed for message %d: %v", msg.ID, hErr)
+				return msg, hErr
+			}
+			if hydrated != nil {
+				return hydrated, nil
+			}
+		}
 		if fetcher := s.getBodyFetcher(); fetcher != nil {
 			folder, fErr := s.db.GetFolderByID(msg.FolderID)
 			if fErr != nil {
@@ -636,16 +646,6 @@ func (s *MessageService) ensureHydratedWithError(msg *database.Message) (*databa
 				}
 			}
 			return msg, nil
-		}
-		if hydrator := s.getRemoteHydrator(); hydrator != nil {
-			hydrated, hErr := hydrator.HydrateRemoteMessage(msg)
-			if hErr != nil {
-				log.Printf("Warning: on-demand remote body fetch failed for message %d: %v", msg.ID, hErr)
-				return msg, hErr
-			}
-			if hydrated != nil {
-				return hydrated, nil
-			}
 		}
 	}
 	return msg, nil
@@ -705,10 +705,10 @@ func (s *MessageService) HydrateFromIMAP(msg *database.Message) (*database.Messa
 		return msg, false, fmt.Errorf("folder %d not found for hydration", msg.FolderID)
 	}
 	var hydrated *database.Message
-	if fetcher != nil {
-		hydrated, err = fetcher.FetchAndHydrateMessage(folder.Name, msg.FolderID, *msg.IMAPUID, msg.ID)
-	} else {
+	if hydrator != nil {
 		hydrated, err = hydrator.HydrateRemoteMessage(msg)
+	} else {
+		hydrated, err = fetcher.FetchAndHydrateMessage(folder.Name, msg.FolderID, *msg.IMAPUID, msg.ID)
 	}
 	if err != nil {
 		return msg, false, err

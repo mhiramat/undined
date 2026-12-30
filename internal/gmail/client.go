@@ -15,6 +15,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"undined-go/internal/mailid"
 )
 
 const (
@@ -301,6 +303,32 @@ func (c *Client) ListMessages(ctx context.Context, labelIDs []string, pageToken 
 		resp.Messages = []MessageRef{}
 	}
 	return &resp, nil
+}
+
+// FindMessageByRFC822MessageID resolves a Gmail message reference by RFC 5322 Message-ID
+// using Gmail's rfc822msgid search operator (excluding Spam and Trash).
+func (c *Client) FindMessageByRFC822MessageID(ctx context.Context, rfcMsgID string) (*MessageRef, error) {
+	cleaned := mailid.CleanMsgID(rfcMsgID)
+	if cleaned == "" {
+		return nil, fmt.Errorf("rfc822 message-id must not be empty")
+	}
+	if strings.ContainsAny(cleaned, " \t\r\n\x00\"<>") {
+		return nil, fmt.Errorf("rfc822 message-id %q contains invalid characters", cleaned)
+	}
+	q := url.Values{}
+	q.Set("includeSpamTrash", "false")
+	q.Set("maxResults", "1")
+	q.Set("q", fmt.Sprintf("rfc822msgid:<%s>", cleaned))
+
+	var resp ListMessagesResponse
+	if err := c.doJSON(ctx, http.MethodGet, "/users/me/messages", q, nil, maxGmailJSONBodyBytes, nil, &resp); err != nil {
+		return nil, err
+	}
+	if len(resp.Messages) == 0 {
+		return nil, nil
+	}
+	ref := resp.Messages[0]
+	return &ref, nil
 }
 
 // GetMessageMetadata fetches lightweight message metadata and requested headers for msgID.
