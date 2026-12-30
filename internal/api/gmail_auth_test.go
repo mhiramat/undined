@@ -153,6 +153,8 @@ func setupGmailAPITestServer(t *testing.T, configure func(cfg *config.Config), o
 	cfg.General.MaildirPath = filepath.Join(tmpDir, "maildir")
 	cfg.General.LogFile = filepath.Join(tmpDir, "undined.log")
 	cfg.General.PIDFile = filepath.Join(tmpDir, "undined.pid")
+	// Isolate test from any real ~/.config/undined/gmail_credentials.json on the host.
+	cfg.Gmail.CredentialsFile = ""
 	if configure != nil {
 		configure(cfg)
 	}
