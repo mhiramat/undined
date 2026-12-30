@@ -118,35 +118,39 @@ func NewPollerFromConfig(cfg *config.Config, store *maildir.MaildirStore, db *da
 
 // NewMCPPoller creates an inactive Gmail Poller for MCP/agentic on-demand hydration using
 // dedicated MCP OAuth credentials and token file (never sharing the human-facing token).
+// When MCP client credentials (mcp_credentials_file or mcp_client_id) are not configured,
+// remote Gmail access via MCP is disabled even if a token file exists on disk.
 func NewMCPPoller(cfg *config.Config, store *maildir.MaildirStore, db *database.Database) *Poller {
-	dataDir := resolveGmailDataDir(cfg)
-	var tokenPath, clientID, clientSecret string
-	timeout := defaultHTTPTimeout
-	if cfg != nil {
-		tokenPath = cfg.Gmail.ResolveMCPTokenPath(dataDir)
-		if id, secret, credErr := cfg.Gmail.ResolveMCPClientCredentials(); credErr == nil {
-			clientID = id
-			clientSecret = secret
-		}
-		if cfg.Gmail.TimeoutSeconds > 0 {
-			timeout = time.Duration(cfg.Gmail.TimeoutSeconds * float64(time.Second))
-		}
-	}
-	httpClient := NewHardenedHTTPClient(timeout)
-	tokenStore := NewTokenStoreAtPath(tokenPath, clientID, clientSecret, Endpoints{}, httpClient)
-	client := NewClient(tokenStore, httpClient)
-	return &Poller{
+	basePoller := &Poller{
 		Config:          cfg,
 		Maildir:         store,
 		DB:              db,
-		Client:          client,
-		tokenStore:      tokenStore,
 		syncProgress:    make(map[int64]*imap.SyncStatus),
 		cancelRequested: make(map[int64]bool),
 		syncCancels:     make(map[int64]context.CancelFunc),
 		immediateSyncCh: make(chan struct{}, 1),
 		reauthCooldown:  defaultReauthCooldown,
 	}
+	if cfg == nil {
+		basePoller.initErr = errors.New("gmail MCP access is disabled: configuration is nil")
+		return basePoller
+	}
+	clientID, clientSecret, credErr := cfg.Gmail.ResolveMCPClientCredentials()
+	if credErr != nil {
+		basePoller.initErr = fmt.Errorf("gmail MCP access is disabled: %w (configure [gmail].mcp_credentials_file or mcp_client_id and run 'undined auth gmail login --mcp')", credErr)
+		return basePoller
+	}
+	dataDir := resolveGmailDataDir(cfg)
+	tokenPath := cfg.Gmail.ResolveMCPTokenPath(dataDir)
+	timeout := defaultHTTPTimeout
+	if cfg.Gmail.TimeoutSeconds > 0 {
+		timeout = time.Duration(cfg.Gmail.TimeoutSeconds * float64(time.Second))
+	}
+	httpClient := NewHardenedHTTPClient(timeout)
+	tokenStore := NewTokenStoreAtPath(tokenPath, clientID, clientSecret, Endpoints{}, httpClient)
+	basePoller.tokenStore = tokenStore
+	basePoller.Client = NewClient(tokenStore, httpClient)
+	return basePoller
 }
 
 func initClientFromConfig(cfg *config.Config, client *Client) (*TokenStore, *Client, error) {

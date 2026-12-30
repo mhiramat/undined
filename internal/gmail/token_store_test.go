@@ -409,22 +409,22 @@ func TestNewTokenStoreAtPathAndMCPPollerIsolation(t *testing.T) {
 		t.Fatalf("humanStore.Save() error = %v", err)
 	}
 
-	// MCP poller pointing at default path must NOT see the human token.
-	cfgDefault := config.NewDefaultConfig()
-	cfgDefault.General.DataDir = dataDir
-	cfgDefault.Gmail.Enabled = true
-	cfgDefault.Gmail.ClientID = "human-cid"
-	cfgDefault.Gmail.ClientSecret = "human-csec"
+	// MCP poller without MCP client credentials must disable MCP Gmail access even if human or MCP token files exist.
+	cfgNoMCPCreds := config.NewDefaultConfig()
+	cfgNoMCPCreds.General.DataDir = dataDir
+	cfgNoMCPCreds.Gmail.Enabled = true
+	cfgNoMCPCreds.Gmail.ClientID = "human-cid"
+	cfgNoMCPCreds.Gmail.ClientSecret = "human-csec"
 
-	mcpPollerDefault := NewMCPPoller(cfgDefault, nil, nil)
-	if mcpPollerDefault.TokenStore().Path() != filepath.Join(dataDir, constants.GmailMCPOAuthTokenFileName) {
-		t.Fatalf("default MCP token path = %q, want %q", mcpPollerDefault.TokenStore().Path(), filepath.Join(dataDir, constants.GmailMCPOAuthTokenFileName))
+	mcpPollerDisabled := NewMCPPoller(cfgNoMCPCreds, nil, nil)
+	if mcpPollerDisabled.TokenStore() != nil || mcpPollerDisabled.Client != nil {
+		t.Fatalf("NewMCPPoller(no MCP credentials) = (tokenStore=%v, client=%v), want (nil, nil)", mcpPollerDisabled.TokenStore(), mcpPollerDisabled.Client)
 	}
-	if _, err := mcpPollerDefault.TokenStore().ValidAccessToken(context.Background()); !errors.Is(err, ErrTokenNotFound) {
-		t.Fatalf("MCP ValidAccessToken() with only human token = %v, want ErrTokenNotFound", err)
+	if _, err := mcpPollerDisabled.HydrateMessage("Gmail-INBOX", 1, "gm-1", 1); err == nil || !strings.Contains(err.Error(), "gmail MCP access is disabled") {
+		t.Fatalf("HydrateMessage(no MCP credentials) error = %v, want disabled error", err)
 	}
 
-	// Save a separate MCP token at customMCPTokenPath and verify NewMCPPoller uses it exclusively.
+	// Save a separate MCP token at customMCPTokenPath.
 	mcpStore := NewTokenStoreAtPath(customMCPTokenPath, "mcp-cid", "mcp-csec", Endpoints{}, nil)
 	if err := mcpStore.Save(&StoredToken{
 		AccessToken:  "mcp-agent-access-token",
@@ -436,6 +436,37 @@ func TestNewTokenStoreAtPathAndMCPPollerIsolation(t *testing.T) {
 		t.Fatalf("mcpStore.Save() error = %v", err)
 	}
 
+	// Even when customMCPTokenPath exists on disk, omitting MCP credentials keeps MCP access disabled.
+	cfgTokenOnly := config.NewDefaultConfig()
+	cfgTokenOnly.General.DataDir = dataDir
+	cfgTokenOnly.Gmail.Enabled = true
+	cfgTokenOnly.Gmail.MCPTokenFile = customMCPTokenPath
+	mcpPollerTokenOnly := NewMCPPoller(cfgTokenOnly, nil, nil)
+	if mcpPollerTokenOnly.TokenStore() != nil || mcpPollerTokenOnly.Client != nil {
+		t.Fatalf("NewMCPPoller(token file without MCP credentials) = (tokenStore=%v, client=%v), want (nil, nil)", mcpPollerTokenOnly.TokenStore(), mcpPollerTokenOnly.Client)
+	}
+	if _, err := mcpPollerTokenOnly.HydrateMessage("Gmail-INBOX", 1, "gm-1", 1); err == nil || !strings.Contains(err.Error(), "gmail MCP access is disabled") {
+		t.Fatalf("HydrateMessage(token file without MCP credentials) error = %v, want disabled error", err)
+	}
+
+	// With MCP credentials configured but no default MCP token file, MCP must NOT see the human token.
+	cfgDefaultToken := config.NewDefaultConfig()
+	cfgDefaultToken.General.DataDir = dataDir
+	cfgDefaultToken.Gmail.Enabled = true
+	cfgDefaultToken.Gmail.ClientID = "human-cid"
+	cfgDefaultToken.Gmail.ClientSecret = "human-csec"
+	cfgDefaultToken.Gmail.MCPClientID = "mcp-cid"
+	cfgDefaultToken.Gmail.MCPClientSecret = "mcp-csec"
+
+	mcpPollerDefault := NewMCPPoller(cfgDefaultToken, nil, nil)
+	if mcpPollerDefault.TokenStore().Path() != filepath.Join(dataDir, constants.GmailMCPOAuthTokenFileName) {
+		t.Fatalf("default MCP token path = %q, want %q", mcpPollerDefault.TokenStore().Path(), filepath.Join(dataDir, constants.GmailMCPOAuthTokenFileName))
+	}
+	if _, err := mcpPollerDefault.TokenStore().ValidAccessToken(context.Background()); !errors.Is(err, ErrTokenNotFound) {
+		t.Fatalf("MCP ValidAccessToken() with only human token = %v, want ErrTokenNotFound", err)
+	}
+
+	// With both MCP credentials and customMCPTokenPath configured, NewMCPPoller uses it exclusively.
 	cfgCustom := config.NewDefaultConfig()
 	cfgCustom.General.DataDir = dataDir
 	cfgCustom.Gmail.Enabled = true
